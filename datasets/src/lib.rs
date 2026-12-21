@@ -14,6 +14,7 @@ mod cleanup;
 mod fixture;
 mod ingestor;
 mod package;
+mod report;
 mod resolver;
 mod run;
 pub(crate) mod sha256;
@@ -33,6 +34,7 @@ pub use package::{
     PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
     PackageManifest, PackageSubmission, PackageSummary, validate_annotations_and_companion,
 };
+pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{
     AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,
     InMemoryAuthorizedContentResolver, ResolvedContent, StoredContentFile, StoredExampleContent,
