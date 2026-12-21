@@ -5,10 +5,16 @@
 //! content snapshots, and exhaustive pair enumeration. It does not implement
 //! detection scoring, HTTP, persistence, or model execution.
 
+mod digest;
 mod pairs;
 mod prepare;
 mod snapshot;
 mod validation;
+
+/// Pinned per-run hard limits enforced before acceptance.
+pub(crate) const MAX_SUBMISSIONS: usize = 500;
+pub(crate) const MAX_FILE_DECODED_BYTES: usize = 1_048_576;
+pub(crate) const MAX_TOTAL_DECODED_BYTES: usize = 33_554_432;
 
 pub mod coverage;
 pub mod detection;

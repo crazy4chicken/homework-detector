@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ComparisonMode;
 use crate::detection::DetectionError;
-use crate::input::{DetectionScope, Exclusion, RunInput, Submission, VersionManifest};
+use crate::digest;
+use crate::input::{DetectionScope, Exclusion, ExclusionOwner, RunInput, VersionManifest};
 use crate::snapshot::{self, SnapshotFile};
 use crate::validation;
-use crate::ComparisonMode;
 
 /// Immutable prepared run: validated scope, verified file snapshots installed
 /// from the raw input, and the exclusion ledger.
@@ -17,10 +20,11 @@ pub struct PreparedRun {
 }
 
 /// One submission retained in the prepared run, including submissions whose
-/// files were all excluded. Author and language metadata are retained without
-/// raw content.
+/// files were all excluded. Author, language, and trusted cohort metadata are
+/// retained without raw content.
 pub struct SnapshotSubmission {
     pub(crate) submission_id: String,
+    pub(crate) cohort_id: String,
     pub(crate) author_key: Option<String>,
     pub(crate) language: Option<String>,
     pub(crate) files: Vec<SnapshotFile>,
@@ -37,76 +41,186 @@ pub struct SnapshotSource {
 }
 
 impl RunInput {
-    /// Validate the input, then consume it into immutable snapshots.
+    /// Compute the canonical aggregate input-snapshot SHA-256 digest.
+    ///
+    /// Applies run-level validation except declared-digest format and
+    /// equality, trusted authorization, pinned limits, and per-file
+    /// admission/isolation rules as preparation to a temporary analysis. The
+    /// declared `input_snapshot_sha256` value is ignored entirely, and this
+    /// input is not mutated.
+    pub fn produce_input_snapshot_sha256(&self) -> Result<String, DetectionError> {
+        let prepared = analyze(self, false)?;
+        Ok(digest::snapshot_digest(&prepared))
+    }
+
+    /// Validate the input, enforce pinned limits, then consume it into
+    /// immutable snapshots and verify the aggregate input-snapshot digest.
     ///
     /// Submissions are retained even when they have no usable files and are
     /// sorted by `submission_id` for deterministic preparation. Shared-source
     /// registry metadata from the manifest is extracted into [`SnapshotSource`]
     /// entries; raw base64 content and other request data are not retained.
-    pub fn prepare(self, max_file_bytes: usize) -> Result<PreparedRun, DetectionError> {
-        let scope = validation::validate(&self)?;
+    pub fn prepare(self) -> Result<PreparedRun, DetectionError> {
+        let prepared = analyze(&self, true)?;
+        let computed = digest::snapshot_digest(&prepared);
+        if computed != prepared.versions.input_snapshot_sha256 {
+            return Err(snapshot_digest_mismatch());
+        }
+        Ok(prepared)
+    }
+}
 
-        let RunInput {
-            manifest,
-            mut submissions,
-            ..
-        } = self;
+fn analyze(
+    input: &RunInput,
+    require_declared_snapshot_hash: bool,
+) -> Result<PreparedRun, DetectionError> {
+    let scope = validation::validate(input, require_declared_snapshot_hash)?;
+    snapshot::validate_decoded_size_limits(input)?;
 
-        let mut exclusions = Vec::new();
-        submissions.sort_by(|left, right| left.submission_id.cmp(&right.submission_id));
+    let manifest = &input.manifest;
+    let mut exclusions = Vec::new();
 
-        let submissions = submissions
-            .into_iter()
-            .map(|submission| {
-                let Submission {
-                    submission_id,
-                    author_key,
-                    language,
-                    files,
-                } = submission;
-                let files = snapshot::snapshot_files(
-                    files,
-                    Some(&submission_id),
-                    max_file_bytes,
-                    &mut exclusions,
-                );
-                SnapshotSubmission {
-                    submission_id,
-                    author_key,
-                    language,
-                    files,
-                }
-            })
-            .collect();
+    let mut submission_indices: Vec<usize> = (0..input.submissions.len()).collect();
+    submission_indices.sort_by(|&left, &right| {
+        input.submissions[left]
+            .submission_id
+            .cmp(&input.submissions[right].submission_id)
+    });
 
-        let sources = manifest
-            .shared_sources
-            .into_iter()
-            .map(|source| {
-                let files =
-                    snapshot::snapshot_files(source.files, None, max_file_bytes, &mut exclusions);
-                SnapshotSource {
-                    registry_id: source.registry_id,
-                    provenance: source.provenance,
-                    cohort_id: source.cohort_id,
-                    assignment_id: source.assignment_id,
-                    files,
-                }
-            })
-            .collect();
+    let mut submissions = Vec::with_capacity(input.submissions.len());
+    for index in submission_indices {
+        let submission = &input.submissions[index];
+        let cohort_id = input
+            .trusted_context
+            .submission_cohorts
+            .get(&submission.submission_id)
+            .ok_or_else(missing_trusted_membership)?;
+        let owner = ExclusionOwner::Submission(submission.submission_id.clone().into());
+        let files = snapshot::snapshot_files(&submission.files, &owner, &mut exclusions);
+        submissions.push(SnapshotSubmission {
+            submission_id: submission.submission_id.clone(),
+            cohort_id: cohort_id.clone(),
+            author_key: submission.author_key.clone(),
+            language: submission.language.clone(),
+            files,
+        });
+    }
 
-        Ok(PreparedRun {
-            scope,
-            mode: manifest.mode,
-            versions: manifest.versions,
-            submissions,
-            sources,
-            exclusions,
-        })
+    let mut sources = Vec::with_capacity(manifest.shared_sources.len());
+    for source in &manifest.shared_sources {
+        let owner = ExclusionOwner::SharedSource(source.registry_id.clone().into());
+        let files = snapshot::snapshot_files(&source.files, &owner, &mut exclusions);
+        sources.push(SnapshotSource {
+            registry_id: source.registry_id.clone(),
+            provenance: source.provenance.clone(),
+            cohort_id: source.cohort_id.clone(),
+            assignment_id: source.assignment_id.clone(),
+            files,
+        });
+    }
+
+    let prepared = PreparedRun {
+        scope,
+        mode: manifest.mode,
+        versions: manifest.versions.clone(),
+        submissions,
+        sources,
+        exclusions,
+    };
+
+    if let Some(policy) = &manifest.candidate_policy {
+        if let Some(ceiling) = policy.budget_pair_ceiling {
+            if ceiling < prepared.mandatory_exact_duplicate_pair_count() {
+                return Err(candidate_budget_below_mandatory());
+            }
+        }
+    }
+
+    Ok(prepared)
+}
+
+fn candidate_budget_below_mandatory() -> DetectionError {
+    DetectionError {
+        code: "candidate_budget_below_mandatory".to_owned(),
+        message: "candidate pair budget cannot contain all mandatory exact-content pairs"
+            .to_owned(),
+    }
+}
+
+fn missing_trusted_membership() -> DetectionError {
+    DetectionError {
+        code: "missing_trusted_membership".to_owned(),
+        message: "every submission requires trusted cohort membership".to_owned(),
+    }
+}
+
+fn snapshot_digest_mismatch() -> DetectionError {
+    DetectionError {
+        code: "snapshot_digest_mismatch".to_owned(),
+        message: "input snapshot digest does not match the verified snapshot".to_owned(),
     }
 }
 
 impl PreparedRun {
+    /// Recompute the aggregate input-snapshot digest from the immutable
+    /// prepared scope, admitted files, and exclusions, verify it against the
+    /// manifest's declared digest without mutating state, and return the
+    /// verified lowercase digest.
+    pub fn verify_input_snapshot_sha256(&self) -> Result<String, DetectionError> {
+        let computed = digest::snapshot_digest(self);
+        if computed != self.versions.input_snapshot_sha256 {
+            return Err(snapshot_digest_mismatch());
+        }
+        Ok(computed)
+    }
+
+    /// Visit each distinct unordered pair of submissions that is a mandatory
+    /// exact-content candidate: any admitted file on each side has the same
+    /// verified content hash. Submission indices refer to `self.submissions()`.
+    pub(crate) fn visit_mandatory_exact_pairs(&self, mut visit: impl FnMut(usize, usize)) {
+        let submission_count = self.submissions.len();
+        if submission_count < 2 {
+            return;
+        }
+
+        let mut hash_groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, submission) in self.submissions.iter().enumerate() {
+            let mut hashes: BTreeSet<&str> = BTreeSet::new();
+            for file in submission.files() {
+                hashes.insert(file.content_sha256());
+            }
+            for hash in hashes {
+                hash_groups.entry(hash).or_default().push(index);
+            }
+        }
+
+        let pair_slots = submission_count * submission_count;
+        let mut seen = vec![0u64; (pair_slots + 63) / 64];
+        for members in hash_groups.values() {
+            for left_pos in 0..members.len() {
+                for right_pos in (left_pos + 1)..members.len() {
+                    let left = members[left_pos];
+                    let right = members[right_pos];
+                    let bit = left * submission_count + right;
+                    let word = bit / 64;
+                    let mask = 1u64 << (bit % 64);
+                    if seen[word] & mask == 0 {
+                        seen[word] |= mask;
+                        visit(left, right);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Count distinct mandatory exact-content candidate pairs for candidate
+    /// budget acceptance.
+    pub(crate) fn mandatory_exact_duplicate_pair_count(&self) -> u64 {
+        let mut count = 0u64;
+        self.visit_mandatory_exact_pairs(|_, _| count += 1);
+        count
+    }
+
     pub fn scope(&self) -> &DetectionScope {
         &self.scope
     }
@@ -135,6 +249,11 @@ impl PreparedRun {
 impl SnapshotSubmission {
     pub fn submission_id(&self) -> &str {
         &self.submission_id
+    }
+
+    /// Trusted cohort membership resolved from `TrustedRunContext`.
+    pub fn cohort_id(&self) -> &str {
+        &self.cohort_id
     }
 
     pub fn author_key(&self) -> Option<&str> {
@@ -177,6 +296,7 @@ impl std::fmt::Debug for SnapshotSubmission {
         formatter
             .debug_struct("SnapshotSubmission")
             .field("submission_id", &self.submission_id)
+            .field("cohort_id", &self.cohort_id)
             .field("file_count", &self.files.len())
             .finish()
     }

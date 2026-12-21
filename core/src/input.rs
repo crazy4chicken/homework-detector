@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::{ComparisonMode, Id, MediaType, NamedParameter, Sha256, Timestamp};
 
@@ -128,10 +129,19 @@ pub struct CollaborationGroup {
     pub submission_ids: Vec<Id>,
 }
 
+/// Typed owner of an exclusion: either a declared submission or a declared
+/// shared-source registry entry. An owner always has a stable identifier.
+/// Owner identifiers are shared so repeated file exclusions do not copy IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExclusionOwner {
+    Submission(Arc<str>),
+    SharedSource(Arc<str>),
+}
+
 /// Isolated validation defect. A defective file must not abort the cohort.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exclusion {
-    pub submission_id: Option<Id>,
+    pub owner: ExclusionOwner,
     pub file_id: Option<Id>,
     pub reason: ExclusionReason,
     /// Redacted diagnostic; must not contain submission content.

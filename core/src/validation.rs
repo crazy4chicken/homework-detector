@@ -6,12 +6,18 @@ use crate::input::{
 };
 use crate::{ComparisonMode, DetectionScope};
 
+/// Frozen v1 candidate blocking policy version.
+const CANDIDATE_NOMINATION_POLICY_VERSION: &str = "candidate-nomination-v1";
+
 /// Validate manifest, trusted authorization, versions, and declared references
 /// before any file processing or scoring.
 ///
 /// All returned diagnostics are static and contain no submission content or
 /// caller-supplied identifiers.
-pub(crate) fn validate(input: &RunInput) -> Result<DetectionScope, DetectionError> {
+pub(crate) fn validate(
+    input: &RunInput,
+    require_declared_snapshot_hash: bool,
+) -> Result<DetectionScope, DetectionError> {
     let manifest = &input.manifest;
 
     if manifest.schema_version.is_empty()
@@ -61,12 +67,19 @@ pub(crate) fn validate(input: &RunInput) -> Result<DetectionScope, DetectionErro
         &manifest.versions,
         manifest.mode,
         manifest.candidate_policy.as_ref(),
+        require_declared_snapshot_hash,
     )?;
 
     if input.submissions.is_empty() {
         return Err(fail(
             "invalid_manifest",
             "manifest must declare at least one submission",
+        ));
+    }
+    if input.submissions.len() > crate::MAX_SUBMISSIONS {
+        return Err(fail(
+            "submission_limit_exceeded",
+            "declared submissions exceed the pinned per-run limit",
         ));
     }
 
@@ -142,8 +155,9 @@ fn validate_versions(
     versions: &VersionManifest,
     mode: ComparisonMode,
     candidate_policy: Option<&CandidatePolicy>,
+    require_declared_snapshot_hash: bool,
 ) -> Result<(), DetectionError> {
-    if !is_lowercase_sha256(&versions.input_snapshot_sha256) {
+    if require_declared_snapshot_hash && !is_lowercase_sha256(&versions.input_snapshot_sha256) {
         return Err(fail(
             "invalid_version_hash",
             "input snapshot hash must be a lowercase SHA-256 digest",
@@ -223,6 +237,12 @@ fn validate_versions(
                 return Err(fail(
                     "missing_version",
                     "candidate blocking policy version must be non-empty",
+                ));
+            }
+            if policy.blocking_policy_version != CANDIDATE_NOMINATION_POLICY_VERSION {
+                return Err(fail(
+                    "incoherent_candidate_mode",
+                    "candidate blocking policy version must be candidate-nomination-v1",
                 ));
             }
             if versions
