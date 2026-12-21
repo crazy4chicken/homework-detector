@@ -1,5 +1,6 @@
 ---
 title: 公开 API 参考
+outline: [2, 3]
 ---
 
 <script setup>

@@ -117,6 +117,25 @@ function schemaRefName(ref: string): string {
   return decoded.length > 0 ? decoded : ref
 }
 
+function directSchemaComponentName(ref: string): string | undefined {
+  const prefix = '#/components/schemas/'
+  if (!ref.startsWith(prefix)) return undefined
+  const segment = ref.slice(prefix.length)
+  if (segment.length === 0 || segment.includes('/')) return undefined
+  return segment.replace(/~1/g, '/').replace(/~0/g, '~')
+}
+
+function buildSchemaConstraints(schema: JsonObject): string[] | undefined {
+  const constraints: string[] = []
+  for (const key of CONSTRAINT_KEYS) {
+    const value = schema[key]
+    if (value !== undefined) {
+      constraints.push(`${key}: ${JSON.stringify(value)}`)
+    }
+  }
+  return constraints.length > 0 ? constraints : undefined
+}
+
 function buildSchemaNode(
   document: JsonObject,
   raw: unknown,
@@ -128,6 +147,21 @@ function buildSchemaNode(
 
   if (typeof schema.$ref === 'string') {
     const ref = schema.$ref
+    const directName = directSchemaComponentName(ref)
+    if (directName !== undefined) {
+      const target = resolvePointer(document, ref)
+      if (typeof target !== 'boolean' && !isObject(target)) {
+        throw new Error(
+          `Invalid OpenAPI 3.1 document: unresolved $ref "${ref}" does not target a schema`,
+        )
+      }
+      const link: SchemaNode = { ref: directName }
+      if (typeof schema.description === 'string') link.description = schema.description
+      const constraints = buildSchemaConstraints(schema)
+      if (constraints !== undefined) link.constraints = constraints
+      return link
+    }
+
     const refName = schemaRefName(ref)
     if (ancestors.has(ref)) {
       return { ref: refName, recursive: true }
@@ -239,14 +273,8 @@ function buildSchemaBody(
   }
   if (variants.length > 0) node.variants = variants
 
-  const constraints: string[] = []
-  for (const key of CONSTRAINT_KEYS) {
-    const value = schema[key]
-    if (value !== undefined) {
-      constraints.push(`${key}: ${JSON.stringify(value)}`)
-    }
-  }
-  if (constraints.length > 0) node.constraints = constraints
+  const constraints = buildSchemaConstraints(schema)
+  if (constraints !== undefined) node.constraints = constraints
 
   return node
 }

@@ -10,10 +10,9 @@ defineProps<{
 <template>
   <article class="operation" :class="`operation-${operation.availability}`">
     <header class="operation-header">
-      <div class="operation-identity">
-        <span class="operation-method">{{ operation.method }}</span>
-        <code class="operation-path">{{ operation.path }}</code>
-      </div>
+      <h3 :id="`operation-${operation.operationId}`" class="operation-heading" tabindex="-1">
+        <span class="operation-method">{{ operation.method }}</span>{{ ' ' }}<code class="operation-path">{{ operation.path }}</code>
+      </h3>
       <span class="operation-availability" :class="`availability-${operation.availability}`">
         {{
           operation.availability === 'live'
@@ -51,21 +50,21 @@ defineProps<{
     <section class="operation-section">
       <h4>参数</h4>
       <p v-if="operation.parameters.length === 0" class="operation-muted">无。</p>
-      <div v-else class="operation-parameters">
+      <div v-else class="operation-rows">
         <div
           v-for="parameter in operation.parameters"
           :key="`${parameter.location}-${parameter.name}`"
-          class="operation-parameter"
+          class="parameter-row"
         >
-          <div class="operation-parameter-head">
+          <div class="row-head">
             <code>{{ parameter.name }}</code>
             <span class="parameter-location">{{ parameter.location }}</span>
             <span class="parameter-required">{{ parameter.required ? '必填' : '可选' }}</span>
+            <SchemaView v-if="parameter.schema" :schema="parameter.schema" />
           </div>
-          <p v-if="parameter.description" class="operation-description">{{ parameter.description }}</p>
-          <SchemaView v-if="parameter.schema" :schema="parameter.schema" />
+          <p v-if="parameter.description" class="row-description">{{ parameter.description }}</p>
           <div v-if="parameter.content?.length" class="media-list">
-            <div v-for="media in parameter.content" :key="media.mediaType" class="media-entry">
+            <div v-for="media in parameter.content" :key="media.mediaType" class="media-row">
               <code class="media-type">{{ media.mediaType }}</code>
               <SchemaView v-if="media.schema" :schema="media.schema" />
             </div>
@@ -77,19 +76,19 @@ defineProps<{
     <section class="operation-section">
       <h4>请求体</h4>
       <p v-if="!operation.requestBody" class="operation-muted">无。</p>
-      <div v-else>
-        <p v-if="operation.requestBody.description" class="operation-description">
+      <div v-else class="request-body">
+        <p v-if="operation.requestBody.description" class="row-description">
           {{ operation.requestBody.description }}
         </p>
         <p class="request-required">
           <span class="field-label">必填：</span>
           {{ operation.requestBody.required ? '是' : '否' }}
         </p>
-        <div v-if="operation.requestBody.content.length === 0" class="operation-muted">
+        <p v-if="operation.requestBody.content.length === 0" class="operation-muted">
           未声明请求体内容。
-        </div>
+        </p>
         <div v-else class="media-list">
-          <div v-for="media in operation.requestBody.content" :key="media.mediaType" class="media-entry">
+          <div v-for="media in operation.requestBody.content" :key="media.mediaType" class="media-row">
             <code class="media-type">{{ media.mediaType }}</code>
             <SchemaView v-if="media.schema" :schema="media.schema" />
             <p v-else class="operation-muted">未声明 schema。</p>
@@ -100,8 +99,8 @@ defineProps<{
 
     <section class="operation-section">
       <h4>响应</h4>
-      <div v-for="response in operation.responses" :key="response.status" class="operation-response">
-        <div class="operation-response-head">
+      <div v-for="response in operation.responses" :key="response.status" class="response-row">
+        <div class="row-head">
           <span class="response-status" :class="{ 'response-status-error': response.isError }">
             {{ response.status }}
           </span>
@@ -111,18 +110,18 @@ defineProps<{
 
         <div v-if="response.headers.length" class="response-headers">
           <div class="field-label">响应头</div>
-          <div v-for="header in response.headers" :key="header.name" class="response-header">
-            <div class="response-header-head">
+          <div v-for="header in response.headers" :key="header.name" class="response-header-row">
+            <div class="row-head">
               <code>{{ header.name }}</code>
               <span v-if="header.required" class="parameter-required">必填</span>
+              <span v-if="header.description" class="response-description">{{ header.description }}</span>
             </div>
-            <p v-if="header.description" class="operation-description">{{ header.description }}</p>
             <SchemaView v-if="header.schema" :schema="header.schema" />
           </div>
         </div>
 
         <div v-if="response.content.length" class="media-list">
-          <div v-for="media in response.content" :key="media.mediaType" class="media-entry">
+          <div v-for="media in response.content" :key="media.mediaType" class="media-row">
             <code class="media-type">{{ media.mediaType }}</code>
             <SchemaView v-if="media.schema" :schema="media.schema" />
             <p v-else class="operation-muted">未声明 schema。</p>
@@ -136,8 +135,8 @@ defineProps<{
 
 <style scoped>
 .operation {
-  margin: 1.25rem 0;
-  padding: 1rem 1.1rem;
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
   border: 1px solid var(--vp-c-divider);
   border-radius: 8px;
   background: var(--vp-c-bg-soft);
@@ -159,11 +158,29 @@ defineProps<{
   justify-content: space-between;
 }
 
-.operation-identity {
+.operation-heading {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: normal;
+  scroll-margin-top: 80px;
+}
+
+@media (min-width: 960px) {
+  .operation-heading {
+    scroll-margin-top: calc(var(--vp-nav-height) + 64px);
+  }
+}
+
+@media (min-width: 1280px) {
+  .operation-heading {
+    scroll-margin-top: calc(var(--vp-nav-height) + 16px);
+  }
 }
 
 .operation-method {
@@ -179,6 +196,7 @@ defineProps<{
 .operation-path {
   font-weight: 600;
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .operation-availability {
@@ -200,7 +218,7 @@ defineProps<{
 
 .operation-id,
 .operation-tags {
-  margin: 0.45rem 0 0;
+  margin: 0.4rem 0 0;
   font-size: 0.85rem;
   color: var(--vp-c-text-2);
 }
@@ -210,23 +228,26 @@ defineProps<{
 }
 
 .operation-summary {
-  margin: 0.65rem 0 0;
+  margin: 0.55rem 0 0;
   font-weight: 600;
 }
 
-.operation-description {
-  margin: 0.35rem 0;
+.operation-description,
+.row-description {
+  margin: 0.3rem 0 0;
   color: var(--vp-c-text-2);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
 }
 
 .operation-section {
-  margin-top: 1rem;
-  padding-top: 0.75rem;
+  margin-top: 0.85rem;
+  padding-top: 0.6rem;
   border-top: 1px solid var(--vp-c-divider);
 }
 
 .operation-section h4 {
-  margin: 0 0 0.45rem;
+  margin: 0 0 0.35rem;
   font-size: 0.92rem;
 }
 
@@ -236,7 +257,7 @@ defineProps<{
 .parameter-required,
 .request-required {
   color: var(--vp-c-text-2);
-  font-size: 0.85rem;
+  font-size: 0.82rem;
 }
 
 .operation-muted {
@@ -248,23 +269,52 @@ defineProps<{
   padding-left: 1.2rem;
 }
 
-.operation-parameter,
-.operation-response,
-.response-header {
-  margin-top: 0.65rem;
-  padding: 0.6rem 0.7rem;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 6px;
-  background: var(--vp-c-bg);
+.operation-rows,
+.media-list,
+.response-headers {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
-.operation-parameter-head,
-.operation-response-head,
-.response-header-head {
+.parameter-row,
+.response-row,
+.media-row,
+.response-header-row {
+  padding: 0.4rem 0;
+  border-top: 1px solid var(--vp-c-divider);
+  min-width: 0;
+}
+
+.media-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem 0.6rem;
+  gap: 0.2rem 0.5rem;
   align-items: baseline;
+}
+
+.operation-rows > .parameter-row:first-child,
+.media-list > .media-row:first-child,
+.response-headers > .response-header-row:first-child {
+  border-top: none;
+}
+
+.row-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.55rem;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.row-head :deep(.schema-node) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.row-head code {
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .parameter-required {
@@ -292,28 +342,43 @@ defineProps<{
 
 .response-description {
   color: var(--vp-c-text-2);
-  font-size: 0.88rem;
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
 }
 
 .response-headers {
-  margin-top: 0.55rem;
+  margin-top: 0.25rem;
 }
 
-.media-list {
-  margin-top: 0.4rem;
-}
-
-.media-entry {
-  margin-top: 0.45rem;
-  padding: 0.5rem 0.6rem;
-  border-radius: 6px;
-  background: var(--vp-c-bg-soft);
+.request-body {
+  min-width: 0;
 }
 
 .media-type {
   display: inline-block;
-  margin-bottom: 0.3rem;
+  margin-bottom: 0;
   font-size: 0.8rem;
   font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .operation {
+    padding: 0.75rem 0.8rem;
+  }
+}
+</style>
+
+<style>
+a.outline-link[href^="#operation-"] {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.4;
+  padding-top: 5px;
+  padding-bottom: 5px;
 }
 </style>

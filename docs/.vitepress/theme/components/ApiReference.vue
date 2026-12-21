@@ -72,7 +72,9 @@ defineProps<{
         :key="definition.name"
         class="schema-definition"
       >
-        <h3><code>{{ definition.name }}</code></h3>
+        <div class="schema-definition-name" role="heading" aria-level="3">
+          <code>{{ definition.name }}</code>
+        </div>
         <SchemaView :schema="definition.schema" />
       </div>
     </section>
@@ -105,8 +107,7 @@ defineProps<{
   margin-top: 2rem;
 }
 
-.security-scheme,
-.schema-definition {
+.security-scheme {
   margin-top: 1rem;
   padding: 0.85rem 1rem;
   border: 1px solid var(--vp-c-divider);
@@ -114,9 +115,29 @@ defineProps<{
   background: var(--vp-c-bg-soft);
 }
 
-.security-scheme h3,
-.schema-definition h3 {
+.schema-definition {
+  margin-top: 0.65rem;
+  padding: 0.45rem 0.5rem;
+  border-radius: 6px;
+  scroll-margin-top: 5rem;
+}
+
+.schema-definition + .schema-definition {
+  border-top: 1px solid var(--vp-c-divider);
+}
+
+.schema-definition:target {
+  background: var(--vp-c-brand-soft);
+}
+
+.security-scheme h3 {
   margin: 0 0 0.4rem;
+}
+
+.schema-definition-name {
+  margin: 0 0 0.3rem;
+  font-size: 0.95rem;
+  font-weight: 600;
 }
 
 .api-scheme-meta {
