@@ -44,8 +44,8 @@ flowchart TD
 - 可选类型生成仅从服务器端生成的 OpenAPI 3.1 stdout 中消费，不存储文档
 
 #### 后续阶段（非 Scaffolding）
-- M3 后：六个契约操作可升级为实时服务
-- M5 后：WebUI 可实现，需通过 M4 API 门与显式批准
+- M4 完成显式服务器 promotion 后：六个契约操作可变为实时服务，公开 API 参考按服务器新鲜 `export-openapi` 输出反映可用性
+- M5 完成显式 UI 批准后：WebUI 可实现；演示指南先起草，经演练并在最终评估报告后发布
 - 通过基线不代表后续阶段已实现
 
 ## 2. 详细组件说明
@@ -109,9 +109,9 @@ flowchart TD
 - 所有操作均为契约声明，未实现
 
 ### 4.2 未来阶段
-- M3 后：API 实现与 promotion
-- M4 后：API 门与审批机制
-- M5 后：WebUI 实现
+- M4 完成前：API 协议变更实现与验证
+- M4：显式服务器 promotion 与 API 校验
+- M5：显式 UI 批准与 WebUI 实现
 
 ## 5. 约束与边界
 
