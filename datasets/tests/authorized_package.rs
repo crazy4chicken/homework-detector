@@ -420,3 +420,58 @@ fn retention_expiry_is_validated_and_compared_without_reading_a_clock() {
     invalid.approved_retention_expiry = "2028-02-29".to_owned();
     assert!(invalid.validate().is_ok());
 }
+
+#[test]
+fn manifest_json_matches_shared_pilot_package_shape() {
+    let manifest = valid_manifest();
+    let json = manifest.to_json_string();
+    assert!(json.starts_with("{\"schema_version\":\"1\","));
+    assert!(json.contains("\"package_id\":\"package-fixture-1\""));
+    assert!(json.contains("\"cohort_ids\":[\"cohort-a\"]"));
+    assert!(json.contains("\"cross_cohort_authorized\":false"));
+    assert!(json.contains("\"approved_retention_expiry\":\"2027-01-01\""));
+    assert!(json.contains("\"submissions\":[{\"submission_id\":\"submission-1\",\"files\":[{"));
+    assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
+    assert!(!json.contains("author_key"));
+    assert!(!json.contains("cohort_id\":\"cohort-a"));
+    assert_eq!(manifest.to_json_bytes(), json.as_bytes());
+}
+
+#[test]
+fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
+    let mut artifacts = BTreeMap::new();
+    for name in PackageDigestManifest::REQUIRED_ARTIFACTS {
+        artifacts.insert(
+            name.to_owned(),
+            format!("synthetic {name} bytes").into_bytes(),
+        );
+    }
+    artifacts.insert("content/sample.txt".to_owned(), b"abc".to_vec());
+    let digest = PackageDigestManifest::from_artifact_bytes(
+        "package-fixture-1",
+        "1.0.0",
+        &"c".repeat(64),
+        &artifacts,
+    )
+    .expect("complete artifact bytes should produce a valid digest manifest");
+    assert_eq!(digest.entries["content/sample.txt"], SHA_ABC);
+    assert_eq!(digest.entries.len(), 6);
+    assert_eq!(digest.digest_files_map(), &digest.entries);
+    let json = digest.to_json_string();
+    assert!(json.contains("\"files\":{"));
+    assert!(json.contains("\"manifest.json\":"));
+    assert!(json.contains("\"content/sample.txt\":\""));
+
+    let mut missing = artifacts;
+    missing.remove("split_proof.json");
+    assert_eq!(
+        PackageDigestManifest::from_artifact_bytes(
+            "package-fixture-1",
+            "1.0.0",
+            &"c".repeat(64),
+            &missing,
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("missing_required_digest_entry")
+    );
+}

@@ -62,6 +62,26 @@ fn require_lower_sha256(value: &str, reason: &'static str) -> Result<(), Dataset
     }
 }
 
+fn json_quote(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                output.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => output.push(other),
+        }
+    }
+    output.push('"');
+    output
+}
+
 /// One immutable file reference inside the package manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageFileReference {
@@ -112,6 +132,19 @@ impl PackageFileReference {
             return Err(DatasetError::InvalidInput("content_hash_mismatch"));
         }
         Ok(())
+    }
+
+    /// Deterministic JSON object for `manifest.json`.
+    pub fn to_json_string(&self) -> String {
+        format!(
+            "{{\"file_id\":{},\"path\":{},\"media_type\":{},\"encoding\":{},\"byte_length\":{},\"content_sha256\":{}}}",
+            json_quote(&self.file_id),
+            json_quote(&self.path),
+            json_quote(&self.media_type),
+            json_quote(&self.encoding),
+            self.byte_length,
+            json_quote(&self.content_sha256)
+        )
     }
 }
 
@@ -360,6 +393,106 @@ impl PackageDigestManifest {
     /// the model-side pilot resolver.
     pub fn digest_files_map(&self) -> &BTreeMap<String, String> {
         &self.entries
+    }
+
+    /// Build a digest manifest from exact artifact bytes. Every supplied path
+    /// is hashed; required artifact coverage is still enforced by `validate`.
+    pub fn from_artifact_bytes(
+        package_id: &str,
+        package_version: &str,
+        package_sha256: &str,
+        artifacts: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, DatasetError> {
+        let entries = artifacts
+            .iter()
+            .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
+            .collect();
+        let digest = Self {
+            package_id: package_id.to_owned(),
+            package_version: package_version.to_owned(),
+            package_sha256: package_sha256.to_owned(),
+            entries,
+        };
+        digest.validate()?;
+        Ok(digest)
+    }
+
+    /// Deterministic JSON for `digests.json`. The `files` object is the shared
+    /// map consumed by the model-side `PilotPackageResolver`.
+    pub fn to_json_string(&self) -> String {
+        let entries = self
+            .entries
+            .iter()
+            .map(|(path, digest)| format!("{}:{}", json_quote(path), json_quote(digest)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"package_id\":{},\"package_version\":{},\"package_sha256\":{},\"files\":{{{}}}}}",
+            json_quote(&self.package_id),
+            json_quote(&self.package_version),
+            json_quote(&self.package_sha256),
+            entries
+        )
+    }
+}
+
+impl PackageSubmission {
+    /// Deterministic JSON object for one manifest submission.
+    pub fn to_json_string(&self) -> String {
+        let files = self
+            .files
+            .iter()
+            .map(PackageFileReference::to_json_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"submission_id\":{},\"files\":[{}]}}",
+            json_quote(&self.submission_id),
+            files
+        )
+    }
+}
+
+impl PackageManifest {
+    /// Deterministic compact JSON accepted by the shared M1 pilot resolver.
+    pub fn to_json_string(&self) -> String {
+        let authorization = &self.authorization;
+        let cohort_ids = authorization
+            .cohort_ids
+            .iter()
+            .map(|cohort| json_quote(cohort))
+            .collect::<Vec<_>>()
+            .join(",");
+        let submissions = self
+            .submissions
+            .iter()
+            .map(PackageSubmission::to_json_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"authorization\":{{\"authorization_id\":{},\"policy_version\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{},\"authorized_by\":{},\"authorized_on\":{}}},\"approved_retention_expiry\":{},\"submissions\":[{}]}}",
+            json_quote(&self.schema_version),
+            json_quote(&self.package_id),
+            json_quote(&self.package_version),
+            json_quote(&self.ontology_version),
+            json_quote(&authorization.authorization_id),
+            json_quote(&authorization.policy_version),
+            json_quote(&authorization.assignment_id),
+            cohort_ids,
+            if authorization.cross_cohort_authorized {
+                "true"
+            } else {
+                "false"
+            },
+            json_quote(&authorization.authorized_by),
+            json_quote(&authorization.authorized_on),
+            json_quote(&self.approved_retention_expiry),
+            submissions
+        )
+    }
+
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        self.to_json_string().into_bytes()
     }
 }
 
