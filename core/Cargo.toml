@@ -4,8 +4,18 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+default = []
+python = ["dep:pyo3"]
+
 [dependencies]
 base64 = "0.22"
 icu_casemap = "=1.3.0"
+pyo3 = { version = "0.27", features = ["auto-initialize"], optional = true }
 sha2 = "0.10"
 unicode-normalization = "=0.1.22"
+
+[[test]]
+name = "embedding"
+path = "tests/embedding.rs"
+required-features = ["python"]
