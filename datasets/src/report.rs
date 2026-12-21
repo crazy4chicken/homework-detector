@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::validation::{is_sha256_hex, require_present};
-use crate::{DatasetError, EvaluationBundle, EvaluationRunRecord};
+use crate::{CleanupRecord, DatasetError, EvaluationBundle, EvaluationRunRecord};
 
 /// Small dependency-free JSON-like value for aggregate evaluator report maps.
 /// Raw submission content must never be placed in these values.
@@ -242,5 +242,33 @@ impl EvaluationReport {
             ));
         }
         Ok(())
+    }
+
+    /// Verify the report's cleanup reference names the supplied audit record
+    /// and that the record's affected report versions include this report.
+    pub fn validate_cleanup_reference(&self, cleanup: &CleanupRecord) -> Result<(), DatasetError> {
+        cleanup.validate()?;
+        let report_reference = format!("{}@{}", self.report_id, self.report_version);
+        match &self.cleanup_record_reference {
+            Some(reference) => {
+                if reference != &cleanup.cleanup_id {
+                    return Err(DatasetError::InvalidInput("cleanup_reference_mismatch"));
+                }
+                if !cleanup
+                    .affected_report_versions
+                    .iter()
+                    .any(|version| version == &report_reference)
+                {
+                    return Err(DatasetError::InvalidInput(
+                        "report_missing_from_cleanup_record",
+                    ));
+                }
+                Ok(())
+            }
+            None if self.status == EvaluationReportStatus::Final => Err(
+                DatasetError::InvalidInput("final_report_missing_cleanup_reference"),
+            ),
+            None => Ok(()),
+        }
     }
 }

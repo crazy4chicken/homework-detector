@@ -1794,6 +1794,26 @@ fn evaluation_report_binds_to_the_sealed_bundle_identity_and_digest() {
         report.validate_for_run_record(&wrong_run),
         Err(DatasetError::InvalidInput("report_evaluator_mismatch"))
     );
+    let cleanup = valid_cleanup_record();
+    assert_eq!(report.validate_cleanup_reference(&cleanup), Ok(()));
+    let mut final_report = report.clone();
+    final_report.status = EvaluationReportStatus::Final;
+    final_report.cleanup_record_reference = Some("cleanup-fixture-1".to_owned());
+    assert_eq!(final_report.validate_cleanup_reference(&cleanup), Ok(()));
+    let mut wrong_cleanup = cleanup.clone();
+    wrong_cleanup.cleanup_id = "cleanup-other".to_owned();
+    assert_eq!(
+        final_report.validate_cleanup_reference(&wrong_cleanup),
+        Err(DatasetError::InvalidInput("cleanup_reference_mismatch"))
+    );
+    let mut uncovered = cleanup;
+    uncovered.affected_report_versions.clear();
+    assert_eq!(
+        final_report.validate_cleanup_reference(&uncovered),
+        Err(DatasetError::InvalidInput(
+            "report_missing_from_cleanup_record"
+        ))
+    );
     let mut wrong_hash = report;
     wrong_hash.bundle_sha256 = hex_hash(9);
     assert_eq!(
