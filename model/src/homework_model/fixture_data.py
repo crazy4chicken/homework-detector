@@ -157,6 +157,8 @@ def build_development_fixture() -> dict[str, Any]:
     examples = []
     companion_metadata: dict[str, dict[str, Any]] = {}
     strata: dict[str, dict[str, str]] = {}
+    assignments: dict[str, str] = {}
+    calibration_parts: dict[str, str] = {}
     for example_id, left_id, right_id, label, split, group in _EXAMPLES:
         examples.append(
             {
@@ -181,6 +183,12 @@ def build_development_fixture() -> dict[str, Any]:
             "cohort_size": "small" if modality == "text" else "large",
             "assignment_family": "writing" if modality == "text" else "programming",
         }
+        assignments[example_id] = (
+            "synthetic-assignment-writing" if modality == "text" else "synthetic-assignment-programming"
+        )
+        if split == "calibration":
+            # Deterministic group-disjoint fit/check partition for the synthetic unit fixture.
+            calibration_parts[example_id] = "fit" if group in ("cal-g1", "cal-g2") else "check"
     evidence = _build_evidence()
     return {
         "schema": FIXTURE_SCHEMA,
@@ -198,6 +206,8 @@ def build_development_fixture() -> dict[str, Any]:
         "examples": examples,
         "companion_metadata": companion_metadata,
         "strata": strata,
+        "assignments": assignments,
+        "calibration_parts": calibration_parts,
         "evidence": evidence,
         "split_proof": {
             "kind": "synthetic-fixture",

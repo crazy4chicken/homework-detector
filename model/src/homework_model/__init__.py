@@ -9,8 +9,12 @@ from .calibration import (
     CalibrationQuality,
     CalibrationReport,
     Calibrator,
+    MIN_GROUPS,
+    MIN_NEGATIVES,
+    MIN_POSITIVES,
     PlattParameters,
     ReliabilityBin,
+    SupportRecord,
     fit_calibrator,
 )
 from .dataset import (
@@ -34,6 +38,7 @@ from .errors import (
     EvaluationError,
     FeatureError,
     ModelError,
+    PackageError,
     SplitLeakageError,
     TrainingError,
     ValidationError,
@@ -53,6 +58,7 @@ from .evaluation import (
     ablation_config_name,
 )
 from .features import FEATURE_NAMES, extract_pair_features
+from .pilot_package import PilotPackageResolver
 from .scoring import LinearScorer, ScoringArtifact
 from .selection import compare_candidates
 from .training import LinearTrainer, Trainer, TrainingConfig
@@ -88,10 +94,15 @@ __all__ = [
     "Label",
     "LinearScorer",
     "LinearTrainer",
+    "MIN_GROUPS",
+    "MIN_NEGATIVES",
+    "MIN_POSITIVES",
     "MediaType",
     "MetricEstimate",
     "ModelError",
     "ModelEvaluator",
+    "PackageError",
+    "PilotPackageResolver",
     "PlattParameters",
     "REQUIRED_ABLATION_FAMILIES",
     "ReliabilityBin",
@@ -99,6 +110,7 @@ __all__ = [
     "ScoringArtifact",
     "Split",
     "SplitLeakageError",
+    "SupportRecord",
     "Trainer",
     "TrainingConfig",
     "TrainingError",

@@ -84,10 +84,12 @@ class MetricTests(unittest.TestCase):
     def test_every_primary_metric_has_ci_slice_and_coverage_context(self) -> None:
         report = self.evaluator.evaluate(self.examples, self.metadata)
         for name, estimate in report.metrics.items():
-            self.assertEqual(estimate.status, "ok", name)
-            self.assertIsNotNone(estimate.ci_low, name)
-            self.assertIsNotNone(estimate.ci_high, name)
-            self.assertLessEqual(estimate.ci_low, estimate.ci_high, name)
+            # Only 2 independent groups are present (<5), so intervals must be unavailable.
+            self.assertEqual(estimate.status, "ci_unavailable", name)
+            self.assertIsNone(estimate.ci_low, name)
+            self.assertIsNone(estimate.ci_high, name)
+            self.assertEqual(estimate.bootstrap_draws, 80, name)
+            self.assertEqual(estimate.valid_draws, 0, name)
         self.assertEqual(report.slices["modality"]["text"]["average_precision"].value, 1.0)
         self.assertEqual(set(report.slices["modality"]), {"text", "code"})
         self.assertEqual(report.coverage["mode"], "exhaustive")
@@ -136,7 +138,7 @@ class MetricTests(unittest.TestCase):
         mixed[0] = DatasetExample("p1", "l1", "r1", Label.COPYING_POSITIVE, Split.CALIBRATION, "g1")
         with self.assertRaises(EvaluationError) as mixed_error:
             self.evaluator.evaluate(mixed, self.metadata)
-        self.assertEqual(mixed_error.exception.code, "mixed_splits")
+        self.assertEqual(mixed_error.exception.code, "split_lock_violation")
 
         partial = dict(self.metadata)
         partial.pop("p1")
@@ -291,16 +293,37 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["mean_iou"], 1.0)
         self.assertEqual(evidence["top_evidence_contains_copied_passage_rate"], 1.0)
 
-    def test_invalid_span_offset_or_hash_fails_validity(self) -> None:
-        wrong_hash = "0" * 64
-        gold = {"p1": (EvidenceSpan("left", 0, 10, wrong_hash),)}
+    def test_invalid_span_offset_fails_validity(self) -> None:
+        left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash),)}
         predicted = {"p1": (EvidenceSpan("left", 0, 999),)}
         report = ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
             self.examples, self.metadata
         )
         self.assertEqual(report.evidence["status"], "failed")
         self.assertLess(report.evidence["offset_validity"], 1.0)
-        self.assertLess(report.evidence["hash_validity"], 1.0)
+
+    def test_hash_mismatch_from_resolver_raises_typed_error(self) -> None:
+        wrong_hash = "0" * 64
+        gold = {"p1": (EvidenceSpan("left", 0, 10, wrong_hash),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, 10),)}
+        with self.assertRaises(EvaluationError) as context:
+            ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
+                self.examples, self.metadata
+            )
+        self.assertEqual(context.exception.code, "content_hash_mismatch")
+
+    def test_non_utf8_resolver_content_raises_typed_error(self) -> None:
+        data = b"\xff\xfe invalid utf8"
+        self.content["l1"] = data
+        span_hash = hashlib.sha256(data).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, len(data), span_hash),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, len(data)),)}
+        with self.assertRaises(EvaluationError) as context:
+            ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
+                self.examples, self.metadata
+            )
+        self.assertEqual(context.exception.code, "invalid_utf8")
 
     def test_evidence_unavailable_without_spans(self) -> None:
         report = ModelEvaluator(
@@ -333,7 +356,135 @@ class ProtocolAndIntegrityTests(unittest.TestCase):
         report = evaluator.evaluate(build_examples(), build_metadata())
         self.assertEqual(scorer.artifact_sha256, before)
         self.assertEqual(report.provenance["scorer_artifact_sha256"], before)
-        self.assertEqual(report.provenance["evaluator_version"], "1.0.0")
+        self.assertEqual(report.provenance["evaluator_version"], "1.1.0")
+
+
+class AmendedContractTests(unittest.TestCase):
+    def _examples_groups(self, n_groups: int = 5, per_group: int = 2):
+        examples = []
+        metadata = {}
+        scores = {}
+        assignments = {}
+        for group_index in range(n_groups):
+            for item_index in range(per_group):
+                example_id = f"g{group_index}-{item_index}"
+                positive = item_index % 2 == 0
+                examples.append(
+                    DatasetExample(
+                        example_id,
+                        f"{example_id}-l",
+                        f"{example_id}-r",
+                        Label.COPYING_POSITIVE if positive else Label.UNRELATED_NEGATIVE,
+                        Split.TEST,
+                        f"group-{group_index}",
+                    )
+                )
+                metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}")
+                scores[example_id] = (0.85 - 0.02 * group_index) if positive else (0.15 + 0.01 * group_index)
+                assignments[example_id] = "assignment-a"
+        return examples, metadata, scores, assignments
+
+    def test_default_bootstrap_contract_is_1000_draws_seed_42_and_90_percent_target(self) -> None:
+        default = EvaluationConfig()
+        self.assertEqual(default.bootstrap_resamples, 1000)
+        self.assertEqual(default.bootstrap_seed, 42)
+        self.assertEqual(default.fixed_precision, 0.90)
+        self.assertEqual(default.review_budget_k, 10)
+        self.assertEqual(default.confidence_level, 0.95)
+
+    def test_five_groups_yield_deterministic_bootstrap_ci(self) -> None:
+        examples, metadata, scores, assignments = self._examples_groups()
+        context = EvaluationContext(raw_scores=scores, assignments=assignments)
+        cfg = EvaluationConfig(bootstrap_resamples=40, bootstrap_seed=42, review_budget_k=10)
+        first = ModelEvaluator(context=context, config=cfg).evaluate(examples, metadata)
+        second = ModelEvaluator(context=context, config=cfg).evaluate(examples, metadata)
+        self.assertEqual(first, second)
+        estimate = first.metrics["average_precision"]
+        self.assertEqual(estimate.status, "ok")
+        self.assertIsNotNone(estimate.ci_low)
+        self.assertIsNotNone(estimate.ci_high)
+        self.assertEqual(estimate.bootstrap_draws, 40)
+        self.assertGreater(estimate.valid_draws, 0)
+        self.assertEqual(first.metrics["precision_at_k_per_assignment"].value, 0.5)
+        self.assertEqual(first.metrics["recall_at_k_per_assignment"].value, 1.0)
+
+    def test_synthetic_examples_are_excluded_from_test_metrics_and_counted(self) -> None:
+        examples, metadata, scores, assignments = self._examples_groups()
+        metadata["g0-0"] = CompanionMetadata(None, True, "adj-g0-0")
+        report = ModelEvaluator(
+            context=EvaluationContext(raw_scores=scores, assignments=assignments),
+            config=EvaluationConfig(bootstrap_resamples=10, bootstrap_seed=42),
+        ).evaluate(examples, metadata)
+        self.assertEqual(report.exclusions["synthetic"], 1)
+        self.assertEqual(report.dataset["n_usable"], len(examples) - 1)
+        self.assertEqual(report.dataset["n_synthetic_excluded"], 1)
+
+    def test_per_assignment_top_k_precision_and_recall_are_macro_averaged(self) -> None:
+        data = [
+            ("a-p1", 0.9, True, "a"),
+            ("a-n1", 0.8, False, "a"),
+            ("a-n2", 0.7, False, "a"),
+            ("a-p2", 0.6, True, "a"),
+            ("b-p1", 0.95, True, "b"),
+            ("b-n1", 0.5, False, "b"),
+            ("b-n2", 0.4, False, "b"),
+            ("b-p2", 0.3, True, "b"),
+        ]
+        examples = []
+        metadata = {}
+        scores = {}
+        assignments = {}
+        for example_id, score, positive, assignment in data:
+            examples.append(
+                DatasetExample(
+                    example_id,
+                    f"{example_id}-l",
+                    f"{example_id}-r",
+                    Label.COPYING_POSITIVE if positive else Label.UNRELATED_NEGATIVE,
+                    Split.TEST,
+                    f"group-{assignment}",
+                )
+            )
+            metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}")
+            scores[example_id] = score
+            assignments[example_id] = assignment
+        cfg = EvaluationConfig(bootstrap_resamples=0, review_budget_k=2)
+        report = ModelEvaluator(
+            context=EvaluationContext(raw_scores=scores, assignments=assignments),
+            config=cfg,
+        ).evaluate(examples, metadata)
+        self.assertAlmostEqual(report.metrics["precision_at_k_per_assignment"].value, 0.5)
+        self.assertAlmostEqual(report.metrics["recall_at_k_per_assignment"].value, 0.5)
+
+    def test_equal_score_ties_are_grouped_for_pr_metrics(self) -> None:
+        data = [
+            ("p1", 0.8, True),
+            ("n1", 0.8, False),
+            ("p2", 0.5, True),
+            ("n2", 0.5, False),
+        ]
+        examples = []
+        metadata = {}
+        scores = {}
+        for example_id, score, positive in data:
+            examples.append(
+                DatasetExample(
+                    example_id,
+                    f"{example_id}-l",
+                    f"{example_id}-r",
+                    Label.COPYING_POSITIVE if positive else Label.UNRELATED_NEGATIVE,
+                    Split.TEST,
+                    f"group-{example_id}",
+                )
+            )
+            metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}")
+            scores[example_id] = score
+        report = ModelEvaluator(
+            context=EvaluationContext(raw_scores=scores),
+            config=EvaluationConfig(bootstrap_resamples=0),
+        ).evaluate(examples, metadata)
+        self.assertAlmostEqual(report.metrics["average_precision"].value, 0.5)
+        self.assertAlmostEqual(report.metrics["pr_auc"].value, 0.625)
 
 
 if __name__ == "__main__":

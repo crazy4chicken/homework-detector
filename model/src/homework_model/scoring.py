@@ -37,7 +37,7 @@ class ScoringArtifact:
         if len(self.features) != len(self.weights):
             raise ArtifactError("scoring artifact features and weights differ in length")
         if len(set(self.features)) != len(self.features):
-            raise ArtifactError("scoring artifact feature names must be unique")
+            raise ArtifactError("scoring artifact feature names must be unique", code="duplicate_feature_name")
         if any(not isinstance(name, str) or not name for name in self.features):
             raise ArtifactError("scoring artifact feature names must be non-empty strings")
         if not math.isfinite(self.bias):

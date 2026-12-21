@@ -41,7 +41,7 @@ __all__ = [
 ]
 
 ReportT = TypeVar("ReportT", covariant=True)
-EVALUATOR_VERSION = "1.0.0"
+EVALUATOR_VERSION = "1.1.0"
 
 LABEL_DEFINITIONS: Mapping[str, str] = {
     Label.COPYING_POSITIVE.value: "adjudicated copying positive (ranking target class 1)",
@@ -92,12 +92,12 @@ class Evaluator(Protocol[ReportT]):
 class EvaluationConfig:
     """Deterministic evaluation settings recorded in every report."""
 
-    bootstrap_resamples: int = 200
-    bootstrap_seed: int = 20260101
+    bootstrap_resamples: int = 1000
+    bootstrap_seed: int = 42
     confidence_level: float = 0.95
     review_budget_k: int = 10
     review_capacity: int = 10
-    fixed_precision: float = 0.8
+    fixed_precision: float = 0.90
     min_group_size: int = 2
 
     def __post_init__(self) -> None:
@@ -122,6 +122,8 @@ class MetricEstimate:
     ci_high: float | None
     n: int
     status: str
+    bootstrap_draws: int = 0
+    valid_draws: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +158,8 @@ class EvaluationContext:
     fully_explained_ids: frozenset[str] = field(default_factory=frozenset)
     ablation_scores: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     split_proof: Mapping[str, Any] = field(default_factory=dict)
+    assignments: Mapping[str, str] = field(default_factory=dict)
+    canonical_pair_ids: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +183,7 @@ class EvaluationReport:
     ablation_matrix_missing: tuple[str, ...]
     compute_cost: Mapping[str, Any]
     provenance: Mapping[str, str]
+    exclusions: Mapping[str, int]
 
     def to_dict(self) -> dict[str, Any]:
         return to_jsonable(self)
@@ -191,33 +196,53 @@ class _Ranked:
     target: int
     group: str
     hard_negative_class: str | None
+    assignment: str = "unassigned"
+    tie_key: str = ""
+
+
+def _grouped_pr_points(rows: Sequence[_Ranked]) -> list[tuple[float, float]]:
+    """Precision/recall points over distinct score thresholds (no tie splitting)."""
+    positives = sum(row.target for row in rows)
+    if positives == 0 or not rows:
+        return []
+    points: list[tuple[float, float]] = []
+    hits = 0
+    total = 0
+    index = 0
+    while index < len(rows):
+        score = rows[index].score
+        end = index
+        group_positives = 0
+        while end < len(rows) and rows[end].score == score:
+            group_positives += rows[end].target
+            end += 1
+        hits += group_positives
+        total += end - index
+        points.append((hits / positives, hits / total))
+        index = end
+    return points
 
 
 def _average_precision(rows: Sequence[_Ranked]) -> float | None:
-    positives = sum(row.target for row in rows)
-    if positives == 0:
+    points = _grouped_pr_points(rows)
+    if not points:
         return None
-    hits = 0
     total = 0.0
-    for rank, row in enumerate(rows, 1):
-        if row.target == 1:
-            hits += 1
-            total += hits / rank
-    return total / positives
+    previous_recall = 0.0
+    for recall, precision in points:
+        total += (recall - previous_recall) * precision
+        previous_recall = recall
+    return total
 
 
 def _pr_auc(rows: Sequence[_Ranked]) -> float | None:
-    positives = sum(row.target for row in rows)
-    if positives == 0:
+    points = _grouped_pr_points(rows)
+    if not points:
         return None
-    hits = 0
+    area = 0.0
     previous_recall = 0.0
     previous_precision = 1.0
-    area = 0.0
-    for rank, row in enumerate(rows, 1):
-        hits += row.target
-        recall = hits / positives
-        precision = hits / rank
+    for recall, precision in points:
         area += (recall - previous_recall) * (precision + previous_precision) / 2.0
         previous_recall = recall
         previous_precision = precision
@@ -251,6 +276,31 @@ def _recall_at_fixed_precision(rows: Sequence[_Ranked], target_precision: float)
     return best
 
 
+def _per_assignment_top_k(rows: Sequence[_Ranked], k: int, *, recall: bool) -> float | None:
+    """Macro-average of precision@k or recall@k over assignments with a denominator."""
+    by_assignment: dict[str, list[_Ranked]] = {}
+    for row in rows:
+        by_assignment.setdefault(row.assignment, []).append(row)
+    values: list[float] = []
+    for assignment in sorted(by_assignment):
+        members = sorted(
+            by_assignment[assignment], key=lambda row: (-row.score, row.tie_key, row.example_id)
+        )
+        if not members:
+            continue
+        top = members[:k]
+        if recall:
+            positives = sum(row.target for row in members)
+            if positives == 0:
+                continue
+            values.append(sum(row.target for row in top) / positives)
+        else:
+            values.append(sum(row.target for row in top) / len(top))
+    if not values:
+        return None
+    return math.fsum(values) / len(values)
+
+
 def _quantile(sorted_values: Sequence[float], q: float) -> float:
     if len(sorted_values) == 1:
         return sorted_values[0]
@@ -267,27 +317,28 @@ def _bootstrap_interval(
     rows: Sequence[_Ranked],
     metric: Callable[[Sequence[_Ranked]], float | None],
     config: EvaluationConfig,
-) -> tuple[float | None, float | None]:
+) -> tuple[float | None, float | None, int, int]:
     if config.bootstrap_resamples == 0:
-        return None, None
+        return None, None, 0, 0
     groups = sorted({row.group for row in rows})
-    if not groups:
-        return None, None
+    draws = config.bootstrap_resamples
+    if len(groups) < 5:
+        return None, None, draws, 0
     by_group: dict[str, list[_Ranked]] = {group: [row for row in rows if row.group == group] for group in groups}
     rng = random.Random(config.bootstrap_seed)
     samples: list[float] = []
-    for _ in range(config.bootstrap_resamples):
+    for _ in range(draws):
         drawn = [by_group[groups[rng.randrange(len(groups))]] for _ in range(len(groups))]
         resampled = [row for block in drawn for row in block]
-        resampled.sort(key=lambda row: (-row.score, row.example_id))
+        resampled.sort(key=lambda row: (-row.score, row.tie_key, row.example_id))
         value = metric(resampled)
         if value is not None and math.isfinite(value):
             samples.append(value)
     if not samples:
-        return None, None
+        return None, None, draws, 0
     samples.sort()
     alpha = (1.0 - config.confidence_level) / 2.0
-    return _quantile(samples, alpha), _quantile(samples, 1.0 - alpha)
+    return _quantile(samples, alpha), _quantile(samples, 1.0 - alpha), draws, len(samples)
 
 
 def _estimate(
@@ -299,12 +350,26 @@ def _estimate(
 ) -> MetricEstimate:
     value = metric(rows)
     if value is None or not math.isfinite(value):
-        return MetricEstimate(value=None, ci_low=None, ci_high=None, n=len(rows), status="insufficient_data")
+        return MetricEstimate(
+            value=None, ci_low=None, ci_high=None, n=len(rows), status="insufficient_data",
+            bootstrap_draws=0, valid_draws=0,
+        )
     if not bootstrap:
-        return MetricEstimate(value=value, ci_low=None, ci_high=None, n=len(rows), status="ok")
-    low, high = _bootstrap_interval(rows, metric, config)
-    status = "ok" if low is not None and high is not None else "no_ci"
-    return MetricEstimate(value=value, ci_low=low, ci_high=high, n=len(rows), status=status)
+        return MetricEstimate(
+            value=value, ci_low=None, ci_high=None, n=len(rows), status="ok",
+            bootstrap_draws=0, valid_draws=0,
+        )
+    low, high, draws, valid_draws = _bootstrap_interval(rows, metric, config)
+    status = "ok" if low is not None and high is not None else "ci_unavailable"
+    return MetricEstimate(
+        value=value,
+        ci_low=low,
+        ci_high=high,
+        n=len(rows),
+        status=status,
+        bootstrap_draws=draws,
+        valid_draws=valid_draws,
+    )
 
 
 def _metric_functions(config: EvaluationConfig) -> Mapping[str, Callable[[Sequence[_Ranked]], float | None]]:
@@ -314,6 +379,12 @@ def _metric_functions(config: EvaluationConfig) -> Mapping[str, Callable[[Sequen
         "recall_at_k": lambda rows: _recall_at_k(rows, config.review_budget_k),
         "precision_at_capacity": lambda rows: _precision_at_capacity(rows, config.review_capacity),
         "recall_at_fixed_precision": lambda rows: _recall_at_fixed_precision(rows, config.fixed_precision),
+        "precision_at_k_per_assignment": lambda rows: _per_assignment_top_k(
+            rows, config.review_budget_k, recall=False
+        ),
+        "recall_at_k_per_assignment": lambda rows: _per_assignment_top_k(
+            rows, config.review_budget_k, recall=True
+        ),
     }
 
 
@@ -344,6 +415,14 @@ def _resolve_metadata(
             raise EvaluationError("invalid hard-negative class", code="invalid_companion_metadata")
         if not isinstance(entry.synthetic, bool) or not isinstance(entry.adjudication_id, str):
             raise EvaluationError("invalid companion metadata fields", code="invalid_companion_metadata")
+        if entry.hard_negative_class is not None and example.label in (
+            Label.COPYING_POSITIVE,
+            Label.UNCERTAIN,
+        ):
+            raise EvaluationError(
+                "companion metadata conflicts with the exchange label",
+                code="conflicting_companion_metadata",
+            )
         resolved[example.example_id] = entry
     return resolved
 
@@ -352,8 +431,13 @@ def _rows_for(
     examples: Sequence[DatasetExample],
     scores: Mapping[str, float],
     metadata: Mapping[str, CompanionMetadata] | None,
+    *,
+    assignments: Mapping[str, str] | None = None,
+    canonical_pair_ids: Mapping[str, str] | None = None,
 ) -> list[_Ranked]:
     rows: list[_Ranked] = []
+    assignments = assignments or {}
+    canonical_pair_ids = canonical_pair_ids or {}
     for example in examples:
         if example.label == Label.UNCERTAIN:
             continue
@@ -375,9 +459,11 @@ def _rows_for(
                 target=1 if example.label == Label.COPYING_POSITIVE else 0,
                 group=example.source_group_id,
                 hard_negative_class=hard_negative,
+                assignment=assignments.get(example.example_id, "unassigned"),
+                tie_key=canonical_pair_ids.get(example.example_id, example.example_id),
             )
         )
-    rows.sort(key=lambda row: (-row.score, row.example_id))
+    rows.sort(key=lambda row: (-row.score, row.tie_key, row.example_id))
     return rows
 
 
@@ -483,12 +569,23 @@ def _evaluate_evidence(
                 content = resolver(side_submission[span.side])
             except Exception as exc:  # authorized resolver failure is reported, never content
                 raise EvaluationError("content resolver failed", code="resolver_failed") from exc
+            if not isinstance(content, (bytes, bytearray)):
+                raise EvaluationError("content resolver returned non-bytes content", code="invalid_resolver_content")
+            try:
+                bytes(content).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise EvaluationError("content resolver returned non-UTF-8 content", code="invalid_utf8") from exc
             if 0 <= span.start < span.end <= len(content):
                 valid_offset += 1
             if span.content_hash is not None:
                 hash_checked += 1
-                if span.content_hash.lower() == sha256_hex(content):
+                if span.content_hash.lower() == sha256_hex(bytes(content)):
                     hash_valid += 1
+                else:
+                    raise EvaluationError(
+                        "evidence content hash does not match resolver content",
+                        code="content_hash_mismatch",
+                    )
         for side in ("left", "right"):
             gold_side = [span for span in gold if span.side == side]
             predicted_side = [span for span in predicted if span.side == side]
@@ -641,31 +738,19 @@ class ModelEvaluator:
             "artifact_id": artifact.artifact_id,
             "artifact_sha256": calibrator.artifact_sha256,
             "stratum_names": list(artifact.stratum_names),
-            "support_counts": {key: count for key, count in artifact.support_counts},
+            "support_records": [record.to_dict() for record in artifact.support_records],
             "applicability_domain": {key: [low, high] for key, low, high in artifact.applicability},
             "outcome_status_counts": status_counts,
             "risk_band_policy": "core-owned thresholds; model calibration emits no risk band",
         }
         if report is not None:
-            quality = report.quality
-            section["quality"] = {
-                "status": quality.status,
-                "n_held_out": quality.n_held_out,
-                "brier": quality.brier,
-                "log_loss": quality.log_loss,
-                "ece": quality.ece,
-                "interval_coverage": quality.interval_coverage,
-                "reliability_bins": [
-                    {
-                        "lower": item.lower,
-                        "upper": item.upper,
-                        "count": item.count,
-                        "mean_predicted": item.mean_predicted,
-                        "observed_rate": item.observed_rate,
-                    }
-                    for item in quality.reliability_bins
-                ],
+            section["quality"] = report.quality.to_dict()
+            section["stratum_quality"] = {
+                key: value.to_dict() for key, value in report.stratum_quality.items()
             }
+            section["supported_strata"] = list(report.supported_strata)
+            section["unsupported_strata"] = list(report.unsupported_strata)
+            section["calibration_exclusions"] = dict(report.excluded)
         return section
 
     def _ablations(
@@ -682,7 +767,13 @@ class ModelEvaluator:
             if family not in ABLATION_FAMILIES:
                 raise EvaluationError("unknown ablation family", code="unknown_ablation_family")
             present_families.add(family)
-            rows = _rows_for(examples, supplied[config_name], metadata)
+            rows = _rows_for(
+                examples,
+                supplied[config_name],
+                metadata,
+                assignments=self._context.assignments,
+                canonical_pair_ids=self._context.canonical_pair_ids,
+            )
             primary = _primary_metrics(rows, config, bootstrap=False)
             results[config_name] = {
                 "family": family,
@@ -710,17 +801,33 @@ class ModelEvaluator:
             seen_ids.add(example.example_id)
         splits = sorted({example.split.value for example in examples})
         if len(splits) != 1:
-            raise EvaluationError("evaluation must target one declared split", code="mixed_splits")
+            raise EvaluationError("evaluation must target one declared split", code="split_lock_violation")
         split_name = splits[0]
         metadata = _resolve_metadata(examples, companion_metadata)
-        scores = self._scores(examples)
-        rows = _rows_for(examples, scores, metadata)
+        exclusions: dict[str, int] = {"uncertain": 0, "synthetic": 0}
+        eligible_examples: list[DatasetExample] = []
+        for example in examples:
+            if example.label == Label.UNCERTAIN:
+                exclusions["uncertain"] += 1
+                continue
+            if split_name == "test" and metadata is not None and metadata[example.example_id].synthetic:
+                exclusions["synthetic"] += 1
+                continue
+            eligible_examples.append(example)
+        scores = self._scores(eligible_examples)
+        rows = _rows_for(
+            eligible_examples,
+            scores,
+            metadata,
+            assignments=self._context.assignments,
+            canonical_pair_ids=self._context.canonical_pair_ids,
+        )
         config = self._config
 
         metrics = _primary_metrics(rows, config)
 
         slice_values: dict[str, set[str]] = {}
-        for example in examples:
+        for example in eligible_examples:
             assignment = self._context.strata.get(example.example_id, {})
             for name, value in assignment.items():
                 slice_values.setdefault(str(name), set()).add(str(value))
@@ -740,7 +847,7 @@ class ModelEvaluator:
 
         composition: dict[str, int] = {}
         by_label: dict[str, int] = {}
-        for example in examples:
+        for example in eligible_examples:
             composition[example.split.value] = composition.get(example.split.value, 0) + 1
             by_label[example.label.value] = by_label.get(example.label.value, 0) + 1
         uncertain = sum(1 for example in examples if example.label == Label.UNCERTAIN)
@@ -780,13 +887,16 @@ class ModelEvaluator:
         provenance["review_capacity"] = str(config.review_capacity)
         provenance["fixed_precision"] = str(config.fixed_precision)
 
-        ablations, missing = self._ablations(examples, metadata, config)
+        ablations, missing = self._ablations(eligible_examples, metadata, config)
+        eligible_ids = {example.example_id for example in eligible_examples}
+        evidence_gold = {key: value for key, value in self._context.gold_spans.items() if key in eligible_ids}
+        evidence_predicted = {key: value for key, value in self._context.predicted_spans.items() if key in eligible_ids}
         compute_cost = {
             "examples_evaluated": len(rows),
             "examples_total": len(examples),
             "bootstrap_resamples": config.bootstrap_resamples,
             "bootstrap_metric_evaluations": config.bootstrap_resamples
-            * (1 + sum(len(values) for values in slice_values.values()) + 1),
+            * (len(metrics) + sum(len(values) * len(metrics) for values in slice_values.values())),
             "ablations_evaluated": len(ablations),
         }
         return EvaluationReport(
@@ -798,17 +908,18 @@ class ModelEvaluator:
                 "by_label": by_label,
                 "n_usable": len(rows),
                 "n_uncertain_excluded": uncertain,
+                "n_synthetic_excluded": exclusions["synthetic"],
             },
             label_definitions=dict(LABEL_DEFINITIONS),
             split_provenance=split_provenance,
             metrics=metrics,
             slices=slices,
             hard_negative_fpr=hard_negative,
-            calibration=self._calibration_section(examples, scores),
+            calibration=self._calibration_section(eligible_examples, scores),
             evidence=_evaluate_evidence(
-                examples,
-                self._context.gold_spans,
-                self._context.predicted_spans,
+                eligible_examples,
+                evidence_gold,
+                evidence_predicted,
                 self._context.content_resolver,
             ),
             groups=_group_section(rows, threshold, config.min_group_size),
@@ -818,4 +929,5 @@ class ModelEvaluator:
             ablation_matrix_missing=missing,
             compute_cost=compute_cost,
             provenance=provenance,
+            exclusions=exclusions,
         )

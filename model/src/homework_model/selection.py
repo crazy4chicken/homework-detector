@@ -85,7 +85,7 @@ def _candidates(artifact_dir: str | Path | None) -> tuple[list[_Candidate], dict
                 vector_dimension=stub.artifact.dimension,
                 artifact_id=stub.artifact_id,
                 artifact_sha256=stub.artifact_sha256,
-                score_texts=_feature_score(stub, "embedding_cosine"),
+                score_texts=_feature_score(stub, "max_cosine"),
             ),
             _Candidate(
                 name="hashed_ngram_shared_encoder",
@@ -94,7 +94,7 @@ def _candidates(artifact_dir: str | Path | None) -> tuple[list[_Candidate], dict
                 vector_dimension=encoder.artifact.dimension,
                 artifact_id=encoder.artifact_id,
                 artifact_sha256=encoder.artifact_sha256,
-                score_texts=_feature_score(encoder, "embedding_cosine"),
+                score_texts=_feature_score(encoder, "max_cosine"),
             ),
             _Candidate(
                 name="hashed_ngram_chunked_encoder",
@@ -103,7 +103,7 @@ def _candidates(artifact_dir: str | Path | None) -> tuple[list[_Candidate], dict
                 vector_dimension=encoder.artifact.dimension,
                 artifact_id=encoder.artifact_id,
                 artifact_sha256=encoder.artifact_sha256,
-                score_texts=_feature_score(encoder, "chunk_max_cosine"),
+                score_texts=_feature_score(encoder, "max_cosine"),
             ),
         ],
         manifest,
@@ -139,7 +139,7 @@ def compare_candidates(
     submissions = fixture["submissions"]
     strata = fixture.get("strata", {})
     candidates, manifest = _candidates(artifact_dir)
-    evaluation_config = config or EvaluationConfig(bootstrap_resamples=50)
+    evaluation_config = config or EvaluationConfig()
 
     results: list[dict[str, Any]] = []
     for candidate in candidates:

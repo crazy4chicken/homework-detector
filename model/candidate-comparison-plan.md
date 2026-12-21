@@ -1,42 +1,37 @@
-# Model Candidate Comparison Plan
+# Model Candidate Comparison Plan (amended for updated spec)
 
-Status: role A development selection plan, version 1.0.0. Implemented and verified against the deterministic synthetic development fixture only. This is not a real-data model selection or a formal evaluation claim; authorized `train` data from B is still required for any real candidate decision.
+Status: role A development plan, revised 2026-12-21 for the updated upstream spec. All candidate comparison outputs currently produced from the synthetic unit fixture are **unit/structural tests only**: they are not a pilot, effectiveness evidence, or a real model-selection decision. Real development measurements and model selection start only after the M2 formal split lock.
 
-Tracking: [model.task.md](model.task.md) M1 candidate comparison task; [evaluation-protocol.md](evaluation-protocol.md); [decisions/m0-model-decisions.md](decisions/m0-model-decisions.md).
+Tracking: [model.task.md](model.task.md), [evaluation-protocol.md](evaluation-protocol.md), [decisions/m0-model-decisions.md](decisions/m0-model-decisions.md).
 
-## 1. Candidate set
+## 1. Candidate set (planned experiment order)
 
-Encoders and baselines compared by `homework_model.selection.compare_candidates`:
+Per the updated model and core specs:
 
-| Candidate | Kind | Description |
+| Order | Candidate | Notes |
 | --- | --- | --- |
-| `exact_hash_baseline` | baseline | Exact raw UTF-8 SHA-256 equality (1.0 equal, 0.0 otherwise). |
-| `lexical_fuzzy_baseline` | baseline | `difflib.SequenceMatcher` ratio over NFKC-casefold-whitespace normalized text. |
-| `stub_simple_hashing_encoder` | encoder | Pinned simple/stub hashing encoder artifact, whole-document embedding cosine. |
-| `hashed_ngram_shared_encoder` | encoder | Frozen offline hashed n-gram shared encoder artifact, whole-document embedding cosine. |
-| `hashed_ngram_chunked_encoder` | encoder | Same frozen shared encoder, maximum chunk-pair cosine aggregation. |
+| 1 | `Qwen3-Embedding-0.6B` | First offline experiment; experiment candidate only, never a deployment dependency. Not installed or run in this repository snapshot. |
+| 2 | `Qwen3-Embedding-0.6B + LoRA` | Optional isolated experiment; LoRA trains only on the `train`/development split; record data version, adapter version, hyperparameters, seeds and compute cost. Never a dependency. |
+| baseline | Regularized logistic regression on fixed symmetric five features | `bilateral_min_coverage`, `max_char5_jaccard`, `max_cosine`, `robust_cohort_anomaly`, `missingness_flag`; missing values are represented by the missingness flag, never silently imputed. |
+| simpler baselines | `exact_hash_baseline`, `lexical_fuzzy_baseline` | Exact-hash baseline and lexical/fuzzy baseline for the REQ-043 comparison matrix. |
+| structural | `stub_simple_hashing_encoder`, frozen hashed-ngram shared encoder | Offline standalone/unit structural candidates only; not evidence of real effectiveness. |
 
-Optional candidates `Qwen3-Embedding-0.6B` and `Qwen3-Embedding-0.6B + LoRA` remain isolated experiment configurations and are not downloaded, installed, run, or required by this plan. If run later under authorized development data, they must follow the same split, manifest, seed, and label rules and must not become dependencies; LoRA trains on the development split only.
+Optional semantic candidates must follow the same split, manifest, seed and label rules. Core-owned chunks are 256 Unicode scalar values with overlap 64, batched 16 chunks at a time, ordered finite f32 vectors under one artifact for text/code/mixed.
 
-## 2. Selection data and split isolation
+## 2. Phase and split isolation
 
-- Candidate comparison reads `split == train` records only and excludes `uncertain` labels.
-- Calibration and test records are never scored, read for features, or used to set selection metrics. `tests/test_selection.py` verifies that removing or altering non-train records leaves every candidate metric and the selection unchanged.
-- No threshold is tuned; candidate selection only ranks candidates by their train-split ranking metrics. Calibration and formal evaluation remain separate stages.
+- No fitting, model selection, scorer/evaluator effectiveness outputs or development measurements occur before the M2 formal split lock and M0 approval. Synthetic unit outputs such as `reports/candidate-comparison.json` are explicitly structural/unit evidence and never pilot or effectiveness evidence.
+- Once the M2 split is locked, development selection reads only `train`/development records and excludes `uncertain` and synthetic examples from fitting/selection denominators; calibration and locked `test` are never used for selection or tuning.
+- Candidate comparison never reads `calibration` or `test` records; tests use synthetic unit fixtures and assert held-out records do not affect comparison output.
 
-## 3. Selection metrics, configuration, and rule
+## 3. Metrics, configuration and selection rule
 
-- Primary comparison metric: `average_precision` (PR-AUC family) from `ModelEvaluator` on the `train` split with declared strata and companion metadata.
-- Reported alongside: `pr_auc`, `recall_at_k`, `precision_at_capacity`, `recall_at_fixed_precision`, with cluster-bootstrap CIs by `source_group_id`.
-- Deterministic configuration: `bootstrap_resamples=50`, `bootstrap_seed=20260101`, `review_budget_k=10`, `review_capacity=10`, `fixed_precision=0.8`, `confidence_level=0.95`.
-- Selection rule: highest train-split `average_precision`; tie-break by higher `recall_at_k`, then higher `precision_at_capacity`, then lower vector dimension, then candidate name.
-- Deterministic compute-cost counters: `pairs_scored`, `vector_dimension`, `bootstrap_resamples`; no wall-clock claims.
+- Primary comparison metric: `average_precision` on the development split; also report `pr_auc`, per-assignment top-10 precision/recall macro-average, `recall_at_k`, `precision_at_capacity`, `recall_at_fixed_precision` (target precision 90% frozen on calibration/check), hard-negative FPR by class, slices, coverage context and deterministic compute cost.
+- Uncertainty: cluster-bootstrap by `source_group_id` using 1000 draws and seed 42; fewer than 5 groups yields unavailable intervals and is reported.
+- Selection rule: highest development-split `average_precision`; tie-break by recall at target precision, top-10 recall, top-10 precision, lower vector dimension, then candidate name. No threshold is tuned; thresholds/bands remain core-owned and calibration thresholds freeze only on held-out calibration/check.
+- Deterministic cost counters: `pairs_scored`, `vector_dimension`, `bootstrap_resamples`; no wall-clock claims.
 
-## 4. Output and provenance
-
-`schema=homework-model.candidate-comparison/1` records `fixture_id`, `synthetic`, `split=train`, the selection rule, evaluation configuration, and for each candidate: name, kind, description, vector dimension, encoder artifact id/SHA-256 (when applicable), per-metric value/CI/n/status, compute cost, and status. It records the selected candidate and explicit limitations.
-
-Commands:
+## 4. Commands and current output
 
 ```bash
 cd model
@@ -44,9 +39,9 @@ uv run --locked python -m homework_model compare --output reports/candidate-comp
 uv run --locked python -m homework_model verify-handoff
 ```
 
-The committed [reports/candidate-comparison.json](reports/candidate-comparison.json) is synthetic development evidence only. On the current synthetic fixture the exact-hash baseline has the highest train-split average precision; this fixture result is not evidence about real submissions and does not establish any model choice for production.
+`reports/candidate-comparison.json` is a synthetic unit/structural output only. Its previous `selected_candidate` is an internal unit-test artifact metric, not a real model selection claim. `reports/development-evaluation-report.json` is likewise a synthetic structural report example.
 
 ## 5. Exit evidence and limitations
 
-- Verified: 60 focused `unittest` tests pass, including candidate comparison determinism and train-only isolation; `debug` fixture checks pass.
-- Not verified or not run: real authorized `train` data comparison, optional Qwen/LoRA experiments, calibration/test threshold decisions, real-data formal report, B independent locked-test evaluation, and joint sign-off.
+- Verified on synthetic unit fixtures: candidate comparison determinism, train-only isolation, five-feature scorer boundary, typed failures and handoff verification (see model task tracker / 77 focused tests).
+- Not verified or not run: M0 human approval, authorized real `train` split, M2 split lock, `Qwen3-Embedding-0.6B`/LoRA experiments, M3 selection, real-data metrics, B independent evaluation, CPython 3.12 embedded parity, and sign-off.

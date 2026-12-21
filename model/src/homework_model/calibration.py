@@ -1,4 +1,13 @@
-"""Calibration fitting on the independent calibration split (REQ-033)."""
+"""Calibration fitting on the independent calibration fit partition (REQ-033).
+
+Amended contract: Platt scaling is fitted on the calibration fit partition
+only and checked on a disjoint held-out check partition. A stratum emits a
+numeric calibrated probability only when each partition has at least 20
+adjudicated positives, 20 negatives, and 5 independent groups for that stratum
+and the frozen quality rule (Brier and log loss no worse than a constant
+base-rate predictor) passes on the check partition. Otherwise the stratum is
+ordinal/uncalibrated only.
+"""
 
 from __future__ import annotations
 
@@ -19,15 +28,23 @@ __all__ = [
     "CalibrationQuality",
     "CalibrationReport",
     "Calibrator",
+    "MIN_GROUPS",
+    "MIN_NEGATIVES",
+    "MIN_POSITIVES",
     "PlattParameters",
     "ReliabilityBin",
+    "SupportRecord",
     "fit_calibrator",
 ]
 
-_SCHEMA = "homework-model.calibration-artifact/1"
+_SCHEMA = "homework-model.calibration-artifact/2"
 _TARGET = "copying_positive"
 _EPSILON = 1e-15
 _Z = 1.96
+MIN_POSITIVES = 20
+MIN_NEGATIVES = 20
+MIN_GROUPS = 5
+_CALIBRATION_PARTS = ("fit", "check")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +86,60 @@ class ReliabilityBin:
     mean_predicted: float | None
     observed_rate: float | None
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lower": self.lower,
+            "upper": self.upper,
+            "count": self.count,
+            "mean_predicted": self.mean_predicted,
+            "observed_rate": self.observed_rate,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SupportRecord:
+    """Fit/check support counts for one support stratum (or global)."""
+
+    key: str
+    fit_positives: int
+    fit_negatives: int
+    fit_groups: int
+    check_positives: int
+    check_negatives: int
+    check_groups: int
+    supported: bool
+    reason: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "fit_positives": self.fit_positives,
+            "fit_negatives": self.fit_negatives,
+            "fit_groups": self.fit_groups,
+            "check_positives": self.check_positives,
+            "check_negatives": self.check_negatives,
+            "check_groups": self.check_groups,
+            "supported": self.supported,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SupportRecord:
+        try:
+            return cls(
+                key=str(data["key"]),
+                fit_positives=int(data["fit_positives"]),
+                fit_negatives=int(data["fit_negatives"]),
+                fit_groups=int(data["fit_groups"]),
+                check_positives=int(data["check_positives"]),
+                check_negatives=int(data["check_negatives"]),
+                check_groups=int(data["check_groups"]),
+                supported=bool(data["supported"]),
+                reason=str(data["reason"]) if data.get("reason") is not None else None,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ArtifactError("invalid calibration support record") from exc
+
 
 @dataclass(frozen=True, slots=True)
 class CalibrationQuality:
@@ -79,6 +150,21 @@ class CalibrationQuality:
     ece: float | None
     interval_coverage: float | None
     reliability_bins: tuple[ReliabilityBin, ...]
+    base_rate_predictor_brier: float | None
+    base_rate_predictor_log_loss: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "n_held_out": self.n_held_out,
+            "brier": self.brier,
+            "log_loss": self.log_loss,
+            "ece": self.ece,
+            "interval_coverage": self.interval_coverage,
+            "reliability_bins": [item.to_dict() for item in self.reliability_bins],
+            "base_rate_predictor_brier": self.base_rate_predictor_brier,
+            "base_rate_predictor_log_loss": self.base_rate_predictor_log_loss,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,13 +175,20 @@ class CalibrationReport:
     reference_population: str
     base_rate: float
     n_fit_examples: int
+    n_check_examples: int
     n_positive: int
     n_negative: int
-    strata_support: Mapping[str, int]
+    support: Mapping[str, SupportRecord]
     stratum_names: tuple[str, ...]
     applicability_domain: Mapping[str, tuple[float, float]]
-    min_stratum_support: int
+    min_positives: int
+    min_negatives: int
+    min_groups: int
     quality: CalibrationQuality
+    stratum_quality: Mapping[str, CalibrationQuality]
+    excluded: Mapping[str, int]
+    supported_strata: tuple[str, ...]
+    unsupported_strata: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,12 +211,14 @@ class CalibrationArtifact:
     target: str
     reference_population: str
     base_rate: float
-    global_params: PlattParameters
+    global_params: PlattParameters | None
     strata_params: tuple[tuple[str, PlattParameters], ...]
-    support_counts: tuple[tuple[str, int], ...]
+    support_records: tuple[SupportRecord, ...]
     stratum_names: tuple[str, ...]
     applicability: tuple[tuple[str, float, float], ...]
-    min_stratum_support: int
+    min_positives: int
+    min_negatives: int
+    min_groups: int
     uncertainty_z: float = _Z
     schema: str = _SCHEMA
 
@@ -135,12 +230,14 @@ class CalibrationArtifact:
             "target": self.target,
             "reference_population": self.reference_population,
             "base_rate": self.base_rate,
-            "global_params": self.global_params.to_dict(),
+            "global_params": self.global_params.to_dict() if self.global_params is not None else None,
             "strata_params": {key: params.to_dict() for key, params in self.strata_params},
-            "support_counts": {key: count for key, count in self.support_counts},
+            "support_records": [record.to_dict() for record in self.support_records],
             "stratum_names": list(self.stratum_names),
             "applicability": {key: [low, high] for key, low, high in self.applicability},
-            "min_stratum_support": self.min_stratum_support,
+            "min_positives": self.min_positives,
+            "min_negatives": self.min_negatives,
+            "min_groups": self.min_groups,
             "uncertainty_z": self.uncertainty_z,
         }
 
@@ -151,26 +248,29 @@ class CalibrationArtifact:
         if data.get("schema") != _SCHEMA:
             raise ArtifactError("unsupported calibration artifact schema")
         try:
+            global_raw = data.get("global_params")
             return cls(
                 artifact_id=str(data["artifact_id"]),
                 version=str(data["version"]),
                 target=str(data["target"]),
                 reference_population=str(data["reference_population"]),
                 base_rate=float(data["base_rate"]),
-                global_params=PlattParameters.from_dict(data["global_params"]),
+                global_params=PlattParameters.from_dict(global_raw) if global_raw is not None else None,
                 strata_params=tuple(
                     (str(key), PlattParameters.from_dict(value))
                     for key, value in sorted(data.get("strata_params", {}).items())
                 ),
-                support_counts=tuple(
-                    (str(key), int(count)) for key, count in sorted(data.get("support_counts", {}).items())
+                support_records=tuple(
+                    SupportRecord.from_dict(item) for item in data.get("support_records", [])
                 ),
                 stratum_names=tuple(str(name) for name in data.get("stratum_names", [])),
                 applicability=tuple(
                     (str(key), float(bounds[0]), float(bounds[1]))
                     for key, bounds in sorted(data.get("applicability", {}).items())
                 ),
-                min_stratum_support=int(data.get("min_stratum_support", 0)),
+                min_positives=int(data.get("min_positives", MIN_POSITIVES)),
+                min_negatives=int(data.get("min_negatives", MIN_NEGATIVES)),
+                min_groups=int(data.get("min_groups", MIN_GROUPS)),
                 uncertainty_z=float(data.get("uncertainty_z", _Z)),
             )
         except (KeyError, TypeError, ValueError, IndexError) as exc:
@@ -204,7 +304,6 @@ def _fit_platt(rows: Sequence[tuple[float, float]]) -> PlattParameters:
     variance = math.fsum((score - mean) ** 2 for score in scores) / count
     std = math.sqrt(variance)
     if std == 0.0:
-        # Constant raw score: a monotone flat probability at the smoothed base rate.
         base = (positives + 1.0) / (count + 2.0)
         return PlattParameters(slope=1e-6, intercept=_logit(base))
     base_rate = (positives + 1.0) / (count + 2.0)
@@ -238,30 +337,48 @@ def _fit_platt(rows: Sequence[tuple[float, float]]) -> PlattParameters:
     return PlattParameters(slope=slope, intercept=intercept)
 
 
-def _quality_from_predictions(
-    held_out: Sequence[tuple[float, float, float, float]],
+def _empty_quality(status: str) -> CalibrationQuality:
+    bins = tuple(
+        ReliabilityBin(lower=index / 10, upper=(index + 1) / 10, count=0, mean_predicted=None, observed_rate=None)
+        for index in range(10)
+    )
+    return CalibrationQuality(
+        status=status,
+        n_held_out=0,
+        brier=None,
+        log_loss=None,
+        ece=None,
+        interval_coverage=None,
+        reliability_bins=bins,
+        base_rate_predictor_brier=None,
+        base_rate_predictor_log_loss=None,
+    )
+
+
+def _quality_metrics(
+    rows: Sequence[tuple[float, float]],
+    params: PlattParameters,
+    base_rate: float,
+    support: int,
 ) -> CalibrationQuality:
-    """Compute held-out quality from (probability, target, interval_low, interval_high)."""
-    if not held_out:
-        bins = tuple(
-            ReliabilityBin(lower=index / 10, upper=(index + 1) / 10, count=0, mean_predicted=None, observed_rate=None)
-            for index in range(10)
-        )
-        return CalibrationQuality(
-            status="insufficient_data",
-            n_held_out=0,
-            brier=None,
-            log_loss=None,
-            ece=None,
-            interval_coverage=None,
-            reliability_bins=bins,
-        )
-    count = len(held_out)
-    brier = math.fsum((probability - target) ** 2 for probability, target, _, _ in held_out) / count
+    if not rows:
+        return _empty_quality("insufficient_data")
+    targets = {int(target) for _, target in rows}
+    if len(targets) < 2:
+        return _empty_quality("insufficient_data")
+    count = len(rows)
+    predictions: list[tuple[float, float, float, float]] = []
+    for score, target in rows:
+        probability = params.probability(score)
+        standard_error = math.sqrt(max(probability * (1.0 - probability), 0.0) / max(support, 1))
+        low = min(max(probability - _Z * standard_error, 0.0), 1.0)
+        high = min(max(probability + _Z * standard_error, 0.0), 1.0)
+        predictions.append((probability, target, low, high))
+    brier = math.fsum((probability - target) ** 2 for probability, target, _, _ in predictions) / count
     losses = []
-    for probability, target, _, _ in held_out:
+    for probability, target, _, _ in predictions:
         clipped = min(max(probability, _EPSILON), 1.0 - _EPSILON)
-        losses.append(-(target * math.log(clipped) + (1 - target) * math.log(1.0 - clipped)))
+        losses.append(-(target * math.log(clipped) + (1.0 - target) * math.log(1.0 - clipped)))
     log_loss = math.fsum(losses) / count
     bins: list[ReliabilityBin] = []
     ece = 0.0
@@ -270,7 +387,7 @@ def _quality_from_predictions(
         upper = (index + 1) / 10
         members = [
             (probability, target)
-            for probability, target, _, _ in held_out
+            for probability, target, _, _ in predictions
             if lower <= probability < upper or (index == 9 and probability == 1.0)
         ]
         if not members:
@@ -289,8 +406,17 @@ def _quality_from_predictions(
             )
         )
     coverage = math.fsum(
-        1.0 if low <= target <= high else 0.0 for _, target, low, high in held_out
+        1.0 if low <= target <= high else 0.0 for _, target, low, high in predictions
     ) / count
+    base_brier = math.fsum((base_rate - target) ** 2 for _, target in rows) / count
+    clipped_base = min(max(base_rate, _EPSILON), 1.0 - _EPSILON)
+    base_log_loss = -(
+        math.fsum(
+            target * math.log(clipped_base) + (1.0 - target) * math.log(1.0 - clipped_base)
+            for _, target in rows
+        )
+        / count
+    )
     return CalibrationQuality(
         status="ok",
         n_held_out=count,
@@ -299,7 +425,13 @@ def _quality_from_predictions(
         ece=ece,
         interval_coverage=coverage,
         reliability_bins=tuple(bins),
+        base_rate_predictor_brier=base_brier,
+        base_rate_predictor_log_loss=base_log_loss,
     )
+
+
+def _groups(rows: Sequence[DatasetExample]) -> int:
+    return len({example.source_group_id for example in rows})
 
 
 class Calibrator:
@@ -316,7 +448,7 @@ class Calibrator:
         self._sha256 = _validate_sha256(artifact_sha256)
         self._report = report
         self._strata_params = dict(artifact.strata_params)
-        self._support = dict(artifact.support_counts)
+        self._support = {record.key: record for record in artifact.support_records}
         self._applicability = {key: (low, high) for key, low, high in artifact.applicability}
 
     @property
@@ -358,28 +490,18 @@ class Calibrator:
             raise ArtifactError("calibration artifact is not valid JSON") from exc
         return cls(CalibrationArtifact.from_dict(data), digest)
 
-    def _select_stratum(self, stratum: Mapping[str, str] | None) -> tuple[str | None, bool, int]:
-        """Return (chosen stratum key, unsupported value present, support)."""
-        if not stratum:
-            return None, False, self._support.get("global", 0)
-        supported_keys: list[str] = []
-        unsupported = False
-        for name in sorted(stratum):
-            value = stratum[name]
-            if not isinstance(name, str) or not isinstance(value, str):
-                raise CalibrationError("stratum names and values must be strings", code="invalid_stratum")
-            key = f"{name}={value}"
-            if name in self._artifact.stratum_names and key not in self._support:
-                unsupported = True
-            elif key in self._support:
-                supported_keys.append(key)
-        for key in supported_keys:
-            if key in self._strata_params:
-                return key, unsupported, self._support.get(key, 0)
-        if supported_keys:
-            # Supported values exist but no own model; fall back to global parameters.
-            return None, unsupported, self._support.get("global", 0)
-        return None, unsupported, self._support.get("global", 0)
+    def _uncalibrated(self, score: float, caveat: str, support: int = 0) -> CalibrationOutcome:
+        return CalibrationOutcome(
+            status="uncalibrated",
+            raw_score=score,
+            target=self._artifact.target,
+            probability=None,
+            interval=None,
+            applicability="out_of_domain",
+            support=support,
+            stratum_key=None,
+            caveat=caveat,
+        )
 
     def calibrate(
         self,
@@ -400,38 +522,43 @@ class Calibrator:
                 probability=None,
                 interval=None,
                 applicability="fully_explained",
-                support=self._support.get("global", 0),
+                support=self._support.get("global", SupportRecord("global", 0, 0, 0, 0, 0, 0, False, None)).fit_positives
+                + self._support.get("global", SupportRecord("global", 0, 0, 0, 0, 0, 0, False, None)).fit_negatives,
                 stratum_key=None,
                 caveat="fully explained pair receives no copying-positive calibration band",
             )
-        chosen_key, unsupported, support = self._select_stratum(stratum)
-        if unsupported:
-            return CalibrationOutcome(
-                status="uncalibrated",
-                raw_score=score,
-                target=artifact.target,
-                probability=None,
-                interval=None,
-                applicability="out_of_domain",
-                support=0,
-                stratum_key=None,
-                caveat="out of calibration support: stratum value not present in calibration split",
-            )
-        domain_key = chosen_key if chosen_key in self._applicability else "global"
-        low, high = self._applicability[domain_key]
+        if not stratum:
+            key = "global"
+            record = self._support.get(key)
+            if record is None or not record.supported or artifact.global_params is None:
+                reason = record.reason if record is not None and record.reason else "calibration_support_threshold_not_met"
+                return self._uncalibrated(score, reason)
+            params = artifact.global_params
+            support = record.fit_positives + record.fit_negatives
+        else:
+            keys = []
+            for name in sorted(stratum):
+                value = stratum[name]
+                if not isinstance(name, str) or not isinstance(value, str):
+                    raise CalibrationError("stratum names and values must be strings", code="invalid_stratum")
+                keys.append(f"{name}={value}")
+            if not keys:
+                return self._uncalibrated(score, "unsupported_stratum")
+            for key in keys:
+                record = self._support.get(key)
+                if record is None:
+                    return self._uncalibrated(score, "unsupported_stratum:" + key)
+                if not record.supported:
+                    return self._uncalibrated(score, record.reason or "calibration_support_threshold_not_met")
+            chosen_key = next(key for key in sorted(keys) if key in self._strata_params)
+            params = self._strata_params[chosen_key]
+            support = self._support[chosen_key].fit_positives + self._support[chosen_key].fit_negatives
+            key = chosen_key
+        if key not in self._applicability:
+            return self._uncalibrated(score, "missing_applicability_domain", support)
+        low, high = self._applicability[key]
         if score < low or score > high:
-            return CalibrationOutcome(
-                status="uncalibrated",
-                raw_score=score,
-                target=artifact.target,
-                probability=None,
-                interval=None,
-                applicability="out_of_domain",
-                support=support,
-                stratum_key=chosen_key,
-                caveat="out of calibration support: raw score outside calibration range",
-            )
-        params = self._strata_params.get(chosen_key, artifact.global_params) if chosen_key else artifact.global_params
+            return self._uncalibrated(score, "raw_score_outside_calibration_range", support)
         probability = params.probability(score)
         standard_error = math.sqrt(max(probability * (1.0 - probability), 0.0) / max(support, 1))
         lower = min(max(probability - artifact.uncertainty_z * standard_error, 0.0), 1.0)
@@ -444,7 +571,7 @@ class Calibrator:
             interval=(lower, upper),
             applicability="in_domain",
             support=support,
-            stratum_key=chosen_key,
+            stratum_key=key if key != "global" else None,
             caveat=None,
         )
 
@@ -454,20 +581,30 @@ def fit_calibrator(
     scores: Mapping[str, float],
     *,
     strata: Mapping[str, Mapping[str, str]] | None = None,
-    min_stratum_support: int = 5,
-    artifact_id: str = "homework-model-platt-calibrator@1.0.0",
-    version: str = "1.0.0",
+    calibration_parts: Mapping[str, str] | None = None,
+    synthetic: Mapping[str, bool] | None = None,
+    min_positives: int = MIN_POSITIVES,
+    min_negatives: int = MIN_NEGATIVES,
+    min_groups: int = MIN_GROUPS,
+    artifact_id: str = "homework-model-platt-calibrator@1.1.0",
+    version: str = "1.1.0",
 ) -> tuple[Calibrator, CalibrationReport]:
-    """Fit calibration on ``calibration`` examples only and report held-out quality.
+    """Fit Platt calibration on the calibration ``fit`` partition only.
 
-    Held-out quality uses deterministic grouped folds by ``source_group_id`` so
-    the reported quality is never measured on examples used to fit the fold.
+    The ``check`` partition is held out and used only for support counts,
+    held-out quality metrics and the frozen quality rule. A stratum is
+    supported only when each partition has at least ``min_positives``,
+    ``min_negatives`` and ``min_groups`` independent groups and its check
+    Brier and log loss are no worse than a constant base-rate predictor.
     """
     if not isinstance(examples, Sequence) or isinstance(examples, (str, bytes)) or not examples:
         raise CalibrationError("calibration examples are required", code="empty_calibration_set")
     strata_map = strata or {}
+    synthetic_map = synthetic or {}
+    parts_map = calibration_parts or {}
     seen_ids: set[str] = set()
-    rows: list[tuple[DatasetExample, float, float]] = []
+    rows: list[tuple[DatasetExample, float, float, str]] = []
+    excluded = {"uncertain": 0, "synthetic": 0}
     for example in examples:
         if not isinstance(example, DatasetExample):
             raise CalibrationError("examples must be DatasetExample records", code="invalid_example")
@@ -485,105 +622,186 @@ def fit_calibrator(
         if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
             raise CalibrationError("calibration scores must be finite numbers", code="invalid_calibration_score")
         if example.label == Label.UNCERTAIN:
+            excluded["uncertain"] += 1
             continue
-        rows.append((example, float(raw), 1.0 if example.label == Label.COPYING_POSITIVE else 0.0))
+        if synthetic_map.get(example.example_id, False):
+            excluded["synthetic"] += 1
+            continue
+        part = parts_map.get(example.example_id)
+        if part is None:
+            raise CalibrationError(
+                "calibration_part is required for calibration rows", code="missing_calibration_partition"
+            )
+        if part not in _CALIBRATION_PARTS:
+            raise CalibrationError(
+                "calibration_part must be fit or check", code="invalid_calibration_partition"
+            )
+        rows.append((example, float(raw), 1.0 if example.label == Label.COPYING_POSITIVE else 0.0, part))
 
     if not rows:
         raise CalibrationError("no usable calibration examples", code="empty_calibration_set")
-    positives = int(sum(int(target) for _, _, target in rows))
-    if positives == 0 or positives == len(rows):
-        raise CalibrationError("calibration requires both classes", code="single_class_calibration_set")
-    for example, _, _ in rows:
+    fit_rows = [row for row in rows if row[3] == "fit"]
+    check_rows = [row for row in rows if row[3] == "check"]
+    if not fit_rows or not check_rows:
+        raise CalibrationError(
+            "calibration requires both fit and check partitions", code="missing_calibration_partition"
+        )
+    for example, _, _, _ in rows:
         if strata and example.example_id not in strata_map:
             raise CalibrationError("strata assignments are missing for calibration", code="missing_strata_assignment")
+        if example.example_id in strata_map:
+            for name, value in strata_map[example.example_id].items():
+                if not isinstance(name, str) or not isinstance(value, str):
+                    raise CalibrationError("stratum names and values must be strings", code="invalid_stratum")
 
-    fit_rows = [(score, target) for _, score, target in rows]
-    global_params = _fit_platt(fit_rows)
-    support_counts: dict[str, int] = {"global": len(rows)}
-    stratum_entries: dict[str, list[tuple[float, float]]] = {}
+    fit_targets = [int(target) for _, _, target, _ in fit_rows]
+    positives_fit = sum(fit_targets)
+    if positives_fit == 0 or positives_fit == len(fit_rows):
+        raise CalibrationError("calibration fit partition requires both classes", code="single_class_calibration_set")
+
+    global_base_rate = positives_fit / len(fit_rows)
+
+    # Collect support keys: global plus every name=value cell in the strata.
     stratum_names: set[str] = set()
-    for example, score, target in rows:
+    cell_rows: dict[str, list[tuple[DatasetExample, float, float, str]]] = {}
+    for row in rows:
+        example = row[0]
         for name in sorted(strata_map.get(example.example_id, {})):
             value = strata_map[example.example_id][name]
-            if not isinstance(name, str) or not isinstance(value, str):
-                raise CalibrationError("stratum names and values must be strings", code="invalid_stratum")
-            key = f"{name}={value}"
             stratum_names.add(name)
-            support_counts[key] = support_counts.get(key, 0) + 1
-            stratum_entries.setdefault(key, []).append((score, target))
+            cell_rows.setdefault(f"{name}={value}", []).append(row)
 
-    strata_params: dict[str, PlattParameters] = {}
-    applicability: dict[str, tuple[float, float]] = {
-        "global": (min(score for _, score, _ in rows), max(score for _, score, _ in rows))
-    }
-    for key in sorted(stratum_entries):
-        entries = stratum_entries[key]
-        targets = {int(target) for _, target in entries}
-        if len(entries) >= min_stratum_support and targets == {0, 1}:
-            strata_params[key] = _fit_platt(entries)
-            applicability[key] = (min(score for score, _ in entries), max(score for score, _ in entries))
+    def _fit_group(group_rows: Sequence[tuple[DatasetExample, float, float, str]]):
+        group_fit = [row for row in group_rows if row[3] == "fit"]
+        group_check = [row for row in group_rows if row[3] == "check"]
+        fit_pos = sum(1 for row in group_fit if row[2] == 1.0)
+        fit_neg = len(group_fit) - fit_pos
+        check_pos = sum(1 for row in group_check if row[2] == 1.0)
+        check_neg = len(group_check) - check_pos
+        fit_groups = _groups([row[0] for row in group_fit])
+        check_groups = _groups([row[0] for row in group_check])
+        record = SupportRecord(
+            key="",
+            fit_positives=fit_pos,
+            fit_negatives=fit_neg,
+            fit_groups=fit_groups,
+            check_positives=check_pos,
+            check_negatives=check_neg,
+            check_groups=check_groups,
+            supported=False,
+            reason=None,
+        )
+        if fit_pos < min_positives or fit_neg < min_negatives or fit_groups < min_groups:
+            return record, None, None, "insufficient_fit_support"
+        if check_pos < min_positives or check_neg < min_negatives or check_groups < min_groups:
+            return record, None, None, "insufficient_check_support"
+        try:
+            params = _fit_platt([(row[1], row[2]) for row in group_fit])
+        except CalibrationError:
+            return record, None, None, "single_class_calibration_set"
+        group_base_rate = fit_pos / len(group_fit)
+        quality = _quality_metrics(
+            [(row[1], row[2]) for row in group_check], params, group_base_rate, len(group_fit)
+        )
+        if quality.status != "ok":
+            return record, params, quality, "quality_unavailable"
+        assert quality.brier is not None and quality.log_loss is not None
+        assert quality.base_rate_predictor_brier is not None and quality.base_rate_predictor_log_loss is not None
+        if quality.brier > quality.base_rate_predictor_brier + 1e-12 or quality.log_loss > quality.base_rate_predictor_log_loss + 1e-12:
+            return record, params, quality, "quality_worse_than_base_rate"
+        return record, params, quality, None
 
-    # Deterministic grouped cross-validation for held-out quality metrics.
-    groups = sorted({example.source_group_id for example, _, _ in rows})
-    held_out: list[tuple[float, float, float, float]] = []
-    if len(groups) >= 2 and len(rows) >= 4:
-        fold_count = min(4, len(groups))
-        group_fold = {group: index % fold_count for index, group in enumerate(groups)}
-        for fold in range(fold_count):
-            train_rows = [
-                (score, target)
-                for example, score, target in rows
-                if group_fold[example.source_group_id] != fold
-            ]
-            test_rows = [
-                (score, target)
-                for example, score, target in rows
-                if group_fold[example.source_group_id] == fold
-            ]
-            if not test_rows or len({int(target) for _, target in train_rows}) < 2:
-                continue
-            try:
-                params = _fit_platt(train_rows)
-            except CalibrationError:
-                continue
-            support = len(train_rows)
-            for score, target in test_rows:
-                probability = params.probability(score)
-                standard_error = math.sqrt(max(probability * (1.0 - probability), 0.0) / max(support, 1))
-                low = min(max(probability - _Z * standard_error, 0.0), 1.0)
-                high = min(max(probability + _Z * standard_error, 0.0), 1.0)
-                held_out.append((probability, target, low, high))
-    quality = _quality_from_predictions(held_out)
+    support_records: list[SupportRecord] = []
+    strata_params: list[tuple[str, PlattParameters]] = []
+    applicability: list[tuple[str, float, float]] = []
+    stratum_quality: dict[str, CalibrationQuality] = {}
+
+    for key, group_rows in [("global", rows)] + sorted(cell_rows.items()):
+        record, params, quality, reason = _fit_group(group_rows)
+        record = SupportRecord(
+            key=key,
+            fit_positives=record.fit_positives,
+            fit_negatives=record.fit_negatives,
+            fit_groups=record.fit_groups,
+            check_positives=record.check_positives,
+            check_negatives=record.check_negatives,
+            check_groups=record.check_groups,
+            supported=reason is None,
+            reason=reason,
+        )
+        support_records.append(record)
+        if quality is not None:
+            stratum_quality[key] = quality
+        if reason is None and params is not None:
+            applicability.append(
+                (key, min(row[1] for row in group_rows if row[3] == "fit"), max(row[1] for row in group_rows if row[3] == "fit"))
+            )
+            if key == "global":
+                pass
+            else:
+                strata_params.append((key, params))
+
+    global_record = next(record for record in support_records if record.key == "global")
+    global_params = None
+    global_quality: CalibrationQuality
+    if global_record.supported:
+        global_quality = stratum_quality.get(
+            "global", _empty_quality("insufficient_data")
+        )
+        # Re-fit global params deterministically from fit rows.
+        global_params = _fit_platt([(row[1], row[2]) for row in fit_rows])
+        if not applicability:
+            applicability.append(
+                ("global", min(row[1] for row in fit_rows), max(row[1] for row in fit_rows))
+            )
+        else:
+            # ensure global range exists if supported; _fit_group would have added it only when key=="global"
+            if not any(item[0] == "global" for item in applicability):
+                applicability.append(
+                    ("global", min(row[1] for row in fit_rows), max(row[1] for row in fit_rows))
+                )
+    else:
+        global_quality = stratum_quality.get("global", _empty_quality("insufficient_data"))
 
     artifact = CalibrationArtifact(
         artifact_id=artifact_id,
         version=version,
         target=_TARGET,
-        reference_population="authorized calibration split; see applicability domain and support counts",
-        base_rate=positives / len(rows),
+        reference_population="authorized calibration fit partition; see support records and applicability domain",
+        base_rate=global_base_rate,
         global_params=global_params,
-        strata_params=tuple(sorted(strata_params.items())),
-        support_counts=tuple(sorted(support_counts.items())),
+        strata_params=tuple(sorted(strata_params)),
+        support_records=tuple(support_records),
         stratum_names=tuple(sorted(stratum_names)),
-        applicability=tuple(sorted((key, low, high) for key, (low, high) in applicability.items())),
-        min_stratum_support=min_stratum_support,
+        applicability=tuple(sorted(applicability)),
+        min_positives=min_positives,
+        min_negatives=min_negatives,
+        min_groups=min_groups,
     )
     digest = sha256_hex(canonical_json(artifact.to_dict()))
-    calibrator = Calibrator(artifact, digest)
+    supported = tuple(record.key for record in support_records if record.supported)
+    unsupported = tuple(record.key for record in support_records if not record.supported)
     report = CalibrationReport(
         artifact_id=artifact.artifact_id,
         artifact_sha256=digest,
         target=artifact.target,
         reference_population=artifact.reference_population,
-        base_rate=artifact.base_rate,
-        n_fit_examples=len(rows),
-        n_positive=positives,
-        n_negative=len(rows) - positives,
-        strata_support=support_counts,
+        base_rate=global_base_rate,
+        n_fit_examples=len(fit_rows),
+        n_check_examples=len(check_rows),
+        n_positive=positives_fit,
+        n_negative=len(fit_rows) - positives_fit,
+        support={record.key: record for record in support_records},
         stratum_names=artifact.stratum_names,
-        applicability_domain=applicability,
-        min_stratum_support=min_stratum_support,
-        quality=quality,
+        applicability_domain={key: (low, high) for key, low, high in applicability},
+        min_positives=min_positives,
+        min_negatives=min_negatives,
+        min_groups=min_groups,
+        quality=global_quality,
+        stratum_quality=stratum_quality,
+        excluded=excluded,
+        supported_strata=supported,
+        unsupported_strata=unsupported,
     )
     calibrator = Calibrator(artifact, digest, report=report)
     return calibrator, report

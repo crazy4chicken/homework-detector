@@ -48,15 +48,14 @@ __all__ = [
 ]
 
 ENCODER_ARTIFACT_ID = "homework-model-hashed-ngram-shared-encoder@1.0.0"
-SCORER_ARTIFACT_ID = "homework-model-logistic-scorer@1.0.0"
-CALIBRATOR_ARTIFACT_ID = "homework-model-platt-calibrator@1.0.0"
-MIN_STRATUM_SUPPORT = 5
+SCORER_ARTIFACT_ID = "homework-model-logistic-scorer@1.1.0"
+CALIBRATOR_ARTIFACT_ID = "homework-model-platt-calibrator@1.1.0"
 TRAINING_CONFIG = TrainingConfig(
     learning_rate=2.0,
     iterations=900,
     l2=0.001,
     artifact_id=SCORER_ARTIFACT_ID,
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -211,9 +210,9 @@ def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
         calibration_examples,
         calibration_scores,
         strata=strata,
-        min_stratum_support=MIN_STRATUM_SUPPORT,
+        calibration_parts=fixture.get("calibration_parts", {}),
         artifact_id=CALIBRATOR_ARTIFACT_ID,
-        version="1.0.0",
+        version="1.1.0",
     )
     calibrator_bytes = canonical_json(calibrator.artifact.to_dict())
 
@@ -245,9 +244,12 @@ def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
         "seeds": {"training": 0, "evaluation_bootstrap": 20260101},
         "tolerance": dict(fixture.get("tolerance", TOLERANCE)),
         "python_requires": ">=3.11",
+        "parity_python": "3.12",
         "runtime": "python-stdlib-only",
         "uv_lock_sha256": lock_hash,
         "calibration_quality_status": report.quality.status,
+        "supported_strata": list(report.supported_strata),
+        "unsupported_strata": list(report.unsupported_strata),
     }
     return _Built(
         encoder=encoder,
@@ -348,6 +350,7 @@ def _evaluate_test_split(
     context = EvaluationContext(
         raw_scores=raw_scores,
         strata=strata,
+        assignments=dict(fixture.get("assignments", {})),
         gold_spans={key: value for key, value in gold.items() if key in test_ids},
         predicted_spans={key: value for key, value in predicted.items() if key in test_ids},
         content_resolver=resolve,
@@ -407,6 +410,58 @@ def _error_cases(
     one_non_finite[sorted(features)[0]] = float("nan")
     train_example = next(example for example in examples if example.split == Split.TRAIN)
     calibration_example = next(example for example in examples if example.split == Split.CALIBRATION)
+    positive_example = next(example for example in examples if example.label == Label.COPYING_POSITIVE)
+    test_example = next(
+        example
+        for example in examples
+        if example.split == Split.TEST and example.label != Label.UNCERTAIN
+    )
+    evaluation_config = EvaluationConfig(bootstrap_resamples=0)
+
+    def _missing_metadata() -> None:
+        ModelEvaluator(
+            context=EvaluationContext(raw_scores={test_example.example_id: 0.5}),
+            config=evaluation_config,
+        ).evaluate([test_example], {})
+
+    def _conflicting_metadata() -> None:
+        metadata = {
+            positive_example.example_id: CompanionMetadata(
+                HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE, False, "adj-conflict"
+            )
+        }
+        ModelEvaluator(
+            context=EvaluationContext(raw_scores={positive_example.example_id: 0.5}),
+            config=evaluation_config,
+        ).evaluate([positive_example], metadata)
+
+    def _duplicate_example() -> None:
+        ModelEvaluator(
+            context=EvaluationContext(raw_scores={test_example.example_id: 0.5}),
+            config=evaluation_config,
+        ).evaluate([test_example, test_example], None)
+
+    def _split_lock() -> None:
+        ModelEvaluator(
+            context=EvaluationContext(
+                raw_scores={
+                    test_example.example_id: 0.5,
+                    calibration_example.example_id: 0.5,
+                }
+            ),
+            config=evaluation_config,
+        ).evaluate([test_example, calibration_example], None)
+
+    def _evidence_case(content: bytes, content_hash: str) -> None:
+        example = DatasetExample("evt", "evt-left", "evt-right", Label.COPYING_POSITIVE, Split.TEST, "evt-group")
+        context = EvaluationContext(
+            raw_scores={"evt": 0.5},
+            gold_spans={"evt": (EvidenceSpan("left", 0, len(content), content_hash),)},
+            predicted_spans={"evt": (EvidenceSpan("left", 0, len(content)),)},
+            content_resolver=lambda _submission_id: content,
+        )
+        ModelEvaluator(context=context, config=evaluation_config).evaluate([example], None)
+
     return {
         "invalid_media_type": _capture_error_code(
             lambda: encoder.encode([Chunk("c1", "text", "binary")])  # type: ignore[arg-type]
@@ -427,6 +482,16 @@ def _error_cases(
         ),
         "calibration_requires_calibration_split": _capture_error_code(
             lambda: fit_calibrator([train_example], {train_example.example_id: 0.5})
+        ),
+        "missing_companion_metadata": _capture_error_code(_missing_metadata),
+        "conflicting_companion_metadata": _capture_error_code(_conflicting_metadata),
+        "duplicate_example_id": _capture_error_code(_duplicate_example),
+        "split_lock_violation": _capture_error_code(_split_lock),
+        "content_hash_mismatch": _capture_error_code(
+            lambda: _evidence_case(b"alpha beta", "0" * 64)
+        ),
+        "invalid_utf8": _capture_error_code(
+            lambda: _evidence_case(b"\xff\xfe invalid", sha256_hex(b"\xff\xfe invalid"))
         ),
     }
 

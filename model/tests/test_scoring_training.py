@@ -51,9 +51,11 @@ class ScoringTests(unittest.TestCase):
     def setUp(self) -> None:
         self.scorer = LinearScorer.load(default_artifact_dir() / "scorer.json")
         self.features = {
-            "embedding_cosine": 0.5,
-            "chunk_max_cosine": 0.4,
-            "lexical_jaccard": 0.3,
+            "bilateral_min_coverage": 0.5,
+            "max_char5_jaccard": 0.3,
+            "max_cosine": 0.4,
+            "robust_cohort_anomaly": 0.1,
+            "missingness_flag": 0.0,
         }
 
     def test_scorer_declares_content_feature_set(self) -> None:
@@ -62,9 +64,11 @@ class ScoringTests(unittest.TestCase):
 
     def test_score_is_order_independent(self) -> None:
         reordered = {
-            "lexical_jaccard": self.features["lexical_jaccard"],
-            "embedding_cosine": self.features["embedding_cosine"],
-            "chunk_max_cosine": self.features["chunk_max_cosine"],
+            "max_cosine": self.features["max_cosine"],
+            "bilateral_min_coverage": self.features["bilateral_min_coverage"],
+            "missingness_flag": self.features["missingness_flag"],
+            "max_char5_jaccard": self.features["max_char5_jaccard"],
+            "robust_cohort_anomaly": self.features["robust_cohort_anomaly"],
         }
         self.assertEqual(self.scorer.score(self.features), self.scorer.score(reordered))
         self.assertIsInstance(self.scorer.score(self.features), float)
@@ -74,9 +78,9 @@ class ScoringTests(unittest.TestCase):
         prohibited["author_id"] = 1.0
         cases = [
             (prohibited, "unknown_feature"),
-            ({"embedding_cosine": 0.5}, "missing_feature"),
-            ({**self.features, "embedding_cosine": math.nan}, "non_finite_feature"),
-            ({**self.features, "embedding_cosine": True}, "invalid_feature_value"),
+            ({"max_cosine": 0.5}, "missing_feature"),
+            ({**self.features, "max_cosine": math.nan}, "non_finite_feature"),
+            ({**self.features, "max_cosine": True}, "invalid_feature_value"),
         ]
         for features, code in cases:
             with self.subTest(code=code):

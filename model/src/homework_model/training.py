@@ -37,8 +37,8 @@ class TrainingConfig:
     learning_rate: float = 1.0
     iterations: int = 600
     l2: float = 0.001
-    artifact_id: str = "homework-model-logistic-scorer@1.0.0"
-    version: str = "1.0.0"
+    artifact_id: str = "homework-model-logistic-scorer@1.1.0"
+    version: str = "1.1.0"
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.learning_rate) or self.learning_rate <= 0:

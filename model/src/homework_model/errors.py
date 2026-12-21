@@ -8,6 +8,7 @@ __all__ = [
     "EvaluationError",
     "FeatureError",
     "ModelError",
+    "PackageError",
     "SplitLeakageError",
     "TrainingError",
     "ValidationError",
@@ -69,3 +70,9 @@ class EvaluationError(ModelError):
     """Evaluation cannot proceed with the supplied inputs."""
 
     code = "evaluation_error"
+
+
+class PackageError(ModelError):
+    """Read-only M1 authorized pilot package failure with a stable code."""
+
+    code = "package_error"
