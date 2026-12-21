@@ -22,6 +22,7 @@ from .encoders import EncoderArtifact, HashingEncoder, cosine_similarity
 from .errors import ModelError
 from .evaluation import (
     EVALUATOR_VERSION,
+    REQUIRED_ABLATION_FAMILIES,
     EvaluationConfig,
     EvaluationContext,
     EvaluationReport,
@@ -218,6 +219,9 @@ def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
 
     lock_path = _package_root() / "uv.lock"
     lock_hash = sha256_hex(lock_path.read_bytes()) if lock_path.is_file() else "unavailable"
+    protocol_path = _package_root() / "evaluation-protocol.md"
+    protocol_hash = sha256_hex(protocol_path.read_bytes()) if protocol_path.is_file() else "unavailable"
+    default_config = EvaluationConfig()
     manifest = {
         "schema": "homework-model.artifact-manifest/1",
         "manifest_version": "1.0.0",
@@ -241,12 +245,24 @@ def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
                 "sha256": calibrator.artifact_sha256,
             },
         },
-        "seeds": {"training": 0, "evaluation_bootstrap": 20260101},
+        "seeds": {"training": 0, "evaluation_bootstrap": default_config.bootstrap_seed},
         "tolerance": dict(fixture.get("tolerance", TOLERANCE)),
         "python_requires": ">=3.11",
         "parity_python": "3.12",
         "runtime": "python-stdlib-only",
         "uv_lock_sha256": lock_hash,
+        "protocol_version": "1.1.0",
+        "protocol_sha256": protocol_hash,
+        "ablation_families": list(REQUIRED_ABLATION_FAMILIES),
+        "evaluation_config": {
+            "bootstrap_resamples": default_config.bootstrap_resamples,
+            "bootstrap_seed": default_config.bootstrap_seed,
+            "confidence_level": default_config.confidence_level,
+            "review_budget_k": default_config.review_budget_k,
+            "review_capacity": default_config.review_capacity,
+            "fixed_precision": default_config.fixed_precision,
+            "min_group_size": default_config.min_group_size,
+        },
         "calibration_quality_status": report.quality.status,
         "supported_strata": list(report.supported_strata),
         "unsupported_strata": list(report.unsupported_strata),
