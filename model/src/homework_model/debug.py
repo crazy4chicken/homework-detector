@@ -784,6 +784,10 @@ def main(argv: list[str] | None = None) -> int:
     compare_parser.add_argument("--output", default=None)
     verify_parser = subparsers.add_parser("verify-handoff", help="verify frozen artifact handoff")
     verify_parser.add_argument("--artifacts", default=None)
+    smoke_parser = subparsers.add_parser("smoke", help="run structural encoder smoke on a granted pilot package")
+    smoke_parser.add_argument("--package", required=True)
+    smoke_parser.add_argument("--grants", required=True)
+    smoke_parser.add_argument("--artifacts", default=None)
     args = parser.parse_args(argv)
     if args.command == "freeze":
         manifest = freeze_and_record(args.fixture, args.artifacts)
@@ -823,6 +827,28 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
+    if args.command == "smoke":
+        from .pilot_package import PilotPackageResolver
+        from .smoke import run_encoder_smoke
+
+        try:
+            grants = json.loads(Path(args.grants).read_text(encoding="utf-8"))
+            resolver = PilotPackageResolver(args.package, grants)
+            result = run_encoder_smoke(resolver, artifact_dir=args.artifacts)
+        except (OSError, json.JSONDecodeError, ModelError) as exc:
+            code = exc.code if isinstance(exc, ModelError) else "invalid_smoke_input"
+            message = exc.message if isinstance(exc, ModelError) else "smoke input could not be read"
+            print(
+                json.dumps(
+                    {"ok": False, "error": {"code": code, "message": message}},
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if result["ok"] else 1
     if args.command in (None, "debug"):
         fixture_path = getattr(args, "fixture", None)
         artifact_dir = getattr(args, "artifacts", None)
