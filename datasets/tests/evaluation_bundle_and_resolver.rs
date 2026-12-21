@@ -1782,6 +1782,18 @@ fn evaluation_report_binds_to_the_sealed_bundle_identity_and_digest() {
         wrong_version.validate_for_bundle(&bundle),
         Err(DatasetError::InvalidInput("report_bundle_mismatch"))
     );
+    let mut run = valid_run_record();
+    run.plan.bundle_id = report.bundle_id.clone();
+    run.plan.bundle_version = report.bundle_version.clone();
+    run.plan.bundle_sha256 = report.bundle_sha256.clone();
+    run.plan.evaluator_version = report.evaluator_version.clone();
+    assert_eq!(report.validate_for_run_record(&run), Ok(()));
+    let mut wrong_run = run;
+    wrong_run.plan.evaluator_version = "other-evaluator/1".to_owned();
+    assert_eq!(
+        report.validate_for_run_record(&wrong_run),
+        Err(DatasetError::InvalidInput("report_evaluator_mismatch"))
+    );
     let mut wrong_hash = report;
     wrong_hash.bundle_sha256 = hex_hash(9);
     assert_eq!(

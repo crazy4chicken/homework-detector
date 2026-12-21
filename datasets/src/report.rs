@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::validation::{is_sha256_hex, require_present};
-use crate::{DatasetError, EvaluationBundle};
+use crate::{DatasetError, EvaluationBundle, EvaluationRunRecord};
 
 /// Small dependency-free JSON-like value for aggregate evaluator report maps.
 /// Raw submission content must never be placed in these values.
@@ -210,6 +210,36 @@ impl EvaluationReport {
         }
         if self.bundle_sha256 != bundle.compute_bundle_sha256() {
             return Err(DatasetError::InvalidInput("report_bundle_sha256_mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Verify that this report references and matches the frozen run record
+    /// that produced it.
+    pub fn validate_for_run_record(
+        &self,
+        record: &EvaluationRunRecord,
+    ) -> Result<(), DatasetError> {
+        self.validate()?;
+        record.validate()?;
+        let plan = &record.plan;
+        if self.bundle_id != plan.bundle_id
+            || self.bundle_version != plan.bundle_version
+            || self.bundle_sha256 != plan.bundle_sha256
+        {
+            return Err(DatasetError::InvalidInput("report_run_bundle_mismatch"));
+        }
+        if self.evaluator_version != plan.evaluator_version {
+            return Err(DatasetError::InvalidInput("report_evaluator_mismatch"));
+        }
+        if !self
+            .run_record_ids
+            .iter()
+            .any(|id| id == &record.immutable_run_id)
+        {
+            return Err(DatasetError::InvalidInput(
+                "report_missing_run_record_reference",
+            ));
         }
         Ok(())
     }
