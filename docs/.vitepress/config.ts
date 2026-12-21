@@ -61,6 +61,7 @@ export default defineConfig({
           { text: '概览', link: '/guide/overview' },
           { text: '核心概念', link: '/guide/overview#core-concepts' },
           { text: '技术概览', link: '/guide/technical-overview' },
+          { text: '真实数据与模型训练', link: '/guide/data-and-training' },
           { text: '责任使用与限制', link: '/guide/responsible-use' },
         ],
       },

@@ -36,8 +36,6 @@ out/
 
 # Generated/local report output (never commit generated reports)
 reports/
-reports/candidate-comparison.json
-reports/development-evaluation-report.json
 
 # Local data, optional downloaded model weights, logs, and secrets
 data/

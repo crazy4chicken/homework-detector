@@ -80,6 +80,8 @@ class MetricTests(unittest.TestCase):
         self.assertAlmostEqual(report.metrics["recall_at_fixed_precision"].value, 0.5)
         self.assertAlmostEqual(report.metrics["pr_auc"].value, 0.5 + 0.5 * (0.5 + 2.0 / 3.0) / 2.0)
         self.assertEqual(report.metrics["average_precision"].n, 4)
+        self.assertEqual(report.precision_target["status"], "met")
+        self.assertEqual(report.precision_target["fallback_to"], [])
 
     def test_every_primary_metric_has_ci_slice_and_coverage_context(self) -> None:
         report = self.evaluator.evaluate(self.examples, self.metadata)
@@ -391,6 +393,42 @@ class AmendedContractTests(unittest.TestCase):
         self.assertEqual(default.fixed_precision, 0.90)
         self.assertEqual(default.review_budget_k, 10)
         self.assertEqual(default.confidence_level, 0.95)
+
+    def test_precision_target_unavailable_on_calibration_uses_fallback(self) -> None:
+        examples = build_examples()
+        metadata = build_metadata()
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            target_precision_available_on_calibration=False,
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(examples, metadata)
+        self.assertEqual(report.precision_target["status"], "unavailable_on_calibration")
+        self.assertEqual(report.precision_target["fallback_output"], "ordinal_uncalibrated_only")
+        self.assertIn("average_precision", report.precision_target["fallback_to"])
+        self.assertIsNone(report.metrics["recall_at_fixed_precision"].value)
+        self.assertEqual(report.metrics["recall_at_fixed_precision"].status, "unavailable_on_calibration")
+
+    def test_precision_target_unmet_when_calibration_available_but_eval_misses(self) -> None:
+        examples = [
+            DatasetExample("p", "p-l", "p-r", Label.COPYING_POSITIVE, Split.TEST, "g1"),
+            DatasetExample("n", "n-l", "n-r", Label.UNRELATED_NEGATIVE, Split.TEST, "g2"),
+        ]
+        metadata = {
+            "p": CompanionMetadata(None, False, "adj-p"),
+            "n": CompanionMetadata(None, False, "adj-n"),
+        }
+        context = EvaluationContext(
+            raw_scores={"p": 0.5, "n": 0.9},
+            target_precision_available_on_calibration=True,
+        )
+        report = ModelEvaluator(
+            context=context,
+            config=EvaluationConfig(bootstrap_resamples=0, fixed_precision=0.90),
+        ).evaluate(examples, metadata)
+        self.assertEqual(report.precision_target["status"], "target_unmet")
+        self.assertIsNone(report.metrics["recall_at_fixed_precision"].value)
+        self.assertEqual(report.precision_target["fallback_to"], [])
 
     def test_five_groups_yield_deterministic_bootstrap_ci(self) -> None:
         examples, metadata, scores, assignments = self._examples_groups()

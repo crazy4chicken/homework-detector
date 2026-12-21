@@ -23,6 +23,10 @@ class HandoffVerificationTests(unittest.TestCase):
         self.assertIn("evaluator.version_matches", names)
         self.assertIn("tolerance.recorded", names)
         self.assertIn("uv_lock.hash_matches", names)
+        self.assertIn("protocol.hash_matches", names)
+        self.assertIn("ablation_registry.matches", names)
+        self.assertIn("seeds.recorded", names)
+        self.assertIn("evaluation_config.matches_defaults", names)
         self.assertEqual(result["manifest"]["schema"], "homework-model.artifact-manifest/1")
 
     def _copy_and_mutate(self, mutate) -> dict:
@@ -55,6 +59,11 @@ class HandoffVerificationTests(unittest.TestCase):
             (mutate_manifest(lambda data: data.update(uv_lock_sha256="0" * 64)), "lockfile_hash_mismatch"),
             (mutate_manifest(lambda data: data.update(evaluator_version="0.0.0")), "evaluator_version_mismatch"),
             (mutate_manifest(lambda data: data.pop("tolerance")), "missing_tolerance"),
+            (mutate_manifest(lambda data: data.update(protocol_sha256="0" * 64)), "protocol_hash_mismatch"),
+            (mutate_manifest(lambda data: data.update(ablation_families=[])), "ablation_registry_mismatch"),
+            (mutate_manifest(lambda data: data["seeds"].update(evaluation_bootstrap=1)), "seed_mismatch"),
+            (mutate_manifest(lambda data: data.update(evaluation_config={})), "configuration_mismatch"),
+            (mutate_manifest(lambda data: data.pop("protocol_version")), "missing_manifest_field"),
         ]
         for mutate, code in cases:
             with self.subTest(code=code):

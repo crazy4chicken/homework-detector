@@ -47,11 +47,13 @@ uv run --locked python -m unittest discover -s tests
 uv run --locked python -m homework_model compare
 uv run --locked python -m homework_model verify-handoff
 uv run --locked python -m homework_model report
+uv run --locked python -m homework_model smoke --package <pilot-package-dir> --grants <grants-json>
 ```
 
 - `compare` 只在 `train` 划分上比较候选编码器与基线；输出仅为合成单元结构证据，不读取 `calibration`/`test`，不构成 M2 split lock 之前的开发测量或真实模型选择。
 - `verify-handoff` 校验冻结清单、三个产物文件的内容哈希与 ID、评估器版本、容差记录以及 `uv.lock` 摘要是否一致。
 - `report` 仅在合成单元夹具上生成完整 `EvaluationReport` JSON，用于检查评估器输出字段与可序列化性，不是正式评估报告。
+- `smoke` 仅对授权 pilot 包做 M1 结构编码 smoke/inference：按 256 Unicode scalar / overlap 64 分块、16 chunks 一批，用真实共享编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存；不输出 scorer/evaluator 指标、拟合或模型选择结果。
 
 ## 目录与冻结产物
 
@@ -65,6 +67,7 @@ uv run --locked python -m homework_model report
   - `evaluation.py`：`ModelEvaluator`、`EvaluationReport`、指标/切片/聚类 bootstrap/证据/排除与消融注册表
   - `selection.py`：只在 `train` 划分上运行确定性候选编码器/基线对比（合成单元结构验证）
   - `pilot_package.py`：A 侧只读 M1 授权 pilot 包解析器（datasets v1 规则，带类型化错误）
+  - `smoke.py`：M1 结构编码 smoke runner（只读授权文件、真实编码器 artifact、无评分/评估）
   - `handoff.py`：冻结产物清单、哈希、评估器版本、容差与锁文件校验
   - `debug.py`、`__main__.py`：独立离线调试入口与产物重建
 - `artifacts/`：冻结产物，均按规范化 JSON 字节的 SHA-256 固定
@@ -95,7 +98,8 @@ uv run --locked python -m homework_model freeze
   - `status="fully_explained"`：完全解释的共享来源或允许协作对，无概率、无区间、无复制阳性风险带。
   - 风险带与阈值策略由 `core/` 拥有，模型侧不输出风险带。
 - `ModelEvaluator(scorer=..., calibrator=..., context=EvaluationContext(...), config=EvaluationConfig(...)).evaluate(examples, companion_metadata=None)`：返回 `EvaluationReport`。指标包括 AP/PR-AUC（相等分数按阈值分组）、per-assignment top-10 precision/recall 宏平均、`recall_at_k`、`precision_at_capacity`、`recall_at_fixed_precision`（目标精确率 90%）、按类别难负例 FPR、证据跨度 P/R/IoU 与偏移/哈希有效性、群组误合并/高误报率、覆盖/召回状态、合成样例与排除计数、消融结果与计算开销。聚类 bootstrap 按 `source_group_id`，默认 **1000 draws、seed 42**；少于 5 个独立组或有效抽样不足时区间不可用并记录 `bootstrap_draws`/`valid_draws`。`uncertain` 与 `test` 中的 `synthetic=true` 被排除并计数；缺失/冲突元数据、重复 `example_id`、非法 strata、跨划分评估与 resolver 内容错误返回类型化错误码。评估器不重新拟合、不调阈值、不修改输入。
-- `PilotPackageResolver(package_dir, grants)`：A 侧独立、只读的 M1 授权 pilot 包解析器。校验 datasets v1 `manifest.json`/`digests.json`，仅允许授权文件且路径必须为包内规范相对路径；拒绝未授权、缺失、路径逃逸、畸形 JSON、非 UTF-8、长度或哈希不匹配、超限文件，并返回带稳定 `code` 的 `PackageError`；访问日志不记录内容。
+- `PilotPackageResolver(package_dir, grants)`：A 侧独立、只读的 M1 授权 pilot 包解析器。按 datasets v1 包契约校验 `manifest.json` 与 `digest_manifest.json`（兼容 `digests.json`）：授权 cohort/assignment 范围、`digest_manifest` 必需 artifact 与 entries、artifact 摘要、路径规范、UTF-8、长度与哈希、限额等；拒绝未授权、缺失、路径逃逸、畸形 JSON、非 UTF-8、长度或哈希不匹配、超限文件，并返回带稳定 `code` 的 `PackageError`；访问日志不记录内容。
+- `run_encoder_smoke(resolver, artifact_dir=..., encoder=...)`：对授权文件执行 M1 结构编码 smoke，只返回结构检查、chunk/批次数、维度、延迟与峰值内存，不运行 scorer/评估器。
 - `CompanionMetadata`：与六字段 `DatasetExample` 交换记录分离的同伴元数据，按 `example_id` 传入，含 `hard_negative_class`（六个共享名称之一或 `None`）、`synthetic` 与 `adjudication_id`。
 - 类型化错误均继承 `ModelError` 并带有稳定 `code` 与不含内容的 `message`，便于 PyO3 宿主原样传播到 Rust 侧 `ModelError`。
 
