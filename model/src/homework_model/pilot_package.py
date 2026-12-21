@@ -93,6 +93,8 @@ class PilotPackageResolver:
         for field in ("package_id", "package_version", "schema_version", "ontology_version"):
             if not _is_nonempty_str(manifest[field]):
                 raise PackageError("pilot manifest identity fields must be non-empty", code="invalid_package_schema")
+        if manifest["schema_version"] != "1":
+            raise PackageError("unsupported pilot package schema version", code="invalid_package_schema_version")
         if not _is_iso_date(manifest["approved_retention_expiry"]):
             raise PackageError("approved retention expiry must be an ISO date", code="invalid_retention_expiry")
         authorization = manifest["authorization"]
@@ -255,11 +257,22 @@ class PilotPackageResolver:
         if not granted_ids and not granted_paths:
             raise PackageError("no granted pilot files are present in the package", code="missing_grant")
         grant_expiry = grants.get("approved_retention_expiry")
-        if grant_expiry is not None and grant_expiry != manifest["approved_retention_expiry"]:
+        if grant_expiry is None:
+            raise PackageError("approved retention expiry is required", code="retention_not_approved")
+        if not _is_iso_date(grant_expiry):
+            raise PackageError("approved retention expiry must be an ISO date", code="invalid_retention_expiry")
+        if grant_expiry != manifest["approved_retention_expiry"]:
             raise PackageError("pilot grant retention expiry conflicts with manifest", code="grant_mismatch")
         grant_authorization = grants.get("authorization_id")
         if grant_authorization is not None and grant_authorization != authorization["authorization_id"]:
             raise PackageError("pilot grant authorization conflicts with manifest", code="grant_mismatch")
+        as_of_date = grants.get("as_of_date")
+        if as_of_date is None:
+            raise PackageError("explicit as_of_date retention context is required", code="retention_not_approved")
+        if not _is_iso_date(as_of_date):
+            raise PackageError("as_of_date must be an ISO date", code="invalid_as_of_date")
+        if date.fromisoformat(as_of_date) >= date.fromisoformat(grant_expiry):
+            raise PackageError("pilot package retention has expired", code="retention_expired")
         self._files = file_entries
         self._granted_ids = granted_ids
         self._granted_paths = granted_paths

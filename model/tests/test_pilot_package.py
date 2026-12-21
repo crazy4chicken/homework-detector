@@ -86,6 +86,7 @@ def grants(**overrides):
     value = {
         "permitted_files": ["f1", "f2", "f3"],
         "approved_retention_expiry": "2027-01-01",
+        "as_of_date": "2026-12-21",
         "authorization_id": "auth-1",
     }
     value.update(overrides)
@@ -136,6 +137,14 @@ class PilotResolverTests(unittest.TestCase):
             PilotPackageResolver(self.root, grants())
         self.assertEqual(context.exception.code, "unauthorized_pilot_submission")
 
+    def test_rejects_invalid_package_schema_version(self) -> None:
+        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+        manifest["schema_version"] = "2"
+        (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(PackageError) as context:
+            PilotPackageResolver(self.root, grants())
+        self.assertEqual(context.exception.code, "invalid_package_schema_version")
+
     def test_rejects_hash_mismatch_and_invalid_utf8(self) -> None:
         # Same byte length, different bytes: resolver must catch the hash mismatch.
         (self.root / "files" / "f1.txt").write_bytes(b"HELLO WORLD\n")
@@ -165,6 +174,15 @@ class PilotResolverTests(unittest.TestCase):
         with self.assertRaises(PackageError) as missing:
             PilotPackageResolver(self.root, {"permitted_files": []})
         self.assertEqual(missing.exception.code, "missing_grant")
+        with self.assertRaises(PackageError) as no_retention:
+            PilotPackageResolver(self.root, grants(as_of_date=None))
+        self.assertEqual(no_retention.exception.code, "retention_not_approved")
+        with self.assertRaises(PackageError) as expired:
+            PilotPackageResolver(self.root, grants(as_of_date="2027-01-01"))
+        self.assertEqual(expired.exception.code, "retention_expired")
+        with self.assertRaises(PackageError) as invalid_date:
+            PilotPackageResolver(self.root, grants(as_of_date="not-a-date"))
+        self.assertEqual(invalid_date.exception.code, "invalid_as_of_date")
 
         manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
         manifest["submissions"][0]["files"][0]["byte_length"] = 1024 * 1024 + 1
