@@ -122,6 +122,6 @@ flowchart TD
 
 ## 6. 参考文档
 
-- [架构规范 (architecture.spec.md)](architecture.spec.md) - 根规范，包含所有技术约束
+- [架构规范 (architecture.spec.md)](https://github.com/crazy4chicken/homework-detector/blob/main/architecture.spec.md) - 根规范，包含所有技术约束
 - [公开 API 参考](/api/) - 自动生成的 API 文档
 - [核心概念](/guide/overview#core-concepts) - 用户视角的概念说明
