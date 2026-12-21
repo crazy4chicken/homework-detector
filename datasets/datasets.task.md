@@ -1,0 +1,12 @@
+# Dataset Preparation Task Tracker
+
+Tracks implementation of [datasets.spec.md](datasets.spec.md), derived from [architecture.spec.md](../architecture.spec.md) and the root [architecture.task.md](../architecture.task.md). Requirements use stable `REQ-NNN` IDs; each assigned requirement is tracked individually below.
+
+**Legend:** `[ ]` pending (optional inline `In progress` or `Blocked: <reason>`) · `[x]` verified complete (with short verification evidence)
+
+## 7. Labels, confounds, and split hygiene
+
+- [ ] **REQ-027 — Label ontology.** Use explicit ontology with at least `copying_positive`, `shared_source_negative`, `permitted_collaboration_negative`, `unrelated_negative`, `uncertain`; attach pair/group, supporting spans, `adjudication_id`, adjudicator, definition version, and date; never auto-create positives from similarity/score; exclude or separately report uncertain cases; carry `ExampleMetadata.adjudication_id` in the companion metadata map keyed by `example_id`.
+- [ ] **REQ-028 — Common-source and collaboration confounds.** Include hard negatives (starter files, templates, libraries, boilerplate, cited/licensed material, permitted group work, prior-year reuse, generated code) in training/calibration/evaluation; label common-source and permitted-collaboration cases separately, never as copying positives; adjudicate conflicting labels; carry `ExampleMetadata.hard_negative_class` using the exact six classes in the companion metadata map while the six-field exchange stays unchanged.
+- [ ] **REQ-030 — Split hygiene.** Separate train/calibration/test by independent units (author/group, copying cluster, near-duplicate cluster, shared-source/template) with no crossing; run content-only near-duplicate detection before assignment; prefer time- or offering-held-out test split; verify zero shared submissions, authors, or near-duplicate clusters across splits; return typed `DatasetSplitResult` with policy version, seed, exchange, and metadata access without adding fields to the six-field exchange.
+- [ ] **REQ-031 — Development lifecycle and synthetic data.** Fit models/hyperparameters on development split, calibrate thresholds on calibration split, and use locked test split only for final evaluation; version any change to encoder/normalization/chunking/candidates/scorer/calibration/threshold; keep synthetic/augmented data development-only and never sole effectiveness evidence; expose `ExampleMetadata.synthetic` in the companion metadata map keyed by `example_id`.

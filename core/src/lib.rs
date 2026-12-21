@@ -1,0 +1,73 @@
+//! Standalone typed domain contracts for the homework copying-risk detection engine.
+//!
+//! This crate intentionally contains public types and boundary traits only. It does
+//! not implement detection, HTTP, persistence, or model execution, and has no
+//! third-party dependencies.
+
+pub mod coverage;
+pub mod detection;
+pub mod evidence;
+pub mod input;
+pub mod model;
+pub mod review;
+pub mod risk;
+
+pub use coverage::*;
+pub use detection::*;
+pub use evidence::*;
+pub use input::*;
+pub use model::*;
+pub use review::*;
+pub use risk::*;
+
+/// Opaque string identifier. No ordering or meaning is implied.
+pub type Id = String;
+
+/// SHA-256 digest as lowercase hexadecimal text.
+pub type Sha256 = String;
+
+/// RFC 3339 timestamp in UTC.
+pub type Timestamp = String;
+
+/// Media type of a submission file or chunk. Wire labels: `text`, `code`, `mixed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaType {
+    Text,
+    Code,
+    Mixed,
+}
+
+/// Pair comparison mode. Wire labels: `exhaustive`, `candidate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComparisonMode {
+    Exhaustive,
+    Candidate,
+}
+
+/// Name/value parameter recorded for a versioned configuration or index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedParameter {
+    pub name: String,
+    pub value: String,
+}
+
+/// Identifies a versioned component contributing to an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionedComponent {
+    Pipeline,
+    Encoder,
+    Normalization,
+    Chunking,
+    CandidateIndex,
+    Calibration,
+    ThresholdPolicy,
+}
+
+/// Version reference preserved on pair records for end-to-end provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionRef {
+    pub component: VersionedComponent,
+    pub version: String,
+    pub artifact_id: Option<String>,
+    pub artifact_sha256: Option<Sha256>,
+}

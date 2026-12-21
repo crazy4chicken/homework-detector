@@ -1,0 +1,10 @@
+[package]
+name = "homework-datasets"
+version = "0.1.0"
+edition = "2024"
+description = "Authorized dataset ingestion, label ontology, leakage-safe group splits, and contract-referenced dataset output."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
