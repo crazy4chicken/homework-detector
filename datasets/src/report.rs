@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::DatasetError;
 use crate::validation::{is_sha256_hex, require_present};
+use crate::{DatasetError, EvaluationBundle};
 
 /// Small dependency-free JSON-like value for aggregate evaluator report maps.
 /// Raw submission content must never be placed in these values.
@@ -196,6 +196,20 @@ impl EvaluationReport {
                 ));
             }
             None => {}
+        }
+        Ok(())
+    }
+
+    /// Verify that this report's bundle identity/version/digest match a
+    /// currently sealed, internally valid evaluation bundle.
+    pub fn validate_for_bundle(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
+        self.validate()?;
+        bundle.verify_split_proof_hashes()?;
+        if self.bundle_id != bundle.bundle_id || self.bundle_version != bundle.bundle_version {
+            return Err(DatasetError::InvalidInput("report_bundle_mismatch"));
+        }
+        if self.bundle_sha256 != bundle.compute_bundle_sha256() {
+            return Err(DatasetError::InvalidInput("report_bundle_sha256_mismatch"));
         }
         Ok(())
     }
