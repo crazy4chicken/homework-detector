@@ -1,23 +1,22 @@
-# Architecture Task Tracker
+# Architecture Task Tracker — 3-Person Execution Dashboard
 
-Tracks root-owned implementation of [architecture.spec.md](architecture.spec.md).
-Requirements use stable `REQ-NNN` IDs; each is tracked once in the task file of the spec that owns it. Subproject requirements are tracked in the paired local task files indexed below; this root tracker tracks only root-owned requirements.
+Tracks root-owned implementation of [architecture.spec.md](architecture.spec.md) and serves as the primary three-person execution dashboard for delivery from the current scaffold baseline through milestones M0–M6 to the joint demo. Requirements use stable `REQ-NNN` IDs; each requirement has one canonical definition and one main checkbox in the spec/task pair that owns it. Canonical local requirement checkboxes remain in their owning local task trackers (linked below) and are referenced, not duplicated, by this dashboard.
 
-**Legend:** `[ ]` pending (optional inline `In progress` or `Blocked: <reason>`) · `[x]` verified complete (with short verification evidence)
+**Legend:** `[ ]` pending (optional inline `In progress` or `Blocked: <reason>`) · `[x]` verified complete (with short verification evidence). Dashboard tasks stay unchecked until their stated exit evidence is verified.
 
 ## Ownership index
 
 | Owner | Normative spec | Task tracker | Owned requirements |
 | --- | --- | --- | --- |
-| `core/` | [core/core.spec.md](core/core.spec.md) | [core/core.task.md](core/core.task.md) | REQ-006–REQ-016, REQ-019–REQ-026, REQ-032, REQ-034–REQ-039, REQ-052 |
-| `model/` | [model/model.spec.md](model/model.spec.md) | [model/model.task.md](model/model.task.md) | REQ-017–REQ-018, REQ-029, REQ-033, REQ-041–REQ-045, REQ-054 |
-| `datasets/` | [datasets/datasets.spec.md](datasets/datasets.spec.md) | [datasets/datasets.task.md](datasets/datasets.task.md) | REQ-027–REQ-028, REQ-030–REQ-031 |
-| `server/` | [server/server.spec.md](server/server.spec.md) | [server/server.task.md](server/server.task.md) | REQ-040, REQ-058 |
-| `web/` | [web/web.spec.md](web/web.spec.md) | [web/web.task.md](web/web.task.md) | REQ-056, REQ-059 |
-| `docs/` | [docs/docs.spec.md](docs/docs.spec.md) | [docs/docs.task.md](docs/docs.task.md) | REQ-057 |
-| root | [architecture.spec.md](architecture.spec.md) | this file | REQ-001–REQ-005, REQ-046–REQ-051, REQ-053, REQ-055, REQ-060, REQ-061 |
+| `core/` | [core/core.spec.md](core/core.spec.md) | [core/core.task.md](core/core.task.md) | REQ-006–REQ-016, REQ-019–REQ-026, REQ-032, REQ-034–REQ-039, REQ-052, REQ-067 |
+| `model/` | [model/model.spec.md](model/model.spec.md) | [model/model.task.md](model/model.task.md) | REQ-017–REQ-018, REQ-029, REQ-033, REQ-041–REQ-045, REQ-054, REQ-066 |
+| `datasets/` | [datasets/datasets.spec.md](datasets/datasets.spec.md) | [datasets/datasets.task.md](datasets/datasets.task.md) | REQ-027–REQ-028, REQ-030–REQ-031, REQ-065 |
+| `server/` | [server/server.spec.md](server/server.spec.md) | [server/server.task.md](server/server.task.md) | REQ-040, REQ-058, REQ-063 |
+| `web/` | [web/web.spec.md](web/web.spec.md) | [web/web.task.md](web/web.task.md) | REQ-056, REQ-059, REQ-064 |
+| `docs/` | [docs/docs.spec.md](docs/docs.spec.md) | [docs/docs.task.md](docs/docs.task.md) | REQ-057, REQ-068 |
+| root | [architecture.spec.md](architecture.spec.md) | this file | REQ-001–REQ-005, REQ-046–REQ-051, REQ-053, REQ-055, REQ-060, REQ-061, REQ-062 |
 
-Cross-cutting web boundary: `web/` is only a blank Vite + React + TypeScript page with no API client, requests, or content; optional explicit type generation may consume only the server's generated OpenAPI 3.1 stdout into ignored `/web/src/generated/` files. No OpenAPI document is stored.
+Scaffold-stage web boundary (current): `web/` is only a blank Vite + React + TypeScript page with no API client, requests, or content; optional explicit type generation may consume only the server's generated OpenAPI 3.1 stdout into ignored `/web/src/generated/` files. No OpenAPI document is stored. The later reviewer UI is owned by [web/web.spec.md](web/web.spec.md) (REQ-064) and starts only at M5 after the M4 API gate and explicit approval.
 
 ## 1. Goal and proof boundary
 
@@ -43,8 +42,164 @@ Cross-cutting web boundary: `web/` is only a blank Vite + React + TypeScript pag
 
 ## 4. Typed component boundaries
 
-- [ ] **REQ-060 — Typed component boundaries.** Declare typed cross-subproject boundaries: model `encode(chunks)`/`score(features)` (ordered chunk IDs, f32 vectors, artifact provenance; raw float score only, no calibrated probability) and dataset split exchange `{example_id,left_id,right_id,label,split,source_group_id}` with `split` in `train`/`calibration`/`test`; expose `core/`, `datasets/`, `server/` as standalone Rust 2024 edition library crates with no dependencies beyond the standard library. In progress — typed-only interfaces verified (`cargo build` server bins, `cargo check core/datasets --lib`, `uv run --locked` public imports passed); full behavior and crate acceptance still pending.
+- [ ] **REQ-060 — Typed component boundaries.** Declare typed cross-subproject boundaries: model `encode(chunks)`/`score(features)` (ordered chunk IDs, f32 vectors, artifact provenance; raw float score only, no calibrated probability) and dataset split exchange `{example_id,left_id,right_id,label,split,source_group_id}` with `split` in `train`/`calibration`/`test`; expose the pure Rust domain interfaces of `core/`, `datasets/`, `server/` as standalone Rust 2024 edition library crates with no dependencies beyond the standard library, while HTTP/framework adapters and implementation code may use their owning stacks and no new crate is required to isolate them; keep the M0–M1 Python model independently runnable and debuggable via `uv` with no Rust build or service dependency and no IPC bridge; from M2 execute the Rust–Python model boundary directly in process via PyO3 with CPython and the model loaded once and reused, typed in-memory exchange only (no subprocess, RPC, file, or pipe exchange boundary; local weight and data files allowed). In progress — typed-only interfaces verified (`cargo build` server bins, `cargo check core/datasets --lib`, `uv run --locked` public imports passed); full behavior, in-process PyO3 integration, and crate acceptance still pending.
 
 ## 5. Public language
 
 - [x] **REQ-061 — Simplified Chinese public surfaces.** Write all public-facing documentation and user-visible text in Simplified Chinese: documentation site content, README files, WebUI user-visible text, and generated OpenAPI descriptions; keep internal specs, task trackers, agent guide, source code, comments, commands, and wire identifiers (routes, JSON field names, enum values, error codes, opaque IDs) in English without translating or renaming them. Verified: Chinese `model/` README, `zh-CN` title on the blank WebUI, Chinese VitePress Public API reference (accessibility verified in browser), and Chinese OpenAPI operation titles/summaries/descriptions from `export-openapi`; internal specs, trackers, guide, code, commands, and wire identifiers remain English.
+
+## 6. Execution governance and joint demo
+
+- [ ] **REQ-062 — Milestone gates and joint demo acceptance.** Follow the three-person roles and M0–M6 critical path in [architecture.spec.md](architecture.spec.md) with concrete parallel tasks by role, dependencies, handoffs, and exit evidence tracked in this dashboard and mapped to AE-01–AE-13 and privacy controls. Record M0 decisions and scope before dependent experiments; keep M0–M1 model independently runnable via uv and M2 Rust-led PyO3 in-process with typed memory exchange only; start no experiment before M0 and no WebUI before the M4 API gate and explicit approval; promote the six server operations only after M3 and explicit specification/version promotion while retaining both existing live endpoints; have B execute independent evaluation on frozen outputs from M3 without locked-test tuning; deliver a repeatable reproducible research demo with a functional local review UI (not production deployment) demonstrating the defined outcomes and visible limitations; obtain joint sign-off from all three roles; retain AE-12 scaffold evidence separately from final AE-13 and keep the full release gate distinct and unweakened.
+
+## 7. Three-person execution dashboard
+
+### Roles and handoff rules
+
+| Role | Person / scope | Primary responsibilities and handoffs |
+| --- | --- | --- |
+| Lead | user; owns `core/`, `server/`, `web/`, integration and demo | Core cross-component pipeline, evidence/coverage, frozen pipeline, exhaustive reference (`core/`, REQ-067); controlled six-operation promotion (`server/`, REQ-063); reviewer UI (`web/`, REQ-064) only after M4; Rust-side PyO3 in-process model host at M2; integration and demo orchestration; supplies domain usage notes. |
+| A | `model/` | Independently debuggable uv Python model at M0–M1 with no Rust build/service dependency; versioned offline shared encoder, scoring/calibration artifacts, trainer, evaluator (`model/`, REQ-066); model usage notes. |
+| B | `datasets/`, locked-test custody, independent evaluation execution and results | Authorized evaluation bundle, locked-test custody, split proof, companion metadata, adjudication/gold spans, strata, authorized content resolver without giving A test access (`datasets/`, REQ-065); independent evaluation on frozen outputs and results report; coordinates demo evidence with domain owners. |
+
+Documentation (`docs/`, REQ-057 and REQ-068) supports delivery and is not a fourth role; A and B supply usage notes and B coordinates demo evidence. All three roles sign off at M6. The demo is a reproducible research demonstration with a functional local review UI, not a production deployment. The Rust–Python execution approach is fixed by REQ-060 (independently debuggable uv Python at M0–M1; M2 Rust-led direct in-process PyO3 embedding of CPython loaded once and reused, typed in-memory exchange only, no subprocess/RPC/files/pipes boundary; local weights/data files allowed) and supersedes open IPC choices.
+
+### Current scaffold baseline and retained evidence
+
+- Server scaffold (as recorded in [server/server.task.md](server/server.task.md)): exactly two live operations (`GET /api/v1/health`, `GET /api/v1/openapi.json`); six contract-only declarations not mounted or served; OpenAPI 3.1 generated fresh per HTTP request and CLI stdout with no persisted contract; local remaining contract/payload/security/review/CLI checks remain tracked there.
+- Web scaffold (as recorded in [web/web.task.md](web/web.task.md)): blank Vite + React + TypeScript page with `zh-CN` title, no API client/requests/content; only explicit on-demand type generation from `export-openapi` stdout; generated bindings not imported.
+- Docs scaffold (as recorded in [docs/docs.task.md](docs/docs.task.md)): Chinese homepage/navigation and in-memory generated 2-live/6-contract-only API reference; pending built-output governance exclusion and API failure-path checks remain tracked there.
+- Typed boundaries: REQ-060 typed-only interface evidence is retained in section 4; M2 in-process PyO3 integration and full behavior remain pending.
+- AE-12 scaffold evidence is retained separately from final AE-13 and does not claim M2 integration, M4 promotion, or M5 reviewer UI.
+
+### M0 — Decisions and scope
+
+**Gate exit / handoff:** owned decision record confirmed by all three roles before any experiment; the model execution approach is fixed by REQ-060 and is not an open IPC choice; remaining open decisions stay explicit owner gates.
+
+- [ ] **M0-L1 — Record contract, transport/SDK, and integration scope decisions.** Owner: Lead (user). Depends: none. Deliverable/exit: written record of the HTTP/loopback transport baseline, generated OpenAPI 3.1 boundary (fresh memory/stdout, no persisted contract), whether any SDK is needed, integration/demo scope, and any remaining explicit Lead-owned gates; handoff to A and B. REQ: REQ-058, REQ-060, REQ-062.
+- [ ] **M0-A1 — Record model artifact and evaluation-protocol decisions (no test access).** Owner: A. Depends: none. Deliverable/exit: written record of offline encoder interface and artifact provenance, raw-float score versus calibration separation, evaluation metrics/ablations protocol inputs, independently runnable uv model development at M0–M1, and optional status of Qwen/LoRA experiments; handoff to Lead and B. REQ: REQ-017, REQ-018, REQ-029, REQ-032, REQ-041–REQ-045, REQ-054, REQ-060, REQ-066.
+- [ ] **M0-B1 — Record authorized data scope, custody, and evaluation protocol.** Owner: B. Depends: none. Deliverable/exit: written record of authorized data availability/scope and access rules, locked-test custody and split-proof rules, independent evaluation protocol, companion metadata/adjudication/gold-span/strata responsibilities, and no-test-access boundary for A; no fabricated datasets or approvals. Handoff to Lead and A. REQ: REQ-006, REQ-027, REQ-028, REQ-030, REQ-031, REQ-041, REQ-046–REQ-049, REQ-065.
+- [ ] **M0-J1 — Confirm M0 gate and decision record.** Owner: Lead + A + B (joint). Depends: M0-L1, M0-A1, M0-B1. Deliverable/exit: M0 decision record confirmed by all three roles; open items listed in the blocker register; no experiment starts before gate confirmation. REQ: REQ-062.
+
+### M1 — Text/code exhaustive offline baseline and authorized pilot
+
+**Gate exit / handoff:** deterministic offline exhaustive baseline on text and code over the authorized pilot, with exclusions/coverage/version traceability and the model still independently debuggable via uv (no Rust build/service, no IPC bridge); handoff versions to M2.
+
+- [ ] **M1-L1 — Core exhaustive baseline, validation isolation, exclusions, coverage, and version manifest.** Owner: Lead (user). Depends: M0 gate. Deliverable/exit: exhaustive pair evaluation over pilot text/code with manifest validation, per-file exclusion ledger, deterministic unordered pair identity/ordering, reconciled coverage ledger, and version manifest; verifiable focused run/checks show evaluated + skipped = eligible, symmetry, and offline operation with no content egress. REQ: REQ-006–REQ-016, REQ-019–REQ-021, REQ-036–REQ-039, REQ-050, REQ-051, REQ-067.
+- [ ] **M1-A1 — Stub/simple offline shared encoder and raw-float score boundary as an independent uv project.** Owner: A. Depends: M0 gate. Deliverable/exit: Python model runnable/debuggable via uv without a Rust build, Rust binary, or service; ordered encode preserving chunk IDs with finite f32 vectors and artifact provenance, raw-float score with no probability field, metadata/order invariance, offline stub/simple encoder; no subprocess/RPC/files/pipes bridge introduced. REQ: REQ-017, REQ-018, REQ-029, REQ-032, REQ-054, REQ-060, REQ-066.
+- [ ] **M1-B1 — Authorized pilot dataset package and adjudication inputs.** Owner: B. Depends: M0 gate. Deliverable/exit: authorized pilot ingestion batch with ontology labels, adjudication provenance, supporting raw spans, hard-negative classes, and authorization scope; invalid/conflicting labels rejected; locked-test content not exposed to A. REQ: REQ-027, REQ-028, REQ-030, REQ-031, REQ-065.
+- [ ] **M1-J1 — Offline exhaustive pilot run and handoff.** Owner: Lead + A + B (joint). Depends: M1-L1, M1-A1, M1-B1. Deliverable/exit: recorded offline exhaustive pilot run combining A's encoder, B's authorized pilot, and Lead's pipeline; version manifest traceable; known limitations/blockers logged for M2. REQ: REQ-050, REQ-051, REQ-062.
+
+### M2 — Split freeze, versioned handoffs, real offline shared encoder, in-process integration, end-to-end offline replay
+
+**Gate exit / handoff:** frozen split proof and versioned handoff; real offline encoder artifact; Rust-led in-process PyO3 boundary operational with CPython/model loaded once and reused and typed memory exchange only; deterministic offline replay evidence handed to M3.
+
+- [ ] **M2-B1 — Freeze leakage-safe splits, split proof, and evaluation bundle custody.** Owner: B. Depends: M1 pilot handoff. Deliverable/exit: versioned split manifest proving zero shared submissions/authors/copying clusters/near-duplicate clusters/shared-source-template units across train/calibration/test; six-field exchange preserved; companion metadata keyed by `example_id` (hard-negative class, synthetic, adjudication ID), adjudication/gold spans, strata, and authorized content resolver designed so A never receives locked-test access; custody boundary recorded. REQ: REQ-027, REQ-028, REQ-030, REQ-031, REQ-065.
+- [ ] **M2-A1 — Real offline shared encoder and versioned model handoff consumable in memory.** Owner: A. Depends: M1 stub handoff. Deliverable/exit: versioned real offline shared encoder artifact and encoder/scoring/evaluator artifacts with artifact ID/SHA-256 provenance consumable by the Rust host via typed in-memory data; same encoder applies to text and code; Qwen/LoRA remain optional isolated experiments and removing the adapter leaves the interface working. REQ: REQ-017, REQ-018, REQ-044, REQ-054, REQ-060, REQ-066.
+- [ ] **M2-L1 — Core cross-component pipeline, Rust-led PyO3 in-process host, versioned handoffs, and offline replay.** Owner: Lead (user). Depends: M1 pipeline plus M2 interfaces (pipeline work can start in parallel with M2-B1/M2-A1). Deliverable/exit: core pipeline consuming versioned dataset exchange and model artifacts; Rust embeds CPython via PyO3, loads the interpreter and Python model once and reuses them across calls, and exchanges typed records in memory only with no subprocess, RPC, file, or pipe exchange boundary (local weights/data files allowed); deterministic offline replay reproduces pair ordering and evidence offsets exactly, scores within documented tolerance, tie order stable, no content egress. REQ: REQ-011, REQ-012, REQ-015, REQ-036–REQ-038, REQ-050–REQ-052, REQ-060, REQ-067.
+- [ ] **M2-J1 — Versioned handoff and replay review.** Owner: Lead + A + B (joint). Depends: M2-B1, M2-A1, M2-L1. Deliverable/exit: identifiers and data provenance match across dataset exchange, model artifacts, and pipeline outputs; replay and in-process boundary evidence recorded; blockers logged. REQ: REQ-050, REQ-051, REQ-060, REQ-062, REQ-067.
+
+### M3 — Cohort, evidence and candidate comparison, training and independent calibration, freeze pipeline and thresholds
+
+**Gate exit / handoff:** pipeline, thresholds, and candidate comparison frozen with versioned evidence; calibration fitted only on the calibration split; locked-test custody intact; B's independent evaluation on frozen outputs may run in parallel from M3 without tuning on the locked test; handoff freeze record to M4.
+
+- [ ] **M3-L1 — Cohort baselines, explanations, evidence, candidate comparison, and pipeline/threshold freeze.** Owner: Lead (user). Depends: M2 replay. Deliverable/exit: robust/contamination-aware/small-cohort-safe cohort baseline, navigational group presentation with common-source diagnosis, common-source and permitted-collaboration explanations, evidence packaging with raw-offset verification, exhaustive versus candidate comparison with coverage ledger, candidate recall (validated estimate or `unknown`), and approximation metadata; threshold policy versioned against reviewer capacity; frozen pipeline/version manifest recorded. REQ: REQ-013–REQ-016, REQ-022–REQ-026, REQ-034, REQ-035, REQ-039, REQ-052, REQ-067.
+- [ ] **M3-A1 — Training on development split and independent calibration (never locked test).** Owner: A. Depends: M2 frozen splits and handoff. Deliverable/exit: trainer fit on train split only; calibration fit on calibration split only with stratum support, applicability domain, uncertainty, and held-out calibration quality metrics; versioned scoring/calibration artifacts and evaluator ready; confirmation that no test examples were used for fitting or threshold selection. REQ: REQ-029, REQ-032–REQ-034, REQ-041–REQ-045, REQ-066.
+- [ ] **M3-B1 — Locked-test custody, evaluation bundle, and independent evaluation on frozen outputs.** Owner: B. Depends: M2 split freeze; evaluation starts once M3 frozen outputs exist. Deliverable/exit: locked-test custody record; authorized content resolver, companion metadata, adjudication/gold spans, strata, split proof; independent evaluation executed by B on frozen outputs and locked test without tuning; A receives no locked-test content; results traceable to frozen versions. REQ: REQ-030, REQ-031, REQ-041, REQ-045, REQ-065, REQ-066.
+- [ ] **M3-J1 — M3 freeze gate and handoff to M4.** Owner: Lead + A + B (joint). Depends: M3-L1, M3-A1, M3-B1. Deliverable/exit: joint freeze record for pipeline, thresholds, calibration artifacts, and split/custody state; candidate comparison and recall noted; open blockers logged; B's independent evaluation may continue in parallel; no locked-test tuning. REQ: REQ-005, REQ-016, REQ-035, REQ-042, REQ-043, REQ-045, REQ-050, REQ-051, REQ-062, REQ-067.
+
+### M4 — Integrated protected API after M3 and explicit spec/version promotion
+
+**Gate exit / handoff:** explicit specification/version promotion approved and recorded; six declared server operations promoted live with both existing live endpoints retained; protected API security/audit/redaction/privacy verified; in-process model execution retained; M4 gate approval recorded to permit M5.
+
+- [ ] **M4-L1 — Prepare explicit specification/version promotion for the six operations.** Owner: Lead (user). Depends: M3 freeze gate. Deliverable/exit: updated server contract/version proposal promoting the six contract-only operations to live with both `GET /api/v1/health` and `GET /api/v1/openapi.json` retained, updated availability metadata, async/review semantics, and security/error rules; explicit approval recorded before code. REQ: REQ-040, REQ-058, REQ-062, REQ-063.
+- [ ] **M4-L2 — Implement integrated protected API, scope/audit/redaction/privacy, and review workflow.** Owner: Lead (user). Depends: M4-L1 approval and M3 frozen pipeline. Deliverable/exit: server serves all eight operations on loopback with both original live endpoints retained; scoped Bearer authorization from trusted records, audited denials/cross-cohort refusal, redacted errors, authorized and verified evidence excerpts, advisory-only review dispositions with rationale, retention/deletion handling for derived data, no content egress/logging; fresh OpenAPI 3.1 generation reflects promotion with no persisted contract; in-process PyO3 execution retained. REQ: REQ-040, REQ-046–REQ-049, REQ-051, REQ-058, REQ-060, REQ-063, REQ-067.
+- [ ] **M4-A1 — Versioned model/evaluation artifact handoff for integrated runs.** Owner: A. Depends: M3 artifacts. Deliverable/exit: versioned encoder/scoring/calibration artifacts and evaluator interface documented and traceable in integrated run manifests (artifact ID/SHA-256, calibration/threshold versions); model still independently runnable via uv; in-process boundary continues to work with optional adapter removed. REQ: REQ-050, REQ-060, REQ-066.
+- [ ] **M4-B1 — Independent evaluation on frozen outputs and privacy/data verification.** Owner: B. Depends: M3 freeze (parallel from M3). Deliverable/exit: independent evaluation results draft on frozen outputs/locked test with provenance, metrics, uncertainty, slices, hard negatives, coverage/recall, ablations, and limitations; review findings for data/API privacy handling against REQ-046–REQ-049; no locked-test tuning. REQ: REQ-041–REQ-049, REQ-065.
+- [ ] **M4-J1 — Promotion and API gate verification.** Owner: Lead + A + B (joint). Depends: M4-L1, M4-L2, M4-A1, M4-B1. Deliverable/exit: evidence that all eight operations respond per promoted contract and both existing endpoints remain; unauthorized access denied/audited; redaction/no-egress/privacy checks pass; explicit M4 gate sign-off recorded as approval prerequisite for M5. REQ: REQ-058, REQ-062, REQ-063.
+
+### M5 — Reviewer WebUI after M4 gate, evaluation report, and rehearsal
+
+**Gate exit / handoff:** WebUI implementation started only after recorded M4 API gate and explicit approval; functional local review UI works same-origin against the live API; independent evaluation report complete with limitations; docs demo guide and generated reference lifecycle ready; rehearsal completed; M5 gate review.
+
+- [ ] **M5-L1 — Reviewer WebUI implementation.** Owner: Lead (user). Depends: M4 API gate and explicit approval. Deliverable/exit: `web/` implements the local reviewer UI under [web/web.spec.md](web/web.spec.md) (REQ-064) using generated contract types from `export-openapi` stdout only; review queue ordered by calibrated priority within capacity with coverage caveats; pair detail with verified evidence excerpts, raw-offset resolution, alternative explanations, uncertainty/uncalibrated indicators, fully explained states; advisory disposition recording with rationale; error/loading states; Simplified Chinese user-visible text with wire identifiers unchanged; no simulated contract-only data, no extra routes, no automated consequence path. REQ: REQ-040, REQ-046–REQ-049, REQ-059, REQ-061, REQ-064.
+- [ ] **M5-A1 — Evaluation report model/calibration sections and usage notes.** Owner: A. Depends: M3/M4 artifacts and B's evaluation draft. Deliverable/exit: model/calibration evaluation content (calibration quality, applicability/support, ablations, optional Qwen/LoRA experiments only if run, limitations) and reproducible usage notes for the demo; claims tied to frozen versions/splits with coverage and slice context; no synthetic-only evidence. REQ: REQ-041–REQ-045, REQ-066.
+- [ ] **M5-B1 — Complete independent evaluation report and coordinate demo evidence.** Owner: B. Depends: M4-B1 draft and frozen outputs. Deliverable/exit: final independent evaluation report by B covering required metrics, uncertainty, subgroup slices, hard-negative false-positive behavior, evidence localization/100% offset validity, candidate coverage/recall, group overmerge/false-high-risk, ablations, and data/split provenance; locked-test custody record; coordinated demo evidence checklist with domain usage notes. REQ: REQ-005, REQ-041–REQ-045, REQ-049, REQ-065, REQ-068.
+- [ ] **M5-L2 — Docs demo guide, generated reference lifecycle, and full rehearsal.** Owner: Lead (user; docs support with A/B usage notes). Depends: M4 API gate, M5-A1, M5-B1 drafts. Deliverable/exit: docs deliverable updated per [docs/docs.spec.md](docs/docs.spec.md) (REQ-068): reproducible demo guide, generated API reference parsed in memory from `export-openapi` stdout (no persisted contract), truthful 8-live presentation after promotion, Simplified Chinese public text; local demo rehearsal of research run plus review UI; issues logged with owners. REQ: REQ-057, REQ-061, REQ-062, REQ-068.
+- [ ] **M5-J1 — M5 gate review.** Owner: Lead + A + B (joint). Depends: M5-L1, M5-A1, M5-B1, M5-L2. Deliverable/exit: functional local review UI demonstration, complete independent evaluation report, docs/rehearsal results reviewed; open blockers dispositioned before M6. REQ: REQ-062.
+
+### M6 — Repeatable final demo and joint sign-off
+
+**Gate exit / handoff:** repeatable final demo from documented steps demonstrating defined outcomes and visible limitations, AE-13 accepted, three-person joint sign-off recorded, and the separate full release gate left intact and not weakened.
+
+- [ ] **M6-L1 — Repeatable demo run and functional local review UI demonstration.** Owner: Lead (user). Depends: M5 gate. Deliverable/exit: clean-step demo execution using frozen versions: authorized cohort run through validation/coverage/evidence/risk with offline encoder and in-process PyO3 model boundary; deterministic replay verification; promoted protected API live on loopback; functional local review UI same-origin; docs guide/generated reference consistent; demo evidence records versions/hashes and demonstrates defined outcomes and visible limitations; no production deployment claim. REQ: REQ-051, REQ-060, REQ-062, REQ-064, REQ-067, REQ-068.
+- [ ] **M6-A1 — Model artifact reproducibility and usage-notes confirmation.** Owner: A. Depends: M5 gate. Deliverable/exit: demo run records versioned encoder artifact, scoring/calibration artifacts, and evaluator provenance; reproducibility confirmed; Qwen/LoRA optional experiments isolated and removable without breaking core outputs (AE-11); usage notes included. REQ: REQ-017, REQ-018, REQ-044, REQ-066.
+- [ ] **M6-B1 — Locked-test, evaluation, privacy, and AE evidence confirmation.** Owner: B. Depends: M5 gate. Deliverable/exit: independent evaluation report and evidence package traceable to frozen versions; locked-test custody and split-proof evidence; demo evidence mapped to AE-01–AE-13 and privacy controls (REQ-046–REQ-049); limitations visible; no locked-test tuning. REQ: REQ-005, REQ-046–REQ-049, REQ-065, REQ-062.
+- [ ] **M6-J1 — AE-13 joint sign-off and release-gate separation.** Owner: Lead + A + B (joint). Depends: M6-L1, M6-A1, M6-B1. Deliverable/exit: AE-13 acceptance record demonstrating defined outcomes and limitations; joint sign-off by all three roles; AE-12 scaffold evidence retained separately; documented statement that the full release gate remains separately evaluated and is not weakened or satisfied by the demo. REQ: REQ-001–REQ-005, REQ-062.
+
+## 8. Release evidence map (AE-01–AE-13, privacy, and release gate)
+
+### Acceptance example evidence map
+
+AE-12 scaffold evidence is retained separately from final AE-13. Local canonical requirement checkboxes stay in their owning task files.
+
+| AE | Required evidence outcome | Owner(s) | Milestone | Canonical references | Status |
+| --- | --- | --- | --- | --- | --- |
+| AE-01 | One unordered pair for identical text, symmetry under reversal (same pair ID/score/rank, only side labels swap), no self-pair or duplicate reverse record. | Lead | M1–M2 | core REQ-011, REQ-037 | Pending |
+| AE-02 | Long submissions sharing one 250-word paragraph: candidate mode nominates via chunk signals, raw offsets and line/column resolve, top evidence covers the copied passage. | Lead | M2–M3 | core REQ-012, REQ-014, REQ-020, REQ-038 | Pending |
+| AE-03 | Candidate budget evaluates 60% of pairs: coverage ledger accounts `not_evaluated` with reasons, run incomplete, recall estimate or `unknown`; audit vs exhaustive truth reports candidate recall/blind spots; exhaustive reconciles `evaluated + skipped = eligible`. | Lead (B supplies exhaustive-reference/recall audit evidence) | M3 | core/model REQ-013, REQ-015, REQ-016, REQ-045 | Pending |
+| AE-04 | Starter template pattern flagged, starter spans shown, non-contaminated fallback baseline used, no mass high risk; pair with additional unique copied function still ranks for excess evidence with explanation. | Lead + A | M3 | core/model REQ-022, REQ-023, REQ-026, REQ-033 | Pending |
+| AE-05 | Dense 12-submission component lists only evaluated edges/evidence, triggers common-source diagnosis, infers no unobserved pairs, never labeled a ring; reviewers see summary and mark edges explained/needing attention. | Lead | M3–M5 | core/server REQ-025, REQ-026, REQ-040 | Pending |
+| AE-06 | 4-submission cohort below minimum independent peer pairs omits empirical percentiles, shows small-cohort caveat, uses versioned pooled prior or uncalibrated ordinal rank. | Lead + A | M3 | core/model REQ-024, REQ-034 | Pending |
+| AE-07 | Shared library code and permitted collaboration labeled `shared_source_negative` and `permitted_collaboration_negative`, evaluated separately for false-positive behavior, no copying-positive band when fully explained. | A + B | M3 | model/datasets REQ-027, REQ-028, REQ-033 | Pending |
+| AE-08 | Out-of-support language/modality shows raw similarity and ordinal `uncalibrated` score, no numeric probability. | Lead + A | M3 | core/model REQ-034 | Pending |
+| AE-09 | Binary/unreadable and oversized files isolated in exclusion ledger with reasons; run completes; affected pairs partial/not evaluated; no evidence span into invalid/truncated bytes. | Lead | M1–M2 | core REQ-007, REQ-008, REQ-015, REQ-038 | Pending |
+| AE-10 | Unauthorized user cannot open pair evidence; displayed excerpts hash-verify immutable raw bytes; deleting submission removes/invalidates embeddings/index entries and is logged; replay reproduces ordering/offsets with no external egress. | Lead + B | M2–M4 | root/core/server REQ-046, REQ-047, REQ-048, REQ-051 | Pending |
+| AE-11 | Simple encoder passes structural acceptance; Qwen/LoRA add versioned experiment config only; removing adapter leaves core outputs traceable; M0–M1 model runs independently via uv and M2 in-process boundary remains valid without adapter. | A + Lead | M2, M6 | model REQ-018, REQ-044; REQ-060, REQ-062 | Pending |
+| AE-12 | Scaffold-stage generated contract (2 live GETs, 6 contract-only not served; fresh OpenAPI 3.1 in memory/stdout; no persisted contract), blank web page with no client/requests/content and explicit on-demand type generation only, docs in-memory reference, typed declarations/boundaries (standard-library-only pure Rust domain interfaces; HTTP/framework adapters allowed). | Lead (scaffold evidence recorded in local trackers) | Scaffold baseline (retained separately) | REQ-058, REQ-059, REQ-060 | Scaffold evidence retained in local task trackers; remaining local pending checks must close; does not satisfy AE-13 |
+| AE-13 | M6 repeatable joint demo with defined outcomes and visible limitations: frozen core pipeline/exhaustive reference/coverage/evidence/replay; model artifacts/evaluator; datasets bundle/custody/split proof and independent evaluation report; promoted 8-live API with both original endpoints; functional local reviewer UI; docs demo guide/generated reference; in-process PyO3 loaded once and reused; three-person sign-off. | Lead + A + B | M6 | REQ-062, REQ-063, REQ-064, REQ-065, REQ-066, REQ-067, REQ-068 | Pending |
+
+### Privacy evidence map
+
+| Requirement | Evidence required for demo and release | Primary owner(s) | Milestone | Status |
+| --- | --- | --- | --- | --- |
+| REQ-046 | Opaque submission IDs and pseudonymous author keys; identity mapping separate and access-restricted; no protected attributes/demographics; unauthorized cross-cohort query refused and logged. | Lead (API), B (data) | M4, M6 | Pending |
+| REQ-047 | Role-based access, encryption in transit/at rest, access audits; embeddings/indexes/chunk maps/similarity graphs/calibration artifacts/reviewer notes protected as source-sensitive; withdrawal deletes or invalidates raw and derived artifacts including caches/indexes and is logged. | Lead + B | M4, M6 | Pending |
+| REQ-048 | Offline default; logs/config show no content egress; errors redact content; any approved external processing policy-gated and audited; in-process PyO3 boundary makes no external service calls. | Lead + A | M2, M4, M6 | Pending |
+| REQ-049 | Advisory outcomes; reviewers can inspect explanations and record corrections; appeal/correction path; retention/deletion schedules for raw and derived data; bias/error monitoring by modality, language, cohort size, group size without protected attributes; no automated sanction path. | Lead + B | M4, M5, M6 | Pending |
+| AE-10 | End-to-end privacy, evidence, and replay checks linked in the acceptance-example map above. | Lead + B | M2–M4 | Pending |
+
+### Full release gate (distinct from M6 demo and AE-13)
+
+- [ ] All `REQ` requirements implemented and traceable in outputs (root and local trackers).
+- [ ] Acceptance examples AE-01–AE-13 pass with evidence; AE-12 scaffold evidence retained separately from AE-13.
+- [ ] Evaluation report covers required metrics, hard negatives, subgroup slices, coverage honesty, and ablations.
+- [ ] No workflow can turn a score into an automated sanction; limitations remain visible to reviewers.
+- [ ] Joint demo sign-off does not mark these items complete; the full release gate remains separately evaluated and unweakened.
+
+## 9. Blockers and sign-off
+
+### Open blockers and decision gates
+
+| Blocker / gate | Owner(s) | Stage affected | Required resolution | Status |
+| --- | --- | --- | --- | --- |
+| M0 decisions not yet recorded (HTTP/SDK transport baseline, authorized data, performance/evaluation protocol, custody rules). Model IPC choice is fixed by REQ-060. | Lead, A, B | M0 | Record and confirm the M0 decision record before M1; keep any remaining choice as an explicit owned gate. | Open |
+| Authorized data and evaluation bundle not yet assembled/approved; no fabricated datasets, approvals, benchmarks, or deadlines. | B | M0–M2 | Record authorization scope and assemble the authorized pilot/bundle per approved scope. | Open |
+| Locked-test custody and no-A-test-access boundary not yet established. | B | M2–M3 | Define custody separation, split proof, and authorized content resolver boundary before M2 handoff. | Open |
+| Explicit spec/version promotion of the six server operations not yet approved or implemented; no promotion at scaffold stage. | Lead | M4 | Complete M3 freeze, prepare promotion proposal, obtain explicit approval before code. | Open (gated by M3) |
+| Reviewer WebUI cannot start before M4 API gate and explicit approval. | Lead | M5 | Do not implement UI before recorded M4 gate approval. | Open (gated by M4) |
+| Local scaffold pending checks not closed (server contract/payload/risk/coverage/trusted-auth/error/review/CLI checks; docs built-output governance exclusion and API failure-path checks). | Lead | Scaffold / AE-12 | Close remaining checks in the owning local task trackers before claiming scaffold completeness. | Open |
+| Full release gate not yet demonstrated; separate from the M6 demo. | Lead, A, B | Release | Complete all release-gate evidence after demo; do not treat demo sign-off as release acceptance. | Open |
+
+### Sign-off record
+
+Sign-offs are recorded only when the stated evidence is verified; all required sign-offs are currently pending.
+
+| Sign-off point | Lead (user) | A | B | Required evidence |
+| --- | --- | --- | --- | --- |
+| M0 decisions and scope | [ ] | [ ] | [ ] | Confirmed M0 decision record with the Rust–Python execution approach fixed by REQ-060 (no open IPC choice) and explicit remaining gates. |
+| M3 pipeline/threshold freeze | [ ] | [ ] | [ ] | Frozen pipeline/version manifest and threshold policy; calibration disjoint from locked test; split/custody state. |
+| M4 promotion/API gate and explicit approval | [ ] | [ ] | [ ] | Explicit spec/version promotion approval; promoted 8-live API with both original endpoints retained; security/audit/redaction/privacy evidence. |
+| M5 UI, evaluation report, and rehearsal | [ ] | [ ] | [ ] | Functional local reviewer UI; complete independent evaluation report; docs demo guide/generated reference; rehearsal results. |
+| M6 joint demo and AE-13 acceptance | [ ] | [ ] | [ ] | Repeatable demo with defined outcomes and visible limitations; in-process PyO3 boundary evidence; AE-01–AE-13 mapping and privacy evidence; AE-12 retained separately. |
+| Full release gate (separate) | [ ] | [ ] | [ ] | All release-gate items verified; not implied by demo sign-off. |
