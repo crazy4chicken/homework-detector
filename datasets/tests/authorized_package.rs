@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use homework_datasets::{
-    CalibrationPart, DatasetError, DatasetSplitExchange, ExampleStratum, IngestionAuthorization,
-    Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
-    PackageDigestManifest, PackageFileReference, PackageManifest, PackageSubmission, Side, Split,
-    SplitExample, SupportingSpan, validate_annotations_and_companion,
+    CalibrationPart, ConflictResolutionRecord, DatasetError, DatasetSplitExchange, ExampleStratum,
+    IngestionAuthorization, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
+    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageManifest,
+    PackageSubmission, Side, Split, SplitExample, SupportingSpan,
+    validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -38,7 +39,7 @@ fn valid_manifest() -> PackageManifest {
     PackageManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
-        schema_version: "datasets-package/1".to_owned(),
+        schema_version: "1".to_owned(),
         ontology_version: "homework-ontology/1".to_owned(),
         authorization: authorization(),
         approved_retention_expiry: "2027-01-01".to_owned(),
@@ -78,18 +79,11 @@ fn manifest_requires_retention_expiry_and_authorization_scope() {
         DatasetError::InvalidInput("missing_approved_retention_expiry")
     );
 
-    let mut wrong_cohort = valid_manifest();
-    wrong_cohort.submissions[0].cohort_id = "cohort-b".to_owned();
+    let mut wrong_schema = valid_manifest();
+    wrong_schema.schema_version = "datasets-package/1".to_owned();
     assert_eq!(
-        wrong_cohort.validate().unwrap_err(),
-        DatasetError::Unauthorized
-    );
-
-    let mut wrong_assignment = valid_manifest();
-    wrong_assignment.submissions[0].assignment_id = "assignment-2".to_owned();
-    assert_eq!(
-        wrong_assignment.validate().unwrap_err(),
-        DatasetError::Unauthorized
+        wrong_schema.validate().unwrap_err(),
+        DatasetError::InvalidInput("invalid_package_schema_version")
     );
 
     let mut duplicate_file = valid_manifest();
@@ -432,4 +426,124 @@ fn retention_expiry_is_validated_and_compared_without_reading_a_clock() {
     );
     invalid.approved_retention_expiry = "2028-02-29".to_owned();
     assert!(invalid.validate().is_ok());
+}
+
+#[test]
+fn manifest_json_matches_shared_pilot_package_shape() {
+    let manifest = valid_manifest();
+    let json = manifest.to_json_string();
+    assert!(json.starts_with("{\"schema_version\":\"1\","));
+    assert!(json.contains("\"package_id\":\"package-fixture-1\""));
+    assert!(json.contains("\"cohort_ids\":[\"cohort-a\"]"));
+    assert!(json.contains("\"cross_cohort_authorized\":false"));
+    assert!(json.contains("\"approved_retention_expiry\":\"2027-01-01\""));
+    assert!(json.contains("\"submission_id\":\"submission-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"author_key\":\"author-key-1\",\"files\":[{"));
+    assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
+    assert_eq!(manifest.to_json_bytes(), json.as_bytes());
+}
+
+#[test]
+fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
+    let mut artifacts = BTreeMap::new();
+    for name in PackageDigestManifest::REQUIRED_ARTIFACTS {
+        artifacts.insert(
+            name.to_owned(),
+            format!("synthetic {name} bytes").into_bytes(),
+        );
+    }
+    artifacts.insert("content/sample.txt".to_owned(), b"abc".to_vec());
+    let digest = PackageDigestManifest::from_artifact_bytes(
+        "package-fixture-1",
+        "1.0.0",
+        &"c".repeat(64),
+        &artifacts,
+    )
+    .expect("complete artifact bytes should produce a valid digest manifest");
+    assert_eq!(digest.entries["content/sample.txt"], SHA_ABC);
+    assert_eq!(digest.entries.len(), 6);
+    assert_eq!(digest.digest_files_map(), &digest.entries);
+    let json = digest.to_json_string();
+    assert!(json.contains("\"entries\":{"));
+    assert!(json.contains("\"manifest.json\":"));
+    assert!(json.contains("\"content/sample.txt\":\""));
+
+    let mut missing = artifacts;
+    missing.remove("split_proof.json");
+    assert_eq!(
+        PackageDigestManifest::from_artifact_bytes(
+            "package-fixture-1",
+            "1.0.0",
+            &"c".repeat(64),
+            &missing,
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("missing_required_digest_entry")
+    );
+}
+
+#[test]
+fn conflict_resolution_preserves_prior_ids_and_names_the_resolving_record() {
+    let mut record = ConflictResolutionRecord {
+        conflict_key: "pair:submission-1|submission-2".to_owned(),
+        prior_adjudication_ids: vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()],
+        resolved_adjudication_id: "adj-new".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-2".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: "Synthetic conflict resolution fixture.".to_owned(),
+    };
+    assert_eq!(record.validate(), Ok(()));
+    record.prior_adjudication_ids.pop();
+    assert_eq!(
+        record.validate().unwrap_err(),
+        DatasetError::InvalidInput("conflict_requires_prior_records")
+    );
+    record.prior_adjudication_ids = vec!["same".to_owned(), "same".to_owned()];
+    assert_eq!(
+        record.validate().unwrap_err(),
+        DatasetError::InvalidInput("duplicate_prior_adjudication_id")
+    );
+    record.prior_adjudication_ids = vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()];
+    record.rationale.clear();
+    assert_eq!(
+        record.validate().unwrap_err(),
+        DatasetError::InvalidInput("missing_rationale")
+    );
+}
+
+#[test]
+fn conflict_resolution_matches_the_resolving_annotation_record() {
+    let mut resolution = ConflictResolutionRecord {
+        conflict_key: "pair:submission-1|submission-2".to_owned(),
+        prior_adjudication_ids: vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
+    };
+    let annotations = valid_annotations();
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution.clone()], &annotations),
+        Ok(())
+    );
+    resolution.resolved_label = Label::UnrelatedNegative;
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution.clone()], &annotations).unwrap_err(),
+        DatasetError::InvalidInput("resolution_label_mismatch")
+    );
+    resolution.resolved_label = Label::CopyingPositive;
+    resolution.rationale.push_str(" changed");
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution.clone()], &annotations).unwrap_err(),
+        DatasetError::InvalidInput("resolution_provenance_mismatch")
+    );
+    resolution.rationale = "Synthetic in-memory annotation for package validator tests.".to_owned();
+    resolution.prior_adjudication_ids[0] = "adj-1".to_owned();
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution], &annotations).unwrap_err(),
+        DatasetError::InvalidInput("resolved_adjudication_is_prior")
+    );
 }

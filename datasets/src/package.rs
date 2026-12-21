@@ -21,8 +21,11 @@ use crate::{
 pub const MAX_SUBMISSIONS: usize = 500;
 pub const MAX_DECODED_BYTES_PER_FILE: u64 = 1_048_576;
 pub const MAX_TOTAL_DECODED_BYTES: u64 = 33_554_432;
+/// Shared pilot-package schema version used by the model-side standalone
+/// resolver (`model/src/homework_model/pilot_package.py`).
+pub const PACKAGE_SCHEMA_VERSION: &str = "1";
 
-fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
+pub(crate) fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
     if !value.is_ascii() {
         return None;
     }
@@ -57,6 +60,26 @@ fn require_lower_sha256(value: &str, reason: &'static str) -> Result<(), Dataset
     } else {
         Err(DatasetError::InvalidInput(reason))
     }
+}
+
+fn json_quote(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                output.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => output.push(other),
+        }
+    }
+    output.push('"');
+    output
 }
 
 /// One immutable file reference inside the package manifest.
@@ -110,6 +133,19 @@ impl PackageFileReference {
         }
         Ok(())
     }
+
+    /// Deterministic JSON object for `manifest.json`.
+    pub fn to_json_string(&self) -> String {
+        format!(
+            "{{\"file_id\":{},\"path\":{},\"media_type\":{},\"encoding\":{},\"byte_length\":{},\"content_sha256\":{}}}",
+            json_quote(&self.file_id),
+            json_quote(&self.path),
+            json_quote(&self.media_type),
+            json_quote(&self.encoding),
+            self.byte_length,
+            json_quote(&self.content_sha256)
+        )
+    }
 }
 
 /// One immutable submission entry in the package manifest.
@@ -152,6 +188,9 @@ impl PackageManifest {
         require_present(&self.package_id, "missing_package_id")?;
         require_present(&self.package_version, "missing_package_version")?;
         require_present(&self.schema_version, "missing_schema_version")?;
+        if self.schema_version != PACKAGE_SCHEMA_VERSION {
+            return Err(DatasetError::InvalidInput("invalid_package_schema_version"));
+        }
         require_present(&self.ontology_version, "missing_ontology_version")?;
         require_present(
             &self.approved_retention_expiry,
@@ -371,6 +410,119 @@ impl PackageDigestManifest {
         }
         Ok(())
     }
+
+    /// Map suitable for the shared digest manifest `entries` object consumed
+    /// by the model-side pilot resolver.
+    pub fn digest_files_map(&self) -> &BTreeMap<String, String> {
+        &self.entries
+    }
+
+    /// Build a digest manifest from exact artifact bytes. Every supplied path
+    /// is hashed; required artifact coverage is still enforced by `validate`.
+    pub fn from_artifact_bytes(
+        package_id: &str,
+        package_version: &str,
+        package_sha256: &str,
+        artifacts: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, DatasetError> {
+        let entries = artifacts
+            .iter()
+            .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
+            .collect();
+        let digest = Self {
+            package_id: package_id.to_owned(),
+            package_version: package_version.to_owned(),
+            package_sha256: package_sha256.to_owned(),
+            entries,
+        };
+        digest.validate()?;
+        Ok(digest)
+    }
+
+    /// Deterministic JSON for `digests.json`. The `entries` object is the
+    /// shared map consumed by the model-side `PilotPackageResolver`.
+    pub fn to_json_string(&self) -> String {
+        let entries = self
+            .entries
+            .iter()
+            .map(|(path, digest)| format!("{}:{}", json_quote(path), json_quote(digest)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"package_id\":{},\"package_version\":{},\"package_sha256\":{},\"entries\":{{{}}}}}",
+            json_quote(&self.package_id),
+            json_quote(&self.package_version),
+            json_quote(&self.package_sha256),
+            entries
+        )
+    }
+}
+
+impl PackageSubmission {
+    /// Deterministic JSON object for one manifest submission.
+    pub fn to_json_string(&self) -> String {
+        let files = self
+            .files
+            .iter()
+            .map(PackageFileReference::to_json_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let author_key = match &self.author_key {
+            Some(author_key) => format!(",\"author_key\":{}", json_quote(author_key)),
+            None => String::new(),
+        };
+        format!(
+            "{{\"submission_id\":{},\"cohort_id\":{},\"assignment_id\":{}{},\"files\":[{}]}}",
+            json_quote(&self.submission_id),
+            json_quote(&self.cohort_id),
+            json_quote(&self.assignment_id),
+            author_key,
+            files
+        )
+    }
+}
+
+impl PackageManifest {
+    /// Deterministic compact JSON accepted by the shared M1 pilot resolver.
+    pub fn to_json_string(&self) -> String {
+        let authorization = &self.authorization;
+        let cohort_ids = authorization
+            .cohort_ids
+            .iter()
+            .map(|cohort| json_quote(cohort))
+            .collect::<Vec<_>>()
+            .join(",");
+        let submissions = self
+            .submissions
+            .iter()
+            .map(PackageSubmission::to_json_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"authorization\":{{\"authorization_id\":{},\"policy_version\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{},\"authorized_by\":{},\"authorized_on\":{}}},\"approved_retention_expiry\":{},\"submissions\":[{}]}}",
+            json_quote(&self.schema_version),
+            json_quote(&self.package_id),
+            json_quote(&self.package_version),
+            json_quote(&self.ontology_version),
+            json_quote(&authorization.authorization_id),
+            json_quote(&authorization.policy_version),
+            json_quote(&authorization.assignment_id),
+            cohort_ids,
+            if authorization.cross_cohort_authorized {
+                "true"
+            } else {
+                "false"
+            },
+            json_quote(&authorization.authorized_by),
+            json_quote(&authorization.authorized_on),
+            json_quote(&self.approved_retention_expiry),
+            submissions
+        )
+    }
+
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        self.to_json_string().into_bytes()
+    }
 }
 
 /// Restricted companion metadata record for one `example_id`.
@@ -397,6 +549,50 @@ pub struct PackageAnnotationRecord {
     pub definition_version: String,
     pub rationale: String,
     pub supporting_spans: Vec<SupportingSpan>,
+}
+
+/// Recorded resolution of conflicting labels for one canonical unordered pair
+/// or group. Prior conflicting records stay in version history; this record
+/// names the new resolving adjudication without rewriting them in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictResolutionRecord {
+    pub conflict_key: String,
+    pub prior_adjudication_ids: Vec<String>,
+    pub resolved_adjudication_id: String,
+    pub resolved_label: Label,
+    pub resolving_adjudicator: String,
+    pub resolved_on: String,
+    pub definition_version: String,
+    pub rationale: String,
+}
+
+impl ConflictResolutionRecord {
+    pub fn validate(&self) -> Result<(), DatasetError> {
+        require_present(&self.conflict_key, "missing_conflict_key")?;
+        if self.prior_adjudication_ids.len() < 2 {
+            return Err(DatasetError::InvalidInput(
+                "conflict_requires_prior_records",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for id in &self.prior_adjudication_ids {
+            require_present(id, "empty_prior_adjudication_id")?;
+            if !seen.insert(id.as_str()) {
+                return Err(DatasetError::InvalidInput(
+                    "duplicate_prior_adjudication_id",
+                ));
+            }
+        }
+        require_present(
+            &self.resolved_adjudication_id,
+            "missing_resolved_adjudication_id",
+        )?;
+        require_present(&self.resolving_adjudicator, "missing_adjudicator")?;
+        require_present(&self.resolved_on, "missing_adjudicated_on")?;
+        require_present(&self.definition_version, "missing_definition_version")?;
+        require_present(&self.rationale, "missing_rationale")?;
+        Ok(())
+    }
 }
 
 /// Validate companion metadata, annotations, gold spans, and calibration
@@ -498,6 +694,38 @@ pub fn validate_annotations_and_companion(
             if span.end_byte > file.byte_length {
                 return Err(DatasetError::InvalidInput("gold_span_out_of_bounds"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Check that each recorded conflict resolution agrees with its resolving
+/// annotation record. Prior conflicting records are expected to remain in the
+/// package version history; they are not rewritten by this check.
+pub fn validate_conflict_resolutions(
+    resolutions: &[ConflictResolutionRecord],
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+) -> Result<(), DatasetError> {
+    for resolution in resolutions {
+        resolution.validate()?;
+        if resolution
+            .prior_adjudication_ids
+            .contains(&resolution.resolved_adjudication_id)
+        {
+            return Err(DatasetError::InvalidInput("resolved_adjudication_is_prior"));
+        }
+        let annotation = annotations
+            .get(&resolution.resolved_adjudication_id)
+            .ok_or(DatasetError::InvalidInput("missing_resolved_annotation"))?;
+        if annotation.label != resolution.resolved_label {
+            return Err(DatasetError::InvalidInput("resolution_label_mismatch"));
+        }
+        if annotation.adjudicator != resolution.resolving_adjudicator
+            || annotation.adjudicated_on != resolution.resolved_on
+            || annotation.definition_version != resolution.definition_version
+            || annotation.rationale != resolution.rationale
+        {
+            return Err(DatasetError::InvalidInput("resolution_provenance_mismatch"));
         }
     }
     Ok(())

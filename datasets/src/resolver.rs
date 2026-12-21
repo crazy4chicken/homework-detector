@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::package::parse_iso_date;
 use crate::sha256::sha256_hex;
 use crate::validation::{is_sha256_hex, require_present, validate_authorization};
 use crate::{DatasetError, IngestionAuthorization, Side};
@@ -144,6 +145,7 @@ pub struct InMemoryAuthorizedContentResolver {
     examples: Vec<StoredExampleContent>,
     access_log: Vec<ContentAccessLogEntry>,
     revoked_examples: BTreeSet<String>,
+    retention_context: Option<(String, String)>,
 }
 
 /// A canonical package-relative path is non-empty, uses `/`, has no drive
@@ -196,7 +198,26 @@ impl InMemoryAuthorizedContentResolver {
             examples,
             access_log: Vec::new(),
             revoked_examples: BTreeSet::new(),
+            retention_context: None,
         })
+    }
+
+    /// Record the approved retention expiry and the date used for deterministic
+    /// expiry comparison. Until set, resolution is denied closed.
+    pub fn set_retention_context(
+        &mut self,
+        approved_retention_expiry: &str,
+        as_of_date: &str,
+    ) -> Result<(), DatasetError> {
+        if parse_iso_date(approved_retention_expiry).is_none() {
+            return Err(DatasetError::InvalidInput("invalid_retention_expiry"));
+        }
+        if parse_iso_date(as_of_date).is_none() {
+            return Err(DatasetError::InvalidInput("invalid_as_of_date"));
+        }
+        self.retention_context =
+            Some((approved_retention_expiry.to_owned(), as_of_date.to_owned()));
+        Ok(())
     }
 
     /// Revoke future access to one example (for example after a withdrawal).
@@ -215,8 +236,19 @@ fn resolve_inner(
     authorization: &IngestionAuthorization,
     request: &ContentRequest,
     revoked_examples: &BTreeSet<String>,
+    retention_context: &Option<(String, String)>,
 ) -> Result<ResolvedContent, DatasetError> {
     validate_authorization(authorization)?;
+    let (retention_expiry, as_of_date) = retention_context
+        .as_ref()
+        .ok_or(DatasetError::InvalidInput("retention_not_approved"))?;
+    let expiry = parse_iso_date(retention_expiry)
+        .ok_or(DatasetError::InvalidInput("invalid_retention_expiry"))?;
+    let today =
+        parse_iso_date(as_of_date).ok_or(DatasetError::InvalidInput("invalid_as_of_date"))?;
+    if today >= expiry {
+        return Err(DatasetError::InvalidInput("retention_expired"));
+    }
     require_present(&request.example_id, "missing_example_id")?;
     require_present(&request.file_id, "missing_content_file_id")?;
     if !expected_hash_is_valid(request) {
@@ -302,6 +334,7 @@ impl AuthorizedContentResolver for InMemoryAuthorizedContentResolver {
             authorization,
             request,
             &self.revoked_examples,
+            &self.retention_context,
         );
         let (decision, reason_code) = match &outcome {
             Ok(_) => (AccessDecision::Allowed, "allowed"),

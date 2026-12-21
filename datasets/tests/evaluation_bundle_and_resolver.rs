@@ -4,11 +4,12 @@ use homework_datasets::{
     AccessDecision, Adjudication, AuthorizedContentResolver, ByteRange, CalibrationPart,
     CleanupObject, CleanupRecord, ContentAccessLogEntry, ContentManifest, ContentManifestEntry,
     ContentRequest, DatasetError, DatasetSplitExchange, DevelopmentFixture, EvaluationBundle,
-    EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus, ExampleMetadata, ExampleStratum,
-    ForcedConstraints, GenerationProvenance, HardNegativeClass, HeldOutUnitKind,
-    InMemoryAuthorizedContentResolver, IngestionAuthorization, Label, LeakageUnit, LeakageUnitKind,
-    LockedCustodyRecord, ResolvedContent, Side, Split, SplitExample, SplitProof, StoredContentFile,
-    StoredExampleContent, SupportingSpan, is_safe_package_path,
+    EvaluationReport, EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord,
+    EvaluationRunStatus, ExampleMetadata, ExampleStratum, ForcedConstraints, GenerationProvenance,
+    HardNegativeClass, HeldOutUnitKind, InMemoryAuthorizedContentResolver, IngestionAuthorization,
+    Label, LeakageUnit, LeakageUnitKind, LockedCustodyRecord, ReportValue, ResolvedContent, Side,
+    Split, SplitExample, SplitProof, StoredContentFile, StoredExampleContent, SupportingSpan,
+    is_safe_package_path,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -586,7 +587,7 @@ const SHA_HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e7304336
 const SHA_ALPHA: &str = "7665e7b94c02d23ed7338c3ae2c44ebf04e43370e61de907b34f36fb6a42b13b";
 
 fn resolver_fixture() -> InMemoryAuthorizedContentResolver {
-    InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
+    let mut resolver = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "res-example-1".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-a".to_owned(),
@@ -607,7 +608,11 @@ fn resolver_fixture() -> InMemoryAuthorizedContentResolver {
             },
         ],
     }])
-    .expect("valid resolver fixture")
+    .expect("valid resolver fixture");
+    resolver
+        .set_retention_context("2027-01-01", "2026-12-21")
+        .expect("valid fixture retention context");
+    resolver
 }
 
 fn full_request(side: Side, file_id: &str, expected_hash: &str) -> ContentRequest {
@@ -693,6 +698,9 @@ fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authori
         }],
     }])
     .expect("valid cross-cohort fixture");
+    resolver
+        .set_retention_context("2027-01-01", "2026-12-21")
+        .expect("valid fixture retention context");
 
     let mut auth = authorization();
     auth.cohort_ids = vec!["cohort-a".to_owned(), "cohort-b".to_owned()];
@@ -1656,6 +1664,9 @@ fn resolver_denies_non_utf8_content_and_honors_revocation() {
         }],
     }])
     .expect("structurally valid resolver fixture");
+    resolver
+        .set_retention_context("2027-01-01", "2026-12-21")
+        .expect("valid fixture retention context");
     let non_utf8_request = ContentRequest {
         example_id: "non-utf8-example".to_owned(),
         side: Side::Left,
@@ -1687,4 +1698,106 @@ fn resolver_denies_non_utf8_content_and_honors_revocation() {
     assert_eq!(last.decision, AccessDecision::Denied);
     assert_eq!(last.reason_code, "access_revoked");
     assert_eq!(valid.access_log().len(), 2);
+}
+
+#[test]
+fn resolver_fails_closed_without_or_after_retention_expiry() {
+    let mut resolver = InMemoryAuthorizedContentResolver::new(Vec::new()).expect("empty resolver");
+    let request = full_request(Side::Left, "left-file", SHA_ALPHA);
+    assert_eq!(
+        resolver.resolve(&authorization(), &request).unwrap_err(),
+        DatasetError::InvalidInput("retention_not_approved")
+    );
+    resolver
+        .set_retention_context("2027-01-01", "2027-01-01")
+        .expect("valid expiry date");
+    assert_eq!(
+        resolver.resolve(&authorization(), &request).unwrap_err(),
+        DatasetError::InvalidInput("retention_expired")
+    );
+    assert_eq!(
+        resolver
+            .set_retention_context("2027-02-30", "2026-12-21")
+            .unwrap_err(),
+        DatasetError::InvalidInput("invalid_retention_expiry")
+    );
+    assert_eq!(
+        resolver
+            .set_retention_context("2027-01-01", "not-a-date")
+            .unwrap_err(),
+        DatasetError::InvalidInput("invalid_as_of_date")
+    );
+}
+
+#[test]
+fn evaluation_report_binds_to_the_sealed_bundle_identity_and_digest() {
+    let bundle = valid_bundle();
+    let empty = || ReportValue::Object(BTreeMap::new());
+    let report = EvaluationReport {
+        report_id: "report-fixture-1".to_owned(),
+        report_version: "1.0.0".to_owned(),
+        status: EvaluationReportStatus::Draft,
+        bundle_id: bundle.bundle_id.clone(),
+        bundle_version: bundle.bundle_version.clone(),
+        bundle_sha256: bundle.compute_bundle_sha256(),
+        run_record_ids: vec!["bundle-run-record-1".to_owned()],
+        artifact_versions: BTreeMap::from([("evaluator".to_owned(), "evaluator/1".to_owned())]),
+        evaluator_version: "evaluator/1".to_owned(),
+        split: "locked_test".to_owned(),
+        dataset: empty(),
+        label_definitions: [
+            "copying_positive",
+            "shared_source_negative",
+            "permitted_collaboration_negative",
+            "unrelated_negative",
+            "uncertain",
+        ]
+        .into_iter()
+        .map(|label| (label.to_owned(), "synthetic definition".to_owned()))
+        .collect(),
+        split_provenance: empty(),
+        metrics: empty(),
+        slices: empty(),
+        hard_negative_fpr: empty(),
+        calibration: empty(),
+        evidence: empty(),
+        groups: empty(),
+        coverage: empty(),
+        synthetic_accounting: empty(),
+        ablations: empty(),
+        ablation_matrix_missing: Vec::new(),
+        compute_cost: empty(),
+        provenance: BTreeMap::from([("plan".to_owned(), "run-plan-1".to_owned())]),
+        exclusions: BTreeMap::new(),
+        limitations: vec!["synthetic fixture only".to_owned()],
+        reproducibility_manifest: BTreeMap::from([("workspace".to_owned(), "w1".to_owned())]),
+        cleanup_record_reference: None,
+        public_summary_zh: "合成开发报告".to_owned(),
+    };
+    assert_eq!(report.validate_for_bundle(&bundle), Ok(()));
+
+    let mut wrong_version = report.clone();
+    wrong_version.bundle_version = "9.9.9".to_owned();
+    assert_eq!(
+        wrong_version.validate_for_bundle(&bundle),
+        Err(DatasetError::InvalidInput("report_bundle_mismatch"))
+    );
+    let mut run = valid_run_record();
+    run.plan.bundle_id = report.bundle_id.clone();
+    run.plan.bundle_version = report.bundle_version.clone();
+    run.plan.bundle_sha256 = report.bundle_sha256.clone();
+    run.plan.evaluator_version = report.evaluator_version.clone();
+    assert_eq!(report.validate_for_run_record(&run), Ok(()));
+    let mut wrong_run = run;
+    wrong_run.plan.evaluator_version = "other-evaluator/1".to_owned();
+    assert_eq!(
+        report.validate_for_run_record(&wrong_run),
+        Err(DatasetError::InvalidInput("report_evaluator_mismatch"))
+    );
+    let mut wrong_hash = report;
+    wrong_hash.bundle_sha256 = hex_hash(9);
+    assert_eq!(
+        wrong_hash.validate_for_bundle(&bundle),
+        Err(DatasetError::InvalidInput("report_bundle_sha256_mismatch"))
+    );
 }
