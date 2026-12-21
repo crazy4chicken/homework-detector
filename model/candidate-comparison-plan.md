@@ -43,5 +43,5 @@ The `compare` stdout is a synthetic unit/structural output only. Any `selected_c
 
 ## 5. Exit evidence and limitations
 
-- Verified on synthetic unit fixtures: candidate comparison determinism, train-only isolation, five-feature scorer boundary, typed failures and handoff verification (see model task tracker / 88 focused tests).
+- Verified on synthetic unit fixtures: candidate comparison determinism, train-only isolation, five-feature scorer boundary, typed failures and handoff verification (see model task tracker / 94 focused tests).
 - Not verified or not run: M0 human approval, authorized real `train` split, M2 split lock, `Qwen3-Embedding-0.6B`/LoRA experiments, M3 selection, real-data metrics, B independent evaluation, CPython 3.12 embedded parity, and sign-off.

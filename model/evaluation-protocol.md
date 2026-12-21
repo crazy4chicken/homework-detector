@@ -77,7 +77,7 @@ Configurations are named `<family>:<variant>`:
 | `small_cohort_fallback` | `off`, `on` |
 | `calibration` | `off`, `on` |
 
-Each supplied configuration reports primary metrics and compute cost under the same split and label rule; missing families are reported in `ablation_matrix_missing`. Real same-split ablation results require B's evaluation bundle and Lead's frozen pipeline. Synthetic `compare` / `report` stdout is unit/structural output only (generated on demand, not committed), never pilot or effectiveness evidence or a pre-M2 model selection claim.
+Each supplied configuration reports primary metrics and compute cost under the same split and label rule; missing families are reported in `ablation_matrix_missing`. Real same-split ablation results require B's evaluation bundle and Lead's frozen pipeline. Synthetic `compare` / `report` stdout is unit/structural output only (generated on demand, not committed), never pilot or effectiveness evidence or a pre-M2 model selection claim. Invalid evaluation inputs can be classified into typed exclusion counts with `validate_evaluation_inputs` (missing/unreadable/non-UTF-8/hash-mismatch content, resolver failure, missing/conflicting metadata, duplicate example_id, invalid strata, split-lock); callers merge these through `EvaluationContext.input_exclusions` and reports carry zero-initialized `exclusions` counts.
 
 ## 8. Report input specification and provenance
 

@@ -43,6 +43,7 @@ from .errors import (
     TrainingError,
     ValidationError,
 )
+from .exclusions import EXCLUSION_REASONS, empty_exclusion_counts, validate_evaluation_inputs
 from .handoff import verify_frozen_package
 from .evaluation import (
     ABLATION_FAMILIES,
@@ -78,6 +79,7 @@ __all__ = [
     "CompanionMetadataMap",
     "DatasetExample",
     "EVALUATOR_VERSION",
+    "EXCLUSION_REASONS",
     "Embedding",
     "Encoder",
     "EncoderArtifact",
@@ -125,5 +127,7 @@ __all__ = [
     "fit_calibrator",
     "load_encoder",
     "simple_encoder",
+    "empty_exclusion_counts",
+    "validate_evaluation_inputs",
     "verify_frozen_package",
 ]
