@@ -34,8 +34,10 @@ build/
 dist/
 out/
 
-# Generated/local report output (committed artifacts/fixtures stay tracked)
-reports/
+# Generated/local report output; the two committed unit reports stay tracked
+reports/*
+!reports/candidate-comparison.json
+!reports/development-evaluation-report.json
 
 # Local data, optional downloaded model weights, logs, and secrets
 data/

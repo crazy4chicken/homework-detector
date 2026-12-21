@@ -77,7 +77,7 @@ Configurations are named `<family>:<variant>`:
 | `small_cohort_fallback` | `off`, `on` |
 | `calibration` | `off`, `on` |
 
-Each supplied configuration reports primary metrics and compute cost under the same split and label rule; missing families are reported in `ablation_matrix_missing`. Real same-split ablation results require B's evaluation bundle and Lead's frozen pipeline. Synthetic `compare` / `report` stdout is unit/structural output only (generated on demand, not committed), never pilot or effectiveness evidence or a pre-M2 model selection claim.
+Each supplied configuration reports primary metrics and compute cost under the same split and label rule; missing families are reported in `ablation_matrix_missing`. Real same-split ablation results require B's evaluation bundle and Lead's frozen pipeline. The synthetic [reports/candidate-comparison.json](reports/candidate-comparison.json) and [reports/development-evaluation-report.json](reports/development-evaluation-report.json) are unit/structural outputs only, never pilot or effectiveness evidence or a pre-M2 model selection claim.
 
 ## 8. Report input specification and provenance
 
