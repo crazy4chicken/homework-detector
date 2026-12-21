@@ -20,6 +20,7 @@ pub mod chunks;
 pub mod coverage;
 pub mod detection;
 pub mod evidence;
+pub mod groups;
 pub mod input;
 pub mod lexical;
 pub mod model;
