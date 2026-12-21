@@ -1,0 +1,1038 @@
+{
+  "assignments": {
+    "c01": "synthetic-assignment-programming",
+    "c02": "synthetic-assignment-programming",
+    "c03": "synthetic-assignment-programming",
+    "c04": "synthetic-assignment-programming",
+    "c05": "synthetic-assignment-writing",
+    "c06": "synthetic-assignment-writing",
+    "c07": "synthetic-assignment-programming",
+    "c08": "synthetic-assignment-programming",
+    "c09": "synthetic-assignment-writing",
+    "c10": "synthetic-assignment-writing",
+    "c11": "synthetic-assignment-writing",
+    "c12": "synthetic-assignment-writing",
+    "e01": "synthetic-assignment-programming",
+    "e02": "synthetic-assignment-programming",
+    "e03": "synthetic-assignment-writing",
+    "e04": "synthetic-assignment-writing",
+    "e05": "synthetic-assignment-writing",
+    "e06": "synthetic-assignment-writing",
+    "e07": "synthetic-assignment-writing",
+    "e08": "synthetic-assignment-writing",
+    "e09": "synthetic-assignment-writing",
+    "e10": "synthetic-assignment-writing",
+    "t01": "synthetic-assignment-programming",
+    "t02": "synthetic-assignment-programming",
+    "t03": "synthetic-assignment-programming",
+    "t04": "synthetic-assignment-programming",
+    "t05": "synthetic-assignment-writing",
+    "t06": "synthetic-assignment-writing",
+    "t07": "synthetic-assignment-writing",
+    "t08": "synthetic-assignment-writing",
+    "t09": "synthetic-assignment-writing",
+    "t10": "synthetic-assignment-programming"
+  },
+  "calibration_parts": {
+    "c01": "fit",
+    "c02": "fit",
+    "c03": "fit",
+    "c04": "fit",
+    "c05": "check",
+    "c06": "check",
+    "c07": "check",
+    "c08": "check",
+    "c09": "check",
+    "c10": "check",
+    "c11": "fit",
+    "c12": "fit"
+  },
+  "companion_metadata": {
+    "c01": {
+      "adjudication_id": "adj-c01",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c02": {
+      "adjudication_id": "adj-c02",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c03": {
+      "adjudication_id": "adj-c03",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c04": {
+      "adjudication_id": "adj-c04",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c05": {
+      "adjudication_id": "adj-c05",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c06": {
+      "adjudication_id": "adj-c06",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c07": {
+      "adjudication_id": "adj-c07",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c08": {
+      "adjudication_id": "adj-c08",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c09": {
+      "adjudication_id": "adj-c09",
+      "hard_negative_class": "StarterFileOrTemplate",
+      "synthetic": true
+    },
+    "c10": {
+      "adjudication_id": "adj-c10",
+      "hard_negative_class": "PermittedGroupWork",
+      "synthetic": true
+    },
+    "c11": {
+      "adjudication_id": "adj-c11",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "c12": {
+      "adjudication_id": "adj-c12",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e01": {
+      "adjudication_id": "adj-e01",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e02": {
+      "adjudication_id": "adj-e02",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e03": {
+      "adjudication_id": "adj-e03",
+      "hard_negative_class": "StarterFileOrTemplate",
+      "synthetic": true
+    },
+    "e04": {
+      "adjudication_id": "adj-e04",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e05": {
+      "adjudication_id": "adj-e05",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e06": {
+      "adjudication_id": "adj-e06",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e07": {
+      "adjudication_id": "adj-e07",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e08": {
+      "adjudication_id": "adj-e08",
+      "hard_negative_class": "PermittedGroupWork",
+      "synthetic": true
+    },
+    "e09": {
+      "adjudication_id": "adj-e09",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "e10": {
+      "adjudication_id": "adj-e10",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t01": {
+      "adjudication_id": "adj-t01",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t02": {
+      "adjudication_id": "adj-t02",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t03": {
+      "adjudication_id": "adj-t03",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t04": {
+      "adjudication_id": "adj-t04",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t05": {
+      "adjudication_id": "adj-t05",
+      "hard_negative_class": "StarterFileOrTemplate",
+      "synthetic": true
+    },
+    "t06": {
+      "adjudication_id": "adj-t06",
+      "hard_negative_class": "PermittedGroupWork",
+      "synthetic": true
+    },
+    "t07": {
+      "adjudication_id": "adj-t07",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t08": {
+      "adjudication_id": "adj-t08",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t09": {
+      "adjudication_id": "adj-t09",
+      "hard_negative_class": null,
+      "synthetic": true
+    },
+    "t10": {
+      "adjudication_id": "adj-t10",
+      "hard_negative_class": null,
+      "synthetic": true
+    }
+  },
+  "description": "Deterministic synthetic development fixture. No real student content, no locked-test data, no authorized dataset claim.",
+  "evidence": {
+    "gold_spans": {
+      "e01": [
+        {
+          "content_hash": "b25ceec676d184f25d89475b4ffaba9aff3245410c3ea52e97433eb43286a485",
+          "end": 27,
+          "side": "left",
+          "start": 0
+        },
+        {
+          "content_hash": "cc6ee53b561243cfd0b2d54efec1c884861e3ad9d2d3ad5fca243c8652805126",
+          "end": 27,
+          "side": "right",
+          "start": 0
+        }
+      ],
+      "e05": [
+        {
+          "content_hash": "8447a4b2b3e64f1a3fdecefe13fea40be789ff14b860acbcfee7736c1029bc02",
+          "end": 42,
+          "side": "left",
+          "start": 16
+        },
+        {
+          "content_hash": "6acb1e9fe1555cbe7882c7ac149a32dffc23b931ad1024ffa54dfc82de33b1a2",
+          "end": 42,
+          "side": "right",
+          "start": 16
+        }
+      ]
+    },
+    "predicted_spans": {
+      "e01": [
+        {
+          "content_hash": "b25ceec676d184f25d89475b4ffaba9aff3245410c3ea52e97433eb43286a485",
+          "end": 27,
+          "side": "left",
+          "start": 0
+        },
+        {
+          "content_hash": "cc6ee53b561243cfd0b2d54efec1c884861e3ad9d2d3ad5fca243c8652805126",
+          "end": 27,
+          "side": "right",
+          "start": 0
+        }
+      ],
+      "e05": [
+        {
+          "content_hash": "8447a4b2b3e64f1a3fdecefe13fea40be789ff14b860acbcfee7736c1029bc02",
+          "end": 42,
+          "side": "left",
+          "start": 16
+        },
+        {
+          "content_hash": "6acb1e9fe1555cbe7882c7ac149a32dffc23b931ad1024ffa54dfc82de33b1a2",
+          "end": 42,
+          "side": "right",
+          "start": 16
+        }
+      ]
+    }
+  },
+  "examples": [
+    {
+      "example_id": "t01",
+      "label": "copying_positive",
+      "left_id": "s01",
+      "right_id": "s02",
+      "source_group_id": "cluster-code-loop-a",
+      "split": "train"
+    },
+    {
+      "example_id": "t02",
+      "label": "copying_positive",
+      "left_id": "s02",
+      "right_id": "s03",
+      "source_group_id": "cluster-code-loop-a",
+      "split": "train"
+    },
+    {
+      "example_id": "t03",
+      "label": "unrelated_negative",
+      "left_id": "s01",
+      "right_id": "s04",
+      "source_group_id": "unit-t03",
+      "split": "train"
+    },
+    {
+      "example_id": "t04",
+      "label": "unrelated_negative",
+      "left_id": "s05",
+      "right_id": "s13",
+      "source_group_id": "unit-t04",
+      "split": "train"
+    },
+    {
+      "example_id": "t05",
+      "label": "shared_source_negative",
+      "left_id": "s09",
+      "right_id": "s10",
+      "source_group_id": "unit-t05",
+      "split": "train"
+    },
+    {
+      "example_id": "t06",
+      "label": "permitted_collaboration_negative",
+      "left_id": "s11",
+      "right_id": "s12",
+      "source_group_id": "unit-t06",
+      "split": "train"
+    },
+    {
+      "example_id": "t07",
+      "label": "copying_positive",
+      "left_id": "s06",
+      "right_id": "s07",
+      "source_group_id": "cluster-text-fox",
+      "split": "train"
+    },
+    {
+      "example_id": "t08",
+      "label": "unrelated_negative",
+      "left_id": "s06",
+      "right_id": "s08",
+      "source_group_id": "unit-t08",
+      "split": "train"
+    },
+    {
+      "example_id": "t09",
+      "label": "unrelated_negative",
+      "left_id": "s11",
+      "right_id": "s14",
+      "source_group_id": "unit-t09",
+      "split": "train"
+    },
+    {
+      "example_id": "t10",
+      "label": "unrelated_negative",
+      "left_id": "s03",
+      "right_id": "s05",
+      "source_group_id": "unit-t10",
+      "split": "train"
+    },
+    {
+      "example_id": "c01",
+      "label": "copying_positive",
+      "left_id": "s23",
+      "right_id": "s24",
+      "source_group_id": "cal-g1",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c02",
+      "label": "unrelated_negative",
+      "left_id": "s23",
+      "right_id": "s25",
+      "source_group_id": "cal-g1",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c03",
+      "label": "copying_positive",
+      "left_id": "s26",
+      "right_id": "s27",
+      "source_group_id": "cal-g2",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c04",
+      "label": "unrelated_negative",
+      "left_id": "s26",
+      "right_id": "s05",
+      "source_group_id": "cal-g2",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c05",
+      "label": "copying_positive",
+      "left_id": "s29",
+      "right_id": "s30",
+      "source_group_id": "cal-g3",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c06",
+      "label": "unrelated_negative",
+      "left_id": "s29",
+      "right_id": "s08",
+      "source_group_id": "cal-g3",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c07",
+      "label": "copying_positive",
+      "left_id": "s31",
+      "right_id": "s32",
+      "source_group_id": "cal-g4",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c08",
+      "label": "unrelated_negative",
+      "left_id": "s31",
+      "right_id": "s04",
+      "source_group_id": "cal-g4",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c09",
+      "label": "shared_source_negative",
+      "left_id": "s09",
+      "right_id": "s10",
+      "source_group_id": "cal-g4",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c10",
+      "label": "permitted_collaboration_negative",
+      "left_id": "s11",
+      "right_id": "s12",
+      "source_group_id": "cal-g4",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c11",
+      "label": "unrelated_negative",
+      "left_id": "s13",
+      "right_id": "s14",
+      "source_group_id": "cal-g1",
+      "split": "calibration"
+    },
+    {
+      "example_id": "c12",
+      "label": "unrelated_negative",
+      "left_id": "s15",
+      "right_id": "s16",
+      "source_group_id": "cal-g2",
+      "split": "calibration"
+    },
+    {
+      "example_id": "e01",
+      "label": "copying_positive",
+      "left_id": "s33",
+      "right_id": "s34",
+      "source_group_id": "test-g1",
+      "split": "test"
+    },
+    {
+      "example_id": "e02",
+      "label": "unrelated_negative",
+      "left_id": "s33",
+      "right_id": "s14",
+      "source_group_id": "test-g1",
+      "split": "test"
+    },
+    {
+      "example_id": "e03",
+      "label": "shared_source_negative",
+      "left_id": "s09",
+      "right_id": "s10",
+      "source_group_id": "test-g2",
+      "split": "test"
+    },
+    {
+      "example_id": "e04",
+      "label": "unrelated_negative",
+      "left_id": "s15",
+      "right_id": "s17",
+      "source_group_id": "test-g2",
+      "split": "test"
+    },
+    {
+      "example_id": "e05",
+      "label": "copying_positive",
+      "left_id": "s35",
+      "right_id": "s36",
+      "source_group_id": "test-g3",
+      "split": "test"
+    },
+    {
+      "example_id": "e06",
+      "label": "unrelated_negative",
+      "left_id": "s18",
+      "right_id": "s19",
+      "source_group_id": "test-g3",
+      "split": "test"
+    },
+    {
+      "example_id": "e07",
+      "label": "uncertain",
+      "left_id": "s20",
+      "right_id": "s21",
+      "source_group_id": "test-g4",
+      "split": "test"
+    },
+    {
+      "example_id": "e08",
+      "label": "permitted_collaboration_negative",
+      "left_id": "s11",
+      "right_id": "s12",
+      "source_group_id": "test-g4",
+      "split": "test"
+    },
+    {
+      "example_id": "e09",
+      "label": "copying_positive",
+      "left_id": "s06",
+      "right_id": "s07",
+      "source_group_id": "test-g4",
+      "split": "test"
+    },
+    {
+      "example_id": "e10",
+      "label": "unrelated_negative",
+      "left_id": "s20",
+      "right_id": "s22",
+      "source_group_id": "test-g4",
+      "split": "test"
+    }
+  ],
+  "expected": {
+    "artifact_hashes": {
+      "calibrator": "c7595349e8824523231bac4da790fdcaea0273b505a08c6022952a16c8edbc9b",
+      "encoder": "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2",
+      "scorer": "02e8d5baf7ce3da1dd9110a4cf080db9eeb266c41881b31847ca8eae4097cdfd"
+    },
+    "calibration_probability": {},
+    "cosine_similarity": [
+      {
+        "left": "s01",
+        "right": "s02",
+        "value": 0.7489371879100915
+      },
+      {
+        "left": "s01",
+        "right": "s04",
+        "value": 0.217140955701782
+      },
+      {
+        "left": "s06",
+        "right": "s07",
+        "value": 0.9015831709852983
+      },
+      {
+        "left": "s09",
+        "right": "s10",
+        "value": 0.9260945324845516
+      },
+      {
+        "left": "s01",
+        "right": "s23",
+        "value": 0.01589551491357987
+      }
+    ],
+    "evaluation": {
+      "ablation_matrix_missing": [
+        "exact_hash_baseline",
+        "lexical_fuzzy_baseline",
+        "whole_document_pooling",
+        "chunked_shared_encoder",
+        "cohort_normalization",
+        "normalization_view_variants",
+        "chunk_size_overlap_variants",
+        "aggregation",
+        "common_source_handling",
+        "evaluation_mode",
+        "small_cohort_fallback",
+        "calibration"
+      ],
+      "average_precision": null,
+      "calibration_outcomes": {
+        "calibrated": 0,
+        "fully_explained": 0,
+        "uncalibrated": 0
+      },
+      "coverage_mode": "exhaustive",
+      "coverage_status": "exhaustive",
+      "evidence_offset_hash_validity": null,
+      "evidence_status": "unavailable",
+      "n_examples": 10,
+      "precision_at_capacity": null,
+      "recall_at_k": null
+    },
+    "raw_scores": {
+      "c01": 0.7386382648473598,
+      "c02": -4.1397630492251904,
+      "c03": 1.326264674736254,
+      "c04": -4.080038999319522,
+      "c05": -0.4908047114663191,
+      "c06": -4.040560433449619,
+      "c07": 2.0915034902439875,
+      "c08": -4.346993574674196,
+      "c09": -0.7827502638373512,
+      "c10": -0.8598051381818684,
+      "c11": -4.040260371248486,
+      "c12": -3.883540865105531,
+      "e01": 1.4999948507100913,
+      "e02": -4.006058405475412,
+      "e03": -0.7827502638373512,
+      "e04": -3.9634254267737385,
+      "e05": -0.80286097985845,
+      "e06": -4.028425711476673,
+      "e08": -0.8598051381818684,
+      "e09": -0.10102960389091353,
+      "e10": -3.969211394890583,
+      "t01": 2.4167691647584295,
+      "t02": 2.3373767299379553,
+      "t03": -3.99303069306675,
+      "t04": -4.001511805790069,
+      "t05": -0.7827502638373512,
+      "t06": -0.8598051381818684,
+      "t07": -0.10102960389091353,
+      "t08": -4.042803572175068,
+      "t09": -3.9697236150039745,
+      "t10": -4.104360721208681
+    },
+    "typed_error_codes": {
+      "calibration_requires_calibration_split": "calibration_requires_calibration_split",
+      "conflicting_companion_metadata": "conflicting_companion_metadata",
+      "content_hash_mismatch": "content_hash_mismatch",
+      "duplicate_chunk_id": "duplicate_chunk_id",
+      "duplicate_example_id": "duplicate_example_id",
+      "invalid_chunk_id": "invalid_chunk_id",
+      "invalid_media_type": "invalid_media_type",
+      "invalid_utf8": "invalid_utf8",
+      "missing_companion_metadata": "missing_companion_metadata",
+      "missing_feature": "missing_feature",
+      "non_finite_feature": "non_finite_feature",
+      "split_lock_violation": "split_lock_violation",
+      "training_requires_train_split": "training_requires_train_split",
+      "unknown_feature": "unknown_feature"
+    }
+  },
+  "fixture_id": "synthetic-development-v1",
+  "schema": "homework-model.debug-fixture/1",
+  "split_proof": {
+    "kind": "synthetic-fixture",
+    "note": "not a real custody record; synthetic development fixture only"
+  },
+  "strata": {
+    "c01": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "c02": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "c03": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "c04": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "c05": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "c06": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "c07": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "c08": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "c09": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "c10": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "c11": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "c12": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "e01": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "e02": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "short",
+      "modality": "mixed"
+    },
+    "e03": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "e04": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "short",
+      "modality": "text"
+    },
+    "e05": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "e06": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "e07": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "e08": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "e09": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "e10": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "t01": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "t02": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "t03": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    },
+    "t04": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "mixed"
+    },
+    "t05": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "t06": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "t07": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "t08": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "t09": {
+      "assignment_family": "writing",
+      "cohort_size": "small",
+      "language": "en",
+      "length": "medium",
+      "modality": "text"
+    },
+    "t10": {
+      "assignment_family": "programming",
+      "cohort_size": "large",
+      "language": "en",
+      "length": "medium",
+      "modality": "code"
+    }
+  },
+  "submissions": {
+    "s01": {
+      "media_type": "code",
+      "text": "def total_score(values):\n    result = 0\n    for value in values:\n        result += value * 2\n    return result\n"
+    },
+    "s02": {
+      "media_type": "code",
+      "text": "def total_score(items):\n  result = 0\n  for item in items:\n      result += item * 2\n  return result\n"
+    },
+    "s03": {
+      "media_type": "code",
+      "text": "def total_score(entries):\n    result = 0\n    for entry in entries:\n        result += entry * 2\n    return result\n"
+    },
+    "s04": {
+      "media_type": "code",
+      "text": "def reverse_words(sentence):\n    words = sentence.split()\n    return \" \".join(reversed(words))\n"
+    },
+    "s05": {
+      "media_type": "code",
+      "text": "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n"
+    },
+    "s06": {
+      "media_type": "text",
+      "text": "The quick brown fox jumps over the lazy dog near the quiet river while the sun sets behind the hills."
+    },
+    "s07": {
+      "media_type": "text",
+      "text": "The quick brown fox jumps over the lazy dog near the quiet river while the sun slowly sets behind the green hills."
+    },
+    "s08": {
+      "media_type": "text",
+      "text": "A mathematical proof depends on clear definitions and carefully justified steps in every lemma."
+    },
+    "s09": {
+      "media_type": "text",
+      "text": "Project submission template: introduction, methodology, results, discussion, conclusion, references. All sections must be completed."
+    },
+    "s10": {
+      "media_type": "text",
+      "text": "Project submission template: introduction, methodology, results, discussion, conclusion, references. All sections must be filled out."
+    },
+    "s11": {
+      "media_type": "text",
+      "text": "Group worksheet answer: photosynthesis converts light energy into chemical energy stored in glucose."
+    },
+    "s12": {
+      "media_type": "text",
+      "text": "Group worksheet answer: photosynthesis converts light energy into chemical energy that is stored in glucose."
+    },
+    "s13": {
+      "media_type": "text",
+      "text": "Quarterly revenue increased by eight percent due to stronger summer sales in the northern region."
+    },
+    "s14": {
+      "media_type": "text",
+      "text": "Water boils at one hundred degrees Celsius at standard atmospheric pressure."
+    },
+    "s15": {
+      "media_type": "text",
+      "text": "The museum will open a new exhibition about ancient ceramics next spring."
+    },
+    "s16": {
+      "media_type": "text",
+      "text": "Machine learning models require representative data and careful evaluation before deployment."
+    },
+    "s17": {
+      "media_type": "text",
+      "text": "A balanced diet includes vegetables, fruit, whole grains, and adequate protein."
+    },
+    "s18": {
+      "media_type": "text",
+      "text": "The spacecraft completed its orbit around Mars and transmitted images to Earth."
+    },
+    "s19": {
+      "media_type": "text",
+      "text": "Volunteers cleaned the beach and collected more than two hundred kilograms of plastic waste."
+    },
+    "s20": {
+      "media_type": "text",
+      "text": "The city council approved a plan to build a new public library near the central station."
+    },
+    "s21": {
+      "media_type": "text",
+      "text": "Renewable energy sources such as wind and solar reduce dependence on fossil fuels."
+    },
+    "s22": {
+      "media_type": "text",
+      "text": "Good software documentation explains the purpose, usage, and limitations of each interface."
+    },
+    "s23": {
+      "media_type": "code",
+      "text": "def mean_price(prices):\n    total = sum(prices)\n    return total / len(prices) if prices else 0\n"
+    },
+    "s24": {
+      "media_type": "code",
+      "text": "def mean_price(prices):\n    total = sum(prices)\n    if not prices:\n        return 0\n    return total / len(prices)\n"
+    },
+    "s25": {
+      "media_type": "code",
+      "text": "def is_palindrome(word):\n    return word == word[::-1]\n"
+    },
+    "s26": {
+      "media_type": "code",
+      "text": "def sort_names(names):\n    cleaned = [name.strip().title() for name in names]\n    cleaned.sort()\n    return cleaned\n"
+    },
+    "s27": {
+      "media_type": "code",
+      "text": "def sort_names(values):\n    cleaned = [value.strip().title() for value in values]\n    cleaned.sort()\n    return cleaned\n"
+    },
+    "s28": {
+      "media_type": "code",
+      "text": "def even_numbers(values):\n    return [value for value in values if value % 2 == 0]\n"
+    },
+    "s29": {
+      "media_type": "text",
+      "text": "Database indexes speed up lookup queries by organizing records in a balanced tree structure."
+    },
+    "s30": {
+      "media_type": "text",
+      "text": "Database indexes speed up lookup queries by organizing records in a balanced tree layout."
+    },
+    "s31": {
+      "media_type": "code",
+      "text": "def count_words(text):\n    counts = {}\n    for word in text.split():\n        counts[word] = counts.get(word, 0) + 1\n    return counts\n"
+    },
+    "s32": {
+      "media_type": "code",
+      "text": "def count_words(document):\n    counts = {}\n    for token in document.split():\n        counts[token] = counts.get(token, 0) + 1\n    return counts\n"
+    },
+    "s33": {
+      "media_type": "code",
+      "text": "def word_lengths(sentence):\n    return [len(word) for word in sentence.split()]\n"
+    },
+    "s34": {
+      "media_type": "code",
+      "text": "def word_lengths(sentence):\n    lengths = []\n    for word in sentence.split():\n        lengths.append(len(word))\n    return lengths\n"
+    },
+    "s35": {
+      "media_type": "text",
+      "text": "Students should cite every external source and distinguish their own analysis from quoted material."
+    },
+    "s36": {
+      "media_type": "text",
+      "text": "Students should cite every external source and clearly distinguish their own analysis from quoted material."
+    },
+    "s37": {
+      "media_type": "text",
+      "text": "Glaciers retreat when melting exceeds snowfall accumulation over many consecutive years."
+    },
+    "s38": {
+      "media_type": "text",
+      "text": "Glaciers retreat when melting exceeds snowfall accumulation across many consecutive years."
+    }
+  },
+  "synthetic": true,
+  "tolerance": {
+    "cosine": 1e-06,
+    "probability": 1e-06,
+    "score": 1e-06
+  }
+}
