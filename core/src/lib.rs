@@ -18,6 +18,7 @@ pub(crate) const MAX_FILE_DECODED_BYTES: usize = 1_048_576;
 pub(crate) const MAX_TOTAL_DECODED_BYTES: usize = 33_554_432;
 
 pub mod baseline;
+pub mod cache;
 pub mod chunks;
 pub mod coverage;
 pub mod detection;

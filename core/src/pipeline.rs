@@ -11,12 +11,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 
 use sha2::{Digest, Sha256 as Hasher};
 
 use crate::baseline::{
     self, BaselineAnalyzer, FocalPair, LengthBucket, PairObservation as BaselinePairObservation,
     PeerMeasurementPolicy, SubmissionModality,
+};
+use crate::cache::{
+    CacheIdentity, EmbeddedVectors, EmbeddingCache, EmbeddingCacheKey, PreprocessedFile,
+    PreprocessingCache, PreprocessingCacheKey,
 };
 use crate::coverage::{
     CoverageLedger, ExhaustiveRecallReference, PairCoverageObservation, PairStatus,
@@ -28,7 +33,7 @@ use crate::detection::{
 use crate::evidence::{EvidenceSpanPair, Side, validate_evidence_batch};
 use crate::groups::{PairObservation as GroupPairObservation, analyze_groups};
 use crate::input::{CandidateSignal, DetectionScope, Exclusion, RunInput, RunManifest};
-use crate::lexical::{LexicalMatch, PreparedSubmission, compare_prepared};
+use crate::lexical::{LexicalMatch, PreparedFile, PreparedSubmission, compare_prepared};
 use crate::model::{Chunk, ModelBoundary, ModelError, ModelIdentity};
 use crate::pairs;
 use crate::policy::{
@@ -540,6 +545,9 @@ pub fn run_pipeline(
     let context = EffectiveAnalysisContext::from_prepared(prepared, manifest)?;
     let input_snapshot_sha256 = prepared.verify_input_snapshot_sha256()?;
     let analysis_context = context.provenance();
+    let cache_identity = CacheIdentity::new(prepared.scope(), &analysis_context);
+    let mut preprocessing_cache = PreprocessingCache::new();
+    let mut embedding_cache = EmbeddingCache::new();
 
     let prepared_submissions = prepared.submissions();
     let mut submission_indices: HashMap<&str, usize> =
@@ -553,13 +561,24 @@ pub fn run_pipeline(
         .map(PreparedSubmission::new)
         .collect();
 
-    let embeddings: Option<Vec<Vec<Vec<f32>>>> = match options.model {
-        Some(boundary) => Some(encode_prepared_submissions(
+    let embeddings: Option<Vec<Vec<Rc<Vec<f32>>>>> = match (options.model, verified_model.as_ref())
+    {
+        (Some(boundary), Some(model)) => Some(encode_prepared_submissions(
             boundary,
             manifest,
+            &model.identity,
             &lexical_submissions,
+            &cache_identity,
+            &mut preprocessing_cache,
+            &mut embedding_cache,
         )?),
-        None => None,
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(pipeline_error(
+                "model_identity_invalid",
+                "model boundary is missing verified model identity",
+            ));
+        }
     };
 
     let mut candidate_cosines: Option<BTreeMap<Id, f64>> = None;
@@ -1409,8 +1428,8 @@ fn artifact_from_provenance(
 fn encoder_similarity_matches(
     left: &PreparedSubmission<'_>,
     right: &PreparedSubmission<'_>,
-    left_vectors: &[Vec<f32>],
-    right_vectors: &[Vec<f32>],
+    left_vectors: &[Rc<Vec<f32>>],
+    right_vectors: &[Rc<Vec<f32>>],
     lexical_matched_pairs: u64,
 ) -> Result<(Option<f64>, u64), DetectionError> {
     let left_references = submission_chunk_references(left);
@@ -1448,7 +1467,7 @@ fn encoder_similarity_matches(
     > = BTreeMap::new();
     for (first_index, first_vector) in first_vectors.iter().enumerate() {
         for (second_index, second_vector) in second_vectors.iter().enumerate() {
-            let cosine = cosine_similarity(first_vector, second_vector)?;
+            let cosine = cosine_similarity(first_vector.as_slice(), second_vector.as_slice())?;
             maximum = Some(match maximum {
                 Some(current) => current.max(cosine),
                 None => cosine,
@@ -1584,92 +1603,183 @@ fn planned_pair_indices(
     Ok(indices)
 }
 
+struct PendingEmbeddingFile {
+    slot: usize,
+    preprocessing_key: PreprocessingCacheKey,
+    embedding_key: EmbeddingCacheKey,
+    chunk_count: usize,
+    insert_preprocessing: bool,
+}
+
+fn check_embedding_dimension(
+    expected_dimension: &mut Option<usize>,
+    dimension: usize,
+) -> Result<(), DetectionError> {
+    match expected_dimension {
+        Some(expected) if *expected != dimension => Err(pipeline_error(
+            "embedding_dimension_mismatch",
+            "encoder returned embeddings with inconsistent dimensions",
+        )),
+        None => {
+            *expected_dimension = Some(dimension);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn encode_prepared_submissions(
     boundary: &dyn ModelBoundary,
     manifest: &RunManifest,
+    model_identity: &ModelIdentity,
     submissions: &[PreparedSubmission<'_>],
-) -> Result<Vec<Vec<Vec<f32>>>, DetectionError> {
+    cache_identity: &CacheIdentity,
+    preprocessing_cache: &mut PreprocessingCache,
+    embedding_cache: &mut EmbeddingCache,
+) -> Result<Vec<Vec<Rc<Vec<f32>>>>, DetectionError> {
     let mut encoded_by_submission = Vec::with_capacity(submissions.len());
     let mut expected_dimension: Option<usize> = None;
     for submission in submissions {
-        let chunks = model_chunks_for_submission(submission)?;
-        if chunks.is_empty() {
-            encoded_by_submission.push(Vec::new());
-            continue;
+        let mut file_slots: Vec<Option<Rc<EmbeddedVectors>>> =
+            Vec::with_capacity(submission.files().len());
+        let mut pending_chunks: Vec<Chunk> = Vec::new();
+        let mut pending_files: Vec<PendingEmbeddingFile> = Vec::new();
+        for file in submission.files() {
+            let preprocessing_key = cache_identity.preprocessing_key(file.content_sha256());
+            let cached_preprocessing = preprocessing_cache.get(&preprocessing_key);
+            let embedding_key = EmbeddingCacheKey::new(
+                &preprocessing_key,
+                model_identity,
+                manifest.versions.tokenizer_revision.as_str(),
+            );
+            if let Some(cached_embeddings) = embedding_cache.get(&embedding_key) {
+                for vector in cached_embeddings.vectors() {
+                    check_embedding_dimension(&mut expected_dimension, vector.len())?;
+                }
+                file_slots.push(Some(cached_embeddings));
+                continue;
+            }
+            let chunks = model_chunks_for_file(file, cached_preprocessing.as_deref())?;
+            if chunks.is_empty() {
+                file_slots.push(None);
+                continue;
+            }
+            let slot = file_slots.len();
+            let chunk_count = chunks.len();
+            pending_chunks.extend(chunks);
+            pending_files.push(PendingEmbeddingFile {
+                slot,
+                preprocessing_key,
+                embedding_key,
+                chunk_count,
+                insert_preprocessing: cached_preprocessing.is_none(),
+            });
+            file_slots.push(None);
         }
-        let encoded = boundary.encode(&chunks).map_err(map_model_error)?;
-        if encoded.artifact_id != manifest.versions.encoder_artifact_id
-            || encoded.artifact_sha256 != manifest.versions.encoder_artifact_sha256
-        {
-            return Err(pipeline_error(
-                "encoder_artifact_mismatch",
-                "encoder artifact does not match the version manifest",
-            ));
-        }
-        if encoded.embeddings.len() != chunks.len() {
-            return Err(pipeline_error(
-                "encoder_embedding_count_mismatch",
-                "encoder returned a different number of embeddings than chunks",
-            ));
-        }
-        let mut vectors = Vec::with_capacity(encoded.embeddings.len());
-        for (chunk, embedding) in chunks.iter().zip(encoded.embeddings.into_iter()) {
-            if embedding.chunk_id != chunk.chunk_id {
+        if !pending_chunks.is_empty() {
+            let encoded = boundary.encode(&pending_chunks).map_err(map_model_error)?;
+            if encoded.artifact_id != manifest.versions.encoder_artifact_id
+                || encoded.artifact_sha256 != manifest.versions.encoder_artifact_sha256
+            {
                 return Err(pipeline_error(
-                    "encoder_chunk_order_mismatch",
-                    "encoder embeddings do not preserve chunk order and identifiers",
+                    "encoder_artifact_mismatch",
+                    "encoder artifact does not match the version manifest",
                 ));
             }
-            if embedding.vector.iter().any(|value| !value.is_finite()) {
+            if encoded.embeddings.len() != pending_chunks.len() {
                 return Err(pipeline_error(
-                    "non_finite_embedding",
-                    "encoder returned a non-finite embedding component",
+                    "encoder_embedding_count_mismatch",
+                    "encoder returned a different number of embeddings than chunks",
                 ));
             }
-            match expected_dimension {
-                Some(dimension) if dimension != embedding.vector.len() => {
+            let mut vectors = Vec::with_capacity(encoded.embeddings.len());
+            for (chunk, embedding) in pending_chunks.iter().zip(encoded.embeddings.into_iter()) {
+                if embedding.chunk_id != chunk.chunk_id {
                     return Err(pipeline_error(
-                        "embedding_dimension_mismatch",
-                        "encoder returned embeddings with inconsistent dimensions",
+                        "encoder_chunk_order_mismatch",
+                        "encoder embeddings do not preserve chunk order and identifiers",
                     ));
                 }
-                None => expected_dimension = Some(embedding.vector.len()),
-                _ => {}
+                if embedding.vector.iter().any(|value| !value.is_finite()) {
+                    return Err(pipeline_error(
+                        "non_finite_embedding",
+                        "encoder returned a non-finite embedding component",
+                    ));
+                }
+                check_embedding_dimension(&mut expected_dimension, embedding.vector.len())?;
+                vectors.push(Rc::new(embedding.vector));
             }
-            vectors.push(embedding.vector);
+            let mut offset = 0usize;
+            for pending in pending_files {
+                let end = offset + pending.chunk_count;
+                let file_vectors = vectors[offset..end].to_vec();
+                let entry = Rc::new(EmbeddedVectors::new(file_vectors));
+                embedding_cache.insert(pending.embedding_key, Rc::clone(&entry));
+                if pending.insert_preprocessing {
+                    let mut texts = Vec::with_capacity(pending.chunk_count);
+                    for chunk in &mut pending_chunks[offset..end] {
+                        texts.push(std::mem::take(&mut chunk.text));
+                    }
+                    preprocessing_cache.insert(
+                        pending.preprocessing_key,
+                        Rc::new(PreprocessedFile::new(texts)),
+                    );
+                }
+                file_slots[pending.slot] = Some(entry);
+                offset = end;
+            }
         }
-        encoded_by_submission.push(vectors);
+        let mut submission_vectors = Vec::new();
+        for slot in file_slots {
+            if let Some(entry) = slot {
+                submission_vectors.extend(entry.vectors().iter().cloned());
+            }
+        }
+        encoded_by_submission.push(submission_vectors);
     }
     Ok(encoded_by_submission)
 }
 
-fn model_chunks_for_submission(
-    submission: &PreparedSubmission<'_>,
+fn model_chunks_for_file(
+    file: &PreparedFile<'_>,
+    cached_preprocessing: Option<&PreprocessedFile>,
 ) -> Result<Vec<Chunk>, DetectionError> {
-    let mut chunks = Vec::new();
-    for file in submission.files() {
-        let view_text = file.view().text();
-        for chunk in file.chunks() {
-            let text_chunk = chunk.text_chunk();
-            let Some(text) = view_text.get(text_chunk.view_range.clone()) else {
-                return Err(pipeline_error(
-                    "pipeline_chunk_view_invalid",
-                    "prepared chunk range is outside its normalized view",
-                ));
-            };
-            chunks.push(Chunk {
-                chunk_id: text_chunk.id.clone(),
-                text: text.to_owned(),
-                media_type: text_chunk.media_type,
-            });
+    let view_text = file.view().text();
+    if let Some(preprocessed) = cached_preprocessing {
+        if preprocessed.chunk_texts().len() != file.chunks().len() {
+            return Err(pipeline_error(
+                "pipeline_chunk_view_invalid",
+                "cached preprocessing does not match prepared chunks",
+            ));
         }
+    }
+    let mut chunks = Vec::with_capacity(file.chunks().len());
+    for (index, chunk) in file.chunks().iter().enumerate() {
+        let text_chunk = chunk.text_chunk();
+        let text = match cached_preprocessing {
+            Some(preprocessed) => preprocessed.chunk_texts()[index].clone(),
+            None => {
+                let Some(text) = view_text.get(text_chunk.view_range.clone()) else {
+                    return Err(pipeline_error(
+                        "pipeline_chunk_view_invalid",
+                        "prepared chunk range is outside its normalized view",
+                    ));
+                };
+                text.to_owned()
+            }
+        };
+        chunks.push(Chunk {
+            chunk_id: text_chunk.id.clone(),
+            text,
+            media_type: text_chunk.media_type,
+        });
     }
     Ok(chunks)
 }
 
 fn candidate_encoder_cosines(
     prepared: &PreparedRun,
-    embeddings: &[Vec<Vec<f32>>],
+    embeddings: &[Vec<Rc<Vec<f32>>>],
 ) -> Result<BTreeMap<Id, f64>, DetectionError> {
     let submissions = prepared.submissions();
     let scope_hasher = pairs::scope_hash_state(prepared.scope());
@@ -1690,14 +1800,17 @@ fn candidate_encoder_cosines(
     Ok(cosines)
 }
 
-fn max_chunk_cosine(left: &[Vec<f32>], right: &[Vec<f32>]) -> Result<Option<f64>, DetectionError> {
+fn max_chunk_cosine(
+    left: &[Rc<Vec<f32>>],
+    right: &[Rc<Vec<f32>>],
+) -> Result<Option<f64>, DetectionError> {
     if left.is_empty() || right.is_empty() {
         return Ok(None);
     }
     let mut maximum: Option<f64> = None;
     for left_vector in left {
         for right_vector in right {
-            let value = cosine_similarity(left_vector, right_vector)?;
+            let value = cosine_similarity(left_vector.as_slice(), right_vector.as_slice())?;
             maximum = Some(match maximum {
                 Some(current) => current.max(value),
                 None => value,
