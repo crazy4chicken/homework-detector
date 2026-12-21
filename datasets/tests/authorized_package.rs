@@ -5,7 +5,7 @@ use homework_datasets::{
     IngestionAuthorization, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
     PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageManifest,
     PackageSubmission, Side, Split, SplitExample, SupportingSpan,
-    validate_annotations_and_companion,
+    validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -505,5 +505,41 @@ fn conflict_resolution_preserves_prior_ids_and_names_the_resolving_record() {
     assert_eq!(
         record.validate().unwrap_err(),
         DatasetError::InvalidInput("missing_rationale")
+    );
+}
+
+#[test]
+fn conflict_resolution_matches_the_resolving_annotation_record() {
+    let mut resolution = ConflictResolutionRecord {
+        conflict_key: "pair:submission-1|submission-2".to_owned(),
+        prior_adjudication_ids: vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
+    };
+    let annotations = valid_annotations();
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution.clone()], &annotations),
+        Ok(())
+    );
+    resolution.resolved_label = Label::UnrelatedNegative;
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution.clone()], &annotations).unwrap_err(),
+        DatasetError::InvalidInput("resolution_label_mismatch")
+    );
+    resolution.resolved_label = Label::CopyingPositive;
+    resolution.rationale.push_str(" changed");
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution.clone()], &annotations).unwrap_err(),
+        DatasetError::InvalidInput("resolution_provenance_mismatch")
+    );
+    resolution.rationale = "Synthetic in-memory annotation for package validator tests.".to_owned();
+    resolution.prior_adjudication_ids[0] = "adj-1".to_owned();
+    assert_eq!(
+        validate_conflict_resolutions(&[resolution], &annotations).unwrap_err(),
+        DatasetError::InvalidInput("resolved_adjudication_is_prior")
     );
 }

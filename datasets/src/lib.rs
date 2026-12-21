@@ -33,7 +33,7 @@ pub use package::{
     ConflictResolutionRecord, MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES,
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
     PackageFileReference, PackageManifest, PackageSubmission, PackageSummary,
-    validate_annotations_and_companion,
+    validate_annotations_and_companion, validate_conflict_resolutions,
 };
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{

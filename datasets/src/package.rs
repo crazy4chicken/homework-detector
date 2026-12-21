@@ -669,3 +669,35 @@ pub fn validate_annotations_and_companion(
     }
     Ok(())
 }
+
+/// Check that each recorded conflict resolution agrees with its resolving
+/// annotation record. Prior conflicting records are expected to remain in the
+/// package version history; they are not rewritten by this check.
+pub fn validate_conflict_resolutions(
+    resolutions: &[ConflictResolutionRecord],
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+) -> Result<(), DatasetError> {
+    for resolution in resolutions {
+        resolution.validate()?;
+        if resolution
+            .prior_adjudication_ids
+            .contains(&resolution.resolved_adjudication_id)
+        {
+            return Err(DatasetError::InvalidInput("resolved_adjudication_is_prior"));
+        }
+        let annotation = annotations
+            .get(&resolution.resolved_adjudication_id)
+            .ok_or(DatasetError::InvalidInput("missing_resolved_annotation"))?;
+        if annotation.label != resolution.resolved_label {
+            return Err(DatasetError::InvalidInput("resolution_label_mismatch"));
+        }
+        if annotation.adjudicator != resolution.resolving_adjudicator
+            || annotation.adjudicated_on != resolution.resolved_on
+            || annotation.definition_version != resolution.definition_version
+            || annotation.rationale != resolution.rationale
+        {
+            return Err(DatasetError::InvalidInput("resolution_provenance_mismatch"));
+        }
+    }
+    Ok(())
+}
