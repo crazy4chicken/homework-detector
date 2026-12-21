@@ -1,9 +1,10 @@
-//! Standalone typed domain contracts and immutable run preparation for the
-//! homework copying-risk detection engine.
+//! Standalone typed domain contracts, immutable run preparation, and the
+//! offline detection pipeline for the homework copying-risk detection engine.
 //!
 //! This crate contains public domain types, input validation helpers, immutable
-//! content snapshots, and exhaustive pair enumeration. It does not implement
-//! detection scoring, HTTP, persistence, or model execution.
+//! content snapshots, exhaustive pair enumeration, the deterministic offline
+//! detection pipeline, and the in-process embedded CPython model adapter. It
+//! does not implement HTTP serving or persistence.
 
 mod digest;
 mod pairs;
@@ -27,6 +28,7 @@ pub mod groups;
 pub mod input;
 pub mod lexical;
 pub mod model;
+pub mod pipeline;
 pub mod policy;
 pub mod replay;
 pub mod retrieval;
