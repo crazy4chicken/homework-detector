@@ -1,0 +1,5 @@
+Synthetic writing sample R1 (generated fixture content).
+
+In many cities, trees along busy roads can help reduce both surface temperature and some kinds of air pollution. The effect depends on species, canopy size, and how well the trees are watered.
+
+Our neighbourhood planted twelve saplings last spring. I would like to compare the temperature readings from this summer with readings from next summer.

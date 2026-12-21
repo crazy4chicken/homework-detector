@@ -1,0 +1,126 @@
+{
+  "fixture_id": "m1-synthetic-development-v2",
+  "fixture_version": "1.0.0",
+  "fixture_directory": "m1-synthetic-v2",
+  "status": "development-only",
+  "synthetic": true,
+  "real_content": false,
+  "authorization": null,
+  "authorization_note": "No real data is used. This supplementary fixture is created under OD-04 approval and the Lead/user follow-up selection of option 1 to expand pure synthetic development fixtures; it is not an IngestionAuthorization for real content.",
+  "relationship_to_v1": "Independent supplementary synthetic development fixture; does not replace or modify m1-synthetic-v1.",
+  "approval": {
+    "decision_id": "OD-04",
+    "follow_up_selection": "option 1: expand the pure synthetic development fixture",
+    "decision": "approved",
+    "approved_by": "Lead/user",
+    "approved_on": "2026-12-21",
+    "scope": "Supplementary pure synthetic development-only fixture m1-synthetic-v2; all rows train-only; never effectiveness evidence."
+  },
+  "generation_provenance": {
+    "generator_name": "homework-datasets/m1-synthetic-fixture-generator-v2/1",
+    "generator_source": "datasets/src/bin/generate-m1-fixture-v2.rs",
+    "generator_source_sha256": "cf4fe91376ec2154192a20c75acda85d1138c72348c44961427af21a2eb58f6b",
+    "command": "cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --write",
+    "deterministic": true,
+    "seed": "not_applicable_deterministic_procedural_generator",
+    "generated_on": "2026-12-21",
+    "method": "Every synthetic submission body, identifier, label, rationale, supporting span, strata tag, and hash was produced procedurally by the generator source named above. No real student submissions, author identities, identity mappings, or external texts were used."
+  },
+  "ontology_version": "homework-ontology/1",
+  "label_values": ["copying_positive", "shared_source_negative", "permitted_collaboration_negative", "unrelated_negative", "uncertain"],
+  "hard_negative_values": ["StarterFileOrTemplate", "CommonLibraryOrBoilerplate", "CitedOrLicensedMaterial", "PermittedGroupWork", "PriorYearAuthorizedReuse", "GeneratedCode"],
+  "splits_present": ["train"],
+  "synthetic_split_rule": "All rows are synthetic and pinned to train; no calibration or test rows exist in this fixture (REQ-031).",
+  "coverage_features": [
+    "22 supplementary synthetic examples covering text, code, and mixed Markdown-with-code",
+    "languages en, es, zh-CN, ja",
+    "long text and long code boundary examples",
+    "very short single-sentence and tiny-function boundary examples",
+    "exact-duplicate full-content boundary example",
+    "UTF-8 multibyte punctuation and emoji inside a shared span",
+    "per-example synthetic ExampleStratum tags in strata.json"
+  ],
+  "usage_restrictions": [
+    "development-only: debug and development measurement only",
+    "never sole evidence of effectiveness and not for formal evaluation claims",
+    "not calibration and not test data",
+    "contains no locked-test content, locked-test labels, locked-test gold spans, or resolver access",
+    "no real student data, identity mappings, or external texts"
+  ],
+  "contents": {
+    "exchange": "exchange.json",
+    "companion_metadata": "companion_metadata.json",
+    "adjudications": "adjudications.json",
+    "content_manifest": "content_manifest.json",
+    "strata": "strata.json",
+    "content_root": "content",
+    "readme": "README.md"
+  },
+  "counts": {
+    "total_examples": 22,
+    "total_submissions": 44,
+    "total_content_files": 44,
+    "examples_by_label": {
+      "copying_positive": 7,
+      "permitted_collaboration_negative": 2,
+      "shared_source_negative": 6,
+      "uncertain": 3,
+      "unrelated_negative": 4
+    },
+    "examples_by_hard_negative_class": {
+      "CitedOrLicensedMaterial": 1,
+      "CommonLibraryOrBoilerplate": 2,
+      "GeneratedCode": 1,
+      "PermittedGroupWork": 2,
+      "PriorYearAuthorizedReuse": 1,
+      "StarterFileOrTemplate": 1,
+      "none": 14
+    },
+    "examples_by_modality": {
+      "code": 6,
+      "mixed": 3,
+      "text": 13
+    },
+    "examples_by_language": {
+      "en": 13,
+      "es": 3,
+      "ja": 1,
+      "zh-CN": 5
+    },
+    "examples_by_length_regime": {
+      "long": 2,
+      "medium": 9,
+      "short": 8,
+      "very_short": 3
+    },
+    "examples_by_cohort_size_regime": {
+      "large": 1,
+      "medium": 10,
+      "small": 11
+    },
+    "examples_by_group_size_regime": {
+      "pair": 20,
+      "small_group": 2
+    },
+    "examples_by_assignment_family": {
+      "analysis_report": 1,
+      "essay": 3,
+      "field_report": 1,
+      "group_report": 1,
+      "lab_notebook": 1,
+      "lab_report": 2,
+      "programming": 5,
+      "reflection": 2,
+      "short_answer": 6
+    }
+  },
+  "artifact_sha256": {
+    "exchange.json": "903374db9261fd9deae117f9c73bd9496ca13c46256bce93ff3aa1ec9b6a275b",
+    "companion_metadata.json": "ed523288ace680fc9f479f9a11853519afa2b50e64085eecc4958402b1ecf140",
+    "adjudications.json": "23cb7af0700d26e1af8bc8c6e01607a948a7fd5a213a9b1edb56f92de8886471",
+    "content_manifest.json": "6d11d3abe70b972d45bc14abea33498873b6ae18401d0bbbe600355e6e1123cd",
+    "strata.json": "2605a9802a37afa6d9749ebbc2e602f33ce1bb295291591730ac38ceb94c9200",
+    "checksum_note": "SHA-256 over the exact bytes of this fixture file; all content is synthetic."
+  },
+  "artifact_hash_verification": "Recompute SHA-256 over the exact bytes of each named file to verify this manifest; the manifest does not contain its own hash."
+}

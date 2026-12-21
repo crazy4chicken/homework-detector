@@ -1,0 +1,23 @@
+{
+  "examples": [
+    {"example_id": "syn-ex-001", "left_id": "syn-sub-001", "right_id": "syn-sub-002", "label": "copying_positive", "split": "train", "source_group_id": "syn-group-001"},
+    {"example_id": "syn-ex-002", "left_id": "syn-sub-003", "right_id": "syn-sub-004", "label": "copying_positive", "split": "train", "source_group_id": "syn-group-002"},
+    {"example_id": "syn-ex-003", "left_id": "syn-sub-005", "right_id": "syn-sub-006", "label": "copying_positive", "split": "train", "source_group_id": "syn-group-003"},
+    {"example_id": "syn-ex-004", "left_id": "syn-sub-007", "right_id": "syn-sub-008", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-004"},
+    {"example_id": "syn-ex-005", "left_id": "syn-sub-009", "right_id": "syn-sub-010", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-005"},
+    {"example_id": "syn-ex-006", "left_id": "syn-sub-011", "right_id": "syn-sub-012", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-006"},
+    {"example_id": "syn-ex-007", "left_id": "syn-sub-013", "right_id": "syn-sub-014", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-007"},
+    {"example_id": "syn-ex-008", "left_id": "syn-sub-015", "right_id": "syn-sub-016", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-008"},
+    {"example_id": "syn-ex-009", "left_id": "syn-sub-017", "right_id": "syn-sub-018", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-009"},
+    {"example_id": "syn-ex-010", "left_id": "syn-sub-019", "right_id": "syn-sub-020", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-010"},
+    {"example_id": "syn-ex-011", "left_id": "syn-sub-021", "right_id": "syn-sub-022", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-011"},
+    {"example_id": "syn-ex-012", "left_id": "syn-sub-023", "right_id": "syn-sub-024", "label": "shared_source_negative", "split": "train", "source_group_id": "syn-group-012"},
+    {"example_id": "syn-ex-013", "left_id": "syn-sub-025", "right_id": "syn-sub-026", "label": "permitted_collaboration_negative", "split": "train", "source_group_id": "syn-group-013"},
+    {"example_id": "syn-ex-014", "left_id": "syn-sub-027", "right_id": "syn-sub-028", "label": "permitted_collaboration_negative", "split": "train", "source_group_id": "syn-group-014"},
+    {"example_id": "syn-ex-015", "left_id": "syn-sub-029", "right_id": "syn-sub-030", "label": "unrelated_negative", "split": "train", "source_group_id": "syn-group-015"},
+    {"example_id": "syn-ex-016", "left_id": "syn-sub-031", "right_id": "syn-sub-032", "label": "unrelated_negative", "split": "train", "source_group_id": "syn-group-016"},
+    {"example_id": "syn-ex-017", "left_id": "syn-sub-033", "right_id": "syn-sub-034", "label": "unrelated_negative", "split": "train", "source_group_id": "syn-group-017"},
+    {"example_id": "syn-ex-018", "left_id": "syn-sub-035", "right_id": "syn-sub-036", "label": "uncertain", "split": "train", "source_group_id": "syn-group-018"},
+    {"example_id": "syn-ex-019", "left_id": "syn-sub-037", "right_id": "syn-sub-038", "label": "uncertain", "split": "train", "source_group_id": "syn-group-019"}
+  ]
+}

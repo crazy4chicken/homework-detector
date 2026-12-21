@@ -1,0 +1,530 @@
+{
+  "syn2-adj-001": {
+    "adjudication_id": "syn2-adj-001",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for a copying_positive long English text pair with a shared paragraph late in both files. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-001",
+        "content_sha256": "0d2127f64e9c9f990290629b69a115c513f2065674be4acd9468af9f639c98d5",
+        "start_byte": 662,
+        "end_byte": 942
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-002",
+        "content_sha256": "156b14ed0db56bbf4b6deeec8ba90b3f7883ca3bbd6e9f3fc2d38b78a4c1e648",
+        "start_byte": 572,
+        "end_byte": 852
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-002": {
+    "adjudication_id": "syn2-adj-002",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only exact-duplicate boundary pair: both sides have identical short content. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-003",
+        "content_sha256": "215c883185463bce921f532b2897e6cfd8e46a398f87784adb0fc71e87268afd",
+        "start_byte": 0,
+        "end_byte": 159
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-004",
+        "content_sha256": "215c883185463bce921f532b2897e6cfd8e46a398f87784adb0fc71e87268afd",
+        "start_byte": 0,
+        "end_byte": 159
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-003": {
+    "adjudication_id": "syn2-adj-003",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for a copying_positive long code pair sharing one function near the end of each file. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-005",
+        "content_sha256": "65f2caec00a2b640a9262c1a5b1ca987100482194fb14bef23f4e52cd83fbb28",
+        "start_byte": 1242,
+        "end_byte": 1536
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-006",
+        "content_sha256": "97dab7752f9a2041d16e59e6b7ae5f70c0b7aa9b1b409240059f304b5b648fe6",
+        "start_byte": 1102,
+        "end_byte": 1396
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-004": {
+    "adjudication_id": "syn2-adj-004",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for a copying_positive Spanish text pair sharing one original synthetic paragraph. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-007",
+        "content_sha256": "6215a2dcf2552011e32e601eaa6e4adcc622714175c282f5b2c52acfe6126f9b",
+        "start_byte": 276,
+        "end_byte": 490
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-008",
+        "content_sha256": "27187ccfa56cd34a9dc74333eb82d996f3e2a37f9edc4defb54e719713dc27b5",
+        "start_byte": 238,
+        "end_byte": 452
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-005": {
+    "adjudication_id": "syn2-adj-005",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for a copying_positive mixed markdown pair sharing a prose-and-code block. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-009",
+        "content_sha256": "e4e7b4896d0774fbe79e39561ff01d127fd1f812dc561e16e9009a38c01ad336",
+        "start_byte": 223,
+        "end_byte": 445
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-010",
+        "content_sha256": "a3ab45eaeff95f6038a77b2fa654954f6e3467078adac0ab2f9dcb1899243949",
+        "start_byte": 213,
+        "end_byte": 435
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-006": {
+    "adjudication_id": "syn2-adj-006",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for shared_source_negative: both sides fill the same supplied starter notebook skeleton. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-011",
+        "content_sha256": "1e69090041be7b9fff75a66eca8a80e43e59151b8aaa7ad5a17fcb8805869144",
+        "start_byte": 61,
+        "end_byte": 165
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-012",
+        "content_sha256": "80ec9a89202ec51b52f1dcd0ea5bd59183213dbec39b998cb8a42edfb10d8004",
+        "start_byte": 61,
+        "end_byte": 165
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-007": {
+    "adjudication_id": "syn2-adj-007",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for shared_source_negative: both very short programs use the same standard imports and entry-point boilerplate. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-013",
+        "content_sha256": "83b454c50b6ef99c6cd27843e113e8377ad25b758f8b9236359365e39e75b38e",
+        "start_byte": 58,
+        "end_byte": 82
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-014",
+        "content_sha256": "0e2d0c4a0f8b2a02ea04a06cba7a97ebc65422dd3e30dda27fea70d227ec48b8",
+        "start_byte": 58,
+        "end_byte": 82
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-008": {
+    "adjudication_id": "syn2-adj-008",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for shared_source_negative: both Chinese texts quote the same supplied synthetic reading with attribution. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-015",
+        "content_sha256": "7e9bb19d1cf8551d7932264009d9107c90fdf18a89ee119a4d8ae59326680bd8",
+        "start_byte": 214,
+        "end_byte": 334
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-016",
+        "content_sha256": "3b9889bfb4c288ef646a1b2a8a45261f0889333f5f6d81d32e142e8714cb3e2b",
+        "start_byte": 199,
+        "end_byte": 319
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-009": {
+    "adjudication_id": "syn2-adj-009",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for shared_source_negative: a current Spanish text reuses a prior-year archive paragraph that was authorized for reuse. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-017",
+        "content_sha256": "146fe488a264999d6d6b3baf24617be8b48d46aab9d87b73484a36aeca70642b",
+        "start_byte": 238,
+        "end_byte": 397
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-018",
+        "content_sha256": "1231c20e9246f1fc7915c836a987b58e95473427f912b80113f3f1cc698fdc2b",
+        "start_byte": 199,
+        "end_byte": 358
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-010": {
+    "adjudication_id": "syn2-adj-010",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for shared_source_negative: both mixed reports contain a dataclass block emitted by the same code generator. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-019",
+        "content_sha256": "cada697028264784112a7ece23746bdee9a4f2782c6808deae113ab57a4cdd21",
+        "start_byte": 213,
+        "end_byte": 322
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-020",
+        "content_sha256": "9dd90b857570dfd91f8efb7061c9dcc37f3a1c42f11bc891fe1fbe184535fa90",
+        "start_byte": 168,
+        "end_byte": 277
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-011": {
+    "adjudication_id": "syn2-adj-011",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for permitted_collaboration_negative: both permitted group members include the same jointly authored Chinese section. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-021",
+        "content_sha256": "f4f50ef9c5e5883fd7d68f5b7549da995f61be121c1c5197f1b928520c109bc8",
+        "start_byte": 154,
+        "end_byte": 313
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-022",
+        "content_sha256": "5716149176221792c0d837eb8c9808ed2b80ca99c1853d8739c1ddaab7e003ad",
+        "start_byte": 130,
+        "end_byte": 289
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-012": {
+    "adjudication_id": "syn2-adj-012",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for permitted_collaboration_negative: both permitted pair members share the same jointly written Python module with Chinese comments. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-023",
+        "content_sha256": "c40e8caf322f36e53778960bb9983d3e6e01962fa58ddadebf79e7b8e0b1c64b",
+        "start_byte": 127,
+        "end_byte": 261
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-024",
+        "content_sha256": "2d9991fe5e73f244170d761a4983d664e8bffee41792b78a40d68a2fcef6f62e",
+        "start_byte": 127,
+        "end_byte": 261
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-013": {
+    "adjudication_id": "syn2-adj-013",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only very-short unrelated_negative text boundary; each side is a single distinct sentence. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-025",
+        "content_sha256": "5cc084e2fe4243862060f5dcfa81cc0002d66fc20254a018bb00ea71aeed2690",
+        "start_byte": 0,
+        "end_byte": 18
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-026",
+        "content_sha256": "c6fe1e75643cf9b09039bc2f8b4e131dc2d9470ea9533b56bbc4115432c3d8fa",
+        "start_byte": 0,
+        "end_byte": 28
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-014": {
+    "adjudication_id": "syn2-adj-014",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only very-short unrelated_negative code boundary; each side is a tiny distinct function. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-027",
+        "content_sha256": "e77335c804a116a2e8a7445a96ea133bd60d7bbe5361606d933bcb5509392962",
+        "start_byte": 0,
+        "end_byte": 40
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-028",
+        "content_sha256": "99b7629f79986d5e61929a57fc5c850818ff28140ea09186de0040b5237862c0",
+        "start_byte": 0,
+        "end_byte": 46
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-015": {
+    "adjudication_id": "syn2-adj-015",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for unrelated_negative: two Spanish texts concern different topics and share no passage. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-029",
+        "content_sha256": "edf4ef1e2c260f4d18e6276782de3e9f7b08ba904dababd99635a1c3fc1d049a",
+        "start_byte": 0,
+        "end_byte": 251
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-030",
+        "content_sha256": "47d8c0a827c6cbdafa972ffee8b1e12213018f7e3177d85f16b819297db06f07",
+        "start_byte": 0,
+        "end_byte": 242
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-016": {
+    "adjudication_id": "syn2-adj-016",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for unrelated_negative: two Japanese texts concern different topics and share no passage. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-031",
+        "content_sha256": "59d998462bccb1544fe07e8a357c648125cbb78fe026ccd9499edc447b3098e4",
+        "start_byte": 0,
+        "end_byte": 237
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-032",
+        "content_sha256": "f1529184377c023c9d9e484204673804d270293f181e1d4755f17bab43d3758a",
+        "start_byte": 0,
+        "end_byte": 243
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-017": {
+    "adjudication_id": "syn2-adj-017",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation kept as uncertain: both short observations contain the same generic sentence but the context does not determine whether it is copying or a common expression. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-033",
+        "content_sha256": "caffa4b718022448cb7b2da2218b4f0ea9b59c91cb10ef20278e279cbc15b49e",
+        "start_byte": 61,
+        "end_byte": 102
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-034",
+        "content_sha256": "022cb0fc0b2c93d0b1130d8a8da7d5f09b6dc37efe18c47ec9424691899828cc",
+        "start_byte": 139,
+        "end_byte": 180
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-018": {
+    "adjudication_id": "syn2-adj-018",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation kept as uncertain: both short functions share a very common guard idiom whose origin is ambiguous. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-035",
+        "content_sha256": "97b1a1ee215151fa3ca64ea7905c5ad7dbe57f7049bc8662cbbbb262a5d2ddfb",
+        "start_byte": 77,
+        "end_byte": 112
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-036",
+        "content_sha256": "1c539efe838b7dee929f105fe7179419008b8b4cb52ab42771ae4acb6b668b6a",
+        "start_byte": 75,
+        "end_byte": 110
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-019": {
+    "adjudication_id": "syn2-adj-019",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation kept as uncertain: both Chinese short texts contain the same generic sentence whose origin is ambiguous. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-037",
+        "content_sha256": "3285aee534c0113c9505a8e573a3d6ed0248c8e9d1aaf15e364c0b3f81cb2d34",
+        "start_byte": 128,
+        "end_byte": 170
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-038",
+        "content_sha256": "de19f0ce9bc6f5c303800934d80200c5f7894f39ba50b8eec23dad49b7686af6",
+        "start_byte": 131,
+        "end_byte": 173
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-020": {
+    "adjudication_id": "syn2-adj-020",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for a copying_positive Chinese-comment Python pair sharing one function with a UTF-8 docstring. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-039",
+        "content_sha256": "f0046b04d0fb3990bf27efb8fed61a360a5786498b60c6f2fa88f0da5d13e537",
+        "start_byte": 152,
+        "end_byte": 413
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-040",
+        "content_sha256": "37669bc8875d1ab276250efebc065eda86019720d9bea7325641dd3d6dc600ec",
+        "start_byte": 55,
+        "end_byte": 316
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-021": {
+    "adjudication_id": "syn2-adj-021",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only boundary pair with multibyte UTF-8 punctuation and an emoji inside the shared span. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-041",
+        "content_sha256": "040ae2e37071c23aea7badb5e5cbbd4548dc096e3ebd841a7e5712fe66bfbf3e",
+        "start_byte": 161,
+        "end_byte": 261
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-042",
+        "content_sha256": "7f5ddf6b966503781c82e24a3bb099af93641961192b7c4ca543a376a56e8518",
+        "start_byte": 148,
+        "end_byte": 248
+      }
+    ],
+    "group_id": null
+  },
+  "syn2-adj-022": {
+    "adjudication_id": "syn2-adj-022",
+    "adjudicator": "synthetic-fixture-generator",
+    "adjudicated_on": "2026-12-21",
+    "definition_version": "homework-ontology/1",
+    "rationale": "Synthetic development-only annotation for shared_source_negative: both short reports include the same standard report footer boilerplate while their observations differ. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "syn2-file-043",
+        "content_sha256": "7f3055c751a9ea69c1d73398f4717c5135ffe372c5f4fef5db1c860661b67220",
+        "start_byte": 153,
+        "end_byte": 389
+      },
+      {
+        "side": "right",
+        "file_id": "syn2-file-044",
+        "content_sha256": "25d8badfadc3fa5aabc611c5681097284af4d0d5e0b3c9bb495b37bad122eb87",
+        "start_byte": 143,
+        "end_byte": 379
+      }
+    ],
+    "group_id": null
+  }
+}

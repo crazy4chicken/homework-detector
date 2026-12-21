@@ -8,6 +8,41 @@
 
 use std::collections::BTreeMap;
 
+mod bundle;
+mod canonical;
+mod cleanup;
+mod fixture;
+mod ingestor;
+mod package;
+mod resolver;
+mod run;
+pub(crate) mod sha256;
+mod splitter;
+mod validation;
+
+pub use bundle::{
+    ContentManifest, ContentManifestEntry, EvaluationBundle, ExampleStratum, HeldOutUnitKind,
+    LockedCustodyRecord, SplitProof,
+};
+pub use canonical::EvaluationArtifactDigests;
+pub use cleanup::{CleanupObject, CleanupRecord};
+pub use fixture::{DevelopmentFixture, GenerationProvenance};
+pub use ingestor::AuthorizedDatasetIngestor;
+pub use package::{
+    MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES, PackageAnnotationRecord,
+    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageManifest,
+    PackageSubmission, PackageSummary, validate_annotations_and_companion,
+};
+pub use resolver::{
+    AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,
+    InMemoryAuthorizedContentResolver, ResolvedContent, StoredContentFile, StoredExampleContent,
+    is_safe_package_path,
+};
+pub use run::{EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus};
+pub use splitter::{
+    CalibrationPart, DeterministicGroupedSplitter, ForcedConstraints, GroupedSplitPlan,
+};
+
 /// Authorization scope for ingesting labeled examples (REQ-006, REQ-046).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestionAuthorization {
@@ -55,18 +90,35 @@ pub enum HardNegativeClass {
 
 /// Independent leakage unit that must not cross dataset splits (REQ-030).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum LeakageUnitKind { Author, CopyingCluster, NearDuplicateCluster, SharedSourceTemplate }
+pub enum LeakageUnitKind {
+    Author,
+    CopyingCluster,
+    NearDuplicateCluster,
+    SharedSourceTemplate,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct LeakageUnit { pub kind: LeakageUnitKind, pub id: String }
+pub struct LeakageUnit {
+    pub kind: LeakageUnitKind,
+    pub id: String,
+}
 
 /// Side of an unordered pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Side { Left, Right }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    Left,
+    Right,
+}
 
 /// Raw-byte span cited by a human label adjudication (REQ-027, REQ-038).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SupportingSpan { pub side: Side, pub file_id: String, pub content_sha256: String, pub start_byte: u64, pub end_byte: u64 }
+pub struct SupportingSpan {
+    pub side: Side,
+    pub file_id: String,
+    pub content_sha256: String,
+    pub start_byte: u64,
+    pub end_byte: u64,
+}
 
 /// Human adjudication provenance for a label (REQ-027).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,15 +150,26 @@ pub struct LabeledExample {
 
 /// Batch submitted to an authorized ingestor (REQ-006, REQ-027, REQ-029).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IngestionBatch { pub ontology_version: String, pub examples: Vec<LabeledExample> }
+pub struct IngestionBatch {
+    pub ontology_version: String,
+    pub examples: Vec<LabeledExample>,
+}
 
 /// Validated dataset accepted within the authorization scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IngestedDataset { pub authorization: IngestionAuthorization, pub ontology_version: String, pub examples: Vec<LabeledExample> }
+pub struct IngestedDataset {
+    pub authorization: IngestionAuthorization,
+    pub ontology_version: String,
+    pub examples: Vec<LabeledExample>,
+}
 
 /// Dataset split names (REQ-030, REQ-031).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Split { Train, Calibration, Test }
+pub enum Split {
+    Train,
+    Calibration,
+    Test,
+}
 
 impl Split {
     pub const fn as_str(self) -> &'static str {
@@ -120,7 +183,10 @@ impl Split {
 
 /// Versioned split configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SplitPolicy { pub policy_version: String, pub seed: String }
+pub struct SplitPolicy {
+    pub policy_version: String,
+    pub seed: String,
+}
 
 /// Six-field exchange example (`DatasetSplitExample`), no extra fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,7 +201,9 @@ pub struct SplitExample {
 
 /// `DatasetSplitExchange` payload: contract `examples` array only.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DatasetSplitExchange { pub examples: Vec<SplitExample> }
+pub struct DatasetSplitExchange {
+    pub examples: Vec<SplitExample>,
+}
 
 /// Companion per-example metadata kept outside the six-field exchange record.
 /// Map values are keyed by `example_id` (REQ-027, REQ-028, REQ-031).
@@ -164,7 +232,11 @@ impl DatasetSplitResult {
 
 /// Typed interface error carrying reason codes only, never raw content.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DatasetError { Unauthorized, InvalidInput(&'static str), SplitLeakage }
+pub enum DatasetError {
+    Unauthorized,
+    InvalidInput(&'static str),
+    SplitLeakage,
+}
 
 /// Authorized ingestion port.
 pub trait AuthorizedIngestor {

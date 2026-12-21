@@ -1,0 +1,3 @@
+Synthetic short reflection (generated fixture content).
+
+A library card is a small promise: return the book, keep it dry, and tell the desk if a page is loose.

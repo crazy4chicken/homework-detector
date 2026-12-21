@@ -1,0 +1,178 @@
+{
+  "syn2-ex-001": {
+    "modality": "text",
+    "language": "en",
+    "length_regime": "long",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "field_report"
+  },
+  "syn2-ex-002": {
+    "modality": "text",
+    "language": "en",
+    "length_regime": "short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "reflection"
+  },
+  "syn2-ex-003": {
+    "modality": "code",
+    "language": "en",
+    "length_regime": "long",
+    "cohort_size_regime": "large",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "syn2-ex-004": {
+    "modality": "text",
+    "language": "es",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "essay"
+  },
+  "syn2-ex-005": {
+    "modality": "mixed",
+    "language": "en",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "lab_report"
+  },
+  "syn2-ex-006": {
+    "modality": "mixed",
+    "language": "en",
+    "length_regime": "medium",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "lab_notebook"
+  },
+  "syn2-ex-007": {
+    "modality": "code",
+    "language": "en",
+    "length_regime": "very_short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "syn2-ex-008": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "essay"
+  },
+  "syn2-ex-009": {
+    "modality": "text",
+    "language": "es",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "essay"
+  },
+  "syn2-ex-010": {
+    "modality": "mixed",
+    "language": "en",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "analysis_report"
+  },
+  "syn2-ex-011": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "small_group",
+    "assignment_family": "group_report"
+  },
+  "syn2-ex-012": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "small_group",
+    "assignment_family": "programming"
+  },
+  "syn2-ex-013": {
+    "modality": "text",
+    "language": "en",
+    "length_regime": "very_short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "syn2-ex-014": {
+    "modality": "code",
+    "language": "en",
+    "length_regime": "very_short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "syn2-ex-015": {
+    "modality": "text",
+    "language": "es",
+    "length_regime": "short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "syn2-ex-016": {
+    "modality": "text",
+    "language": "ja",
+    "length_regime": "short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "syn2-ex-017": {
+    "modality": "text",
+    "language": "en",
+    "length_regime": "short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "syn2-ex-018": {
+    "modality": "code",
+    "language": "en",
+    "length_regime": "short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "syn2-ex-019": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "syn2-ex-020": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "medium",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "syn2-ex-021": {
+    "modality": "text",
+    "language": "en",
+    "length_regime": "short",
+    "cohort_size_regime": "small",
+    "group_size_regime": "pair",
+    "assignment_family": "reflection"
+  },
+  "syn2-ex-022": {
+    "modality": "text",
+    "language": "en",
+    "length_regime": "short",
+    "cohort_size_regime": "medium",
+    "group_size_regime": "pair",
+    "assignment_family": "lab_report"
+  }
+}

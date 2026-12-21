@@ -1,0 +1,8 @@
+Synthetic report Z2 (generated fixture content).
+
+My team recorded the height of a bouncing ball after each of six drops from the same bench.
+
+[STANDARD SYNTHETIC REPORT FOOTER - shared boilerplate]
+Prepared for the synthetic course assignment.
+All observations are recorded in SI units unless stated otherwise.
+This footer is provided to every submission as standard formatting.
