@@ -52,8 +52,6 @@ export default defineConfig({
     nav: [
       { text: '首页', link: '/' },
       { text: '概览', link: '/guide/overview' },
-      { text: '核心概念', link: '/guide/overview#core-concepts' },
-      { text: '责任使用与限制', link: '/guide/responsible-use' },
       { text: '公开 API 参考', link: '/api/' },
     ],
     sidebar: [
@@ -62,6 +60,7 @@ export default defineConfig({
         items: [
           { text: '概览', link: '/guide/overview' },
           { text: '核心概念', link: '/guide/overview#core-concepts' },
+          { text: '技术概览', link: '/guide/technical-overview' },
           { text: '责任使用与限制', link: '/guide/responsible-use' },
         ],
       },
