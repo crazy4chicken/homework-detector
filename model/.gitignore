@@ -1,0 +1,76 @@
+# model/ local ignore rules (patterns are relative to this directory)
+# Keep this project self-contained and independent of the repository-root .gitignore.
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+
+# Test and coverage output
+.coverage
+.coverage.*
+coverage.xml
+lcov.info
+htmlcov/
+test-results/
+
+# Local build output
+build/
+dist/
+out/
+
+# Generated/local report output (committed artifacts/fixtures stay tracked)
+reports/
+
+# Local data, optional downloaded model weights, logs, and secrets
+data/
+private-data/
+private_data/
+*.log
+*.log.*
+*.tmp
+*.swp
+*.swo
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.h5
+*.hdf5
+*.joblib
+*.pkl
+*.pickle
+*.model
+*.bin
+*.gguf
+*.ggml
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.lnk
+.idea/
+.vscode/
+*.iml
