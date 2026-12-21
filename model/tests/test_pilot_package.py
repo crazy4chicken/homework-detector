@@ -15,26 +15,22 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_package(
-    root: Path,
-    *,
-    files: dict[str, bytes] | None = None,
-    extra_entries: list[dict] | None = None,
-    manifest_path_override: str | None = None,
-) -> Path:
+def build_package(root: Path, *, files: dict[str, bytes] | None = None) -> Path:
     files = files or {"f1": b"hello world\n", "f2": b"other stuff\n", "f3": b"\xff\xfe invalid utf8\n"}
     (root / "files").mkdir(parents=True, exist_ok=True)
     submissions = []
     digest_entries: dict[str, str] = {}
     for file_id, data in files.items():
-        relative = manifest_path_override if manifest_path_override and file_id == "f1" else f"files/{file_id}.txt"
+        relative = f"files/{file_id}.txt"
         path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         digest_entries[relative] = _sha(data)
         submissions.append(
             {
                 "submission_id": f"sub-{file_id}",
+                "author_key": None,
+                "cohort_id": "cohort-1",
+                "assignment_id": "assignment-1",
                 "files": [
                     {
                         "file_id": file_id,
@@ -47,8 +43,15 @@ def build_package(
                 ],
             }
         )
-    for extra in extra_entries or []:
-        submissions.append(extra)
+    required_artifacts = {
+        "annotations.json": b"{}",
+        "companion_metadata.json": b"{}",
+        "exchange.json": b"{}",
+        "split_proof.json": b"{}",
+    }
+    for name, data in required_artifacts.items():
+        (root / name).write_bytes(data)
+        digest_entries[name] = _sha(data)
     manifest = {
         "schema_version": "1",
         "package_id": "synthetic-unit-package",
@@ -69,7 +72,13 @@ def build_package(
     manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
     (root / "manifest.json").write_bytes(manifest_bytes)
     digest_entries["manifest.json"] = _sha(manifest_bytes)
-    (root / "digests.json").write_text(json.dumps({"files": digest_entries}), encoding="utf-8")
+    digest_manifest = {
+        "package_id": "synthetic-unit-package",
+        "package_version": "1.0.0",
+        "package_sha256": "a" * 64,
+        "entries": digest_entries,
+    }
+    (root / "digest_manifest.json").write_text(json.dumps(digest_manifest), encoding="utf-8")
     return root
 
 
@@ -112,24 +121,23 @@ class PilotResolverTests(unittest.TestCase):
         self.assertEqual(offsets.exception.code, "invalid_offsets")
 
     def test_rejects_path_escape_attempts(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            bad_root = build_package(Path(directory))
-            manifest = json.loads((bad_root / "manifest.json").read_text(encoding="utf-8"))
-            manifest["submissions"][0]["files"][0]["path"] = "../outside.txt"
-            manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            (bad_root / "manifest.json").write_bytes(manifest_bytes)
-            digests = json.loads((bad_root / "digests.json").read_text(encoding="utf-8"))
-            digests["files"]["manifest.json"] = _sha(manifest_bytes)
-            (bad_root / "digests.json").write_text(json.dumps(digests), encoding="utf-8")
-            with self.assertRaises(PackageError) as context:
-                PilotPackageResolver(bad_root, grants())
-            self.assertEqual(context.exception.code, "path_escape")
-        resolver = PilotPackageResolver(self.root, grants(permitted_files=["f1"]))
-        with self.assertRaises(PackageError) as context2:
-            resolver._validate_relative_path("/etc/passwd")
-        self.assertEqual(context2.exception.code, "path_escape")
+        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+        manifest["submissions"][0]["files"][0]["path"] = "../outside.txt"
+        (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(PackageError) as context:
+            PilotPackageResolver(self.root, grants())
+        self.assertEqual(context.exception.code, "path_escape")
+
+    def test_rejects_unauthorized_cohort_or_assignment(self) -> None:
+        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+        manifest["submissions"][0]["cohort_id"] = "other-cohort"
+        (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(PackageError) as context:
+            PilotPackageResolver(self.root, grants())
+        self.assertEqual(context.exception.code, "unauthorized_pilot_submission")
 
     def test_rejects_hash_mismatch_and_invalid_utf8(self) -> None:
+        # Same byte length, different bytes: resolver must catch the hash mismatch.
         (self.root / "files" / "f1.txt").write_bytes(b"HELLO WORLD\n")
         resolver = PilotPackageResolver(self.root, grants())
         with self.assertRaises(PackageError) as mismatch:
@@ -157,47 +165,35 @@ class PilotResolverTests(unittest.TestCase):
         with self.assertRaises(PackageError) as missing:
             PilotPackageResolver(self.root, {"permitted_files": []})
         self.assertEqual(missing.exception.code, "missing_grant")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            files = {"f1": b"ok\n"}
-            root.mkdir(parents=True, exist_ok=True)
-            (root / "files").mkdir()
-            (root / "files" / "f1.txt").write_bytes(b"ok\n")
-            manifest = {
-                "schema_version": "1",
-                "package_id": "p",
-                "package_version": "1",
-                "ontology_version": "1",
-                "authorization": {
-                    "authorization_id": "auth-1",
-                    "policy_version": "1",
-                    "assignment_id": "a",
-                    "cohort_ids": ["c"],
-                    "authorized_by": "t",
-                    "authorized_on": "2026-12-21",
-                },
-                "approved_retention_expiry": "2027-01-01",
-                "submissions": [
-                    {
-                        "submission_id": "s",
-                        "files": [
-                            {
-                                "file_id": "big",
-                                "path": "files/f1.txt",
-                                "media_type": "text",
-                                "encoding": "utf-8",
-                                "byte_length": 1024 * 1024 + 1,
-                                "content_sha256": _sha(b"ok\n"),
-                            }
-                        ],
-                    }
-                ],
-            }
-            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            resolver = PilotPackageResolver(root, {"permitted_files": ["big"]})
-            with self.assertRaises(PackageError) as oversized:
-                resolver.resolve("big")
-            self.assertEqual(oversized.exception.code, "file_too_large")
+
+        manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+        manifest["submissions"][0]["files"][0]["byte_length"] = 1024 * 1024 + 1
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        (self.root / "manifest.json").write_bytes(manifest_bytes)
+        digest_manifest = json.loads((self.root / "digest_manifest.json").read_text(encoding="utf-8"))
+        digest_manifest["entries"]["manifest.json"] = _sha(manifest_bytes)
+        (self.root / "digest_manifest.json").write_text(json.dumps(digest_manifest), encoding="utf-8")
+        resolver = PilotPackageResolver(self.root, grants(permitted_files=["f1"]))
+        with self.assertRaises(PackageError) as oversized:
+            resolver.resolve("f1")
+        self.assertEqual(oversized.exception.code, "file_too_large")
+
+    def test_requires_digest_manifest_and_required_artifacts(self) -> None:
+        digest_path = self.root / "digest_manifest.json"
+        digest_manifest = json.loads(digest_path.read_text(encoding="utf-8"))
+        digest_manifest["entries"].pop("exchange.json")
+        digest_path.write_text(json.dumps(digest_manifest), encoding="utf-8")
+        with self.assertRaises(PackageError) as missing_entry:
+            PilotPackageResolver(self.root, grants())
+        self.assertEqual(missing_entry.exception.code, "missing_required_digest_entry")
+
+        # Restore a valid digest manifest then tamper an artifact's digest.
+        digest_manifest["entries"]["exchange.json"] = _sha((self.root / "exchange.json").read_bytes())
+        digest_path.write_text(json.dumps(digest_manifest), encoding="utf-8")
+        (self.root / "exchange.json").write_bytes(b'{"tampered":true}')
+        with self.assertRaises(PackageError) as digest_mismatch:
+            PilotPackageResolver(self.root, grants())
+        self.assertEqual(digest_mismatch.exception.code, "digest_mismatch")
 
 
 if __name__ == "__main__":

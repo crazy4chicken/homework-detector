@@ -61,6 +61,7 @@ from .features import FEATURE_NAMES, extract_pair_features
 from .pilot_package import PilotPackageResolver
 from .scoring import LinearScorer, ScoringArtifact
 from .selection import compare_candidates
+from .smoke import chunk_scalars, run_encoder_smoke
 from .training import LinearTrainer, Trainer, TrainingConfig
 
 __all__ = [
@@ -118,6 +119,8 @@ __all__ = [
     "ablation_config_name",
     "compare_candidates",
     "cosine_similarity",
+    "chunk_scalars",
+    "run_encoder_smoke",
     "extract_pair_features",
     "fit_calibrator",
     "load_encoder",

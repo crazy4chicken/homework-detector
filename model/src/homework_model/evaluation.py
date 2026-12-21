@@ -160,6 +160,7 @@ class EvaluationContext:
     split_proof: Mapping[str, Any] = field(default_factory=dict)
     assignments: Mapping[str, str] = field(default_factory=dict)
     canonical_pair_ids: Mapping[str, str] = field(default_factory=dict)
+    target_precision_available_on_calibration: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +185,7 @@ class EvaluationReport:
     compute_cost: Mapping[str, Any]
     provenance: Mapping[str, str]
     exclusions: Mapping[str, int]
+    precision_target: Mapping[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
         return to_jsonable(self)
@@ -825,6 +827,56 @@ class ModelEvaluator:
         config = self._config
 
         metrics = _primary_metrics(rows, config)
+        precision_available = self._context.target_precision_available_on_calibration
+        if precision_available is False:
+            previous = metrics["recall_at_fixed_precision"]
+            metrics["recall_at_fixed_precision"] = MetricEstimate(
+                value=None,
+                ci_low=None,
+                ci_high=None,
+                n=previous.n,
+                status="unavailable_on_calibration",
+                bootstrap_draws=0,
+                valid_draws=0,
+            )
+        recall_target = metrics["recall_at_fixed_precision"]
+        fallback_to = [
+            "average_precision",
+            "precision_at_k_per_assignment",
+            "recall_at_k_per_assignment",
+        ]
+        if precision_available is False:
+            precision_target = {
+                "target_precision": config.fixed_precision,
+                "recall_at_target_precision": None,
+                "status": "unavailable_on_calibration",
+                "fallback_to": fallback_to,
+                "fallback_output": "ordinal_uncalibrated_only",
+            }
+        elif recall_target.value is not None:
+            precision_target = {
+                "target_precision": config.fixed_precision,
+                "recall_at_target_precision": recall_target.value,
+                "status": "met",
+                "fallback_to": [],
+                "fallback_output": None,
+            }
+        elif precision_available is True:
+            precision_target = {
+                "target_precision": config.fixed_precision,
+                "recall_at_target_precision": None,
+                "status": "target_unmet",
+                "fallback_to": [],
+                "fallback_output": None,
+            }
+        else:
+            precision_target = {
+                "target_precision": config.fixed_precision,
+                "recall_at_target_precision": None,
+                "status": "unavailable",
+                "fallback_to": fallback_to,
+                "fallback_output": None,
+            }
 
         slice_values: dict[str, set[str]] = {}
         for example in eligible_examples:
@@ -930,4 +982,5 @@ class ModelEvaluator:
             compute_cost=compute_cost,
             provenance=provenance,
             exclusions=exclusions,
+            precision_target=precision_target,
         )
