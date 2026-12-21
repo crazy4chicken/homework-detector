@@ -21,7 +21,7 @@ function readOpenApiStdout(): string {
 
   const result = spawnSync(
     'cargo',
-    ['run', '--quiet', '--manifest-path', manifestPath, '--bin', 'export-openapi'],
+    ['run', '--locked', '--quiet', '--manifest-path', manifestPath, '--bin', 'export-openapi'],
     {
       cwd: path.dirname(path.dirname(manifestPath)),
       encoding: 'utf8',
@@ -39,7 +39,7 @@ function readOpenApiStdout(): string {
     const detail = stderr.length > 0 ? `\n${stderr}` : ''
     const status = result.status === null ? `signal ${result.signal ?? 'unknown'}` : `status ${result.status}`
     throw new Error(
-      `OpenAPI export failed: cargo run --quiet --manifest-path ../server/Cargo.toml --bin export-openapi exited with ${status}${detail}`,
+      `OpenAPI export failed: cargo run --locked --quiet --manifest-path ../server/Cargo.toml --bin export-openapi exited with ${status}${detail}`,
     )
   }
 

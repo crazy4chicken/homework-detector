@@ -1,0 +1,95 @@
+name: Docs
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: read
+
+jobs:
+  build:
+    name: Build docs
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure GitHub Pages metadata
+        id: pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        with:
+          enablement: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.29.0
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal
+
+      - name: Install docs dependencies
+        run: pnpm --dir docs install --frozen-lockfile
+
+      - name: Build docs
+        env:
+          BASE_PATH: ${{ github.event_name == 'pull_request' && format('/{0}', github.event.repository.name) || steps.pages.outputs.base_path }}
+          RUSTUP_TOOLCHAIN: "1.99.0"
+        run: pnpm --dir docs run build --base "${BASE_PATH%/}/"
+
+      - name: Guard public output exclusions
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="docs/.vitepress/dist"
+          if [ ! -f "${dist}/index.html" ]; then
+            echo "::error::docs build output is missing ${dist}/index.html"
+            exit 1
+          fi
+          excluded="$(find "${dist}" \( -name '*.spec.md' -o -name '*.task.md' -o -name '*.spec.html' -o -name '*.task.html' -o -name 'AGENTS.md' -o -name 'AGENTS.html' -o -name 'openapi.json' -o -name 'openapi.yaml' -o -name 'openapi.yml' -o -name '.gitignore' -o -name '.omp' -o -name '.orca' \) -print)"
+          if [ -n "${excluded}" ]; then
+            echo "::error::excluded governance/spec/task files found in public site output:"
+            printf '%s\n' "${excluded}"
+            exit 1
+          fi
+
+      - name: Upload GitHub Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: docs/.vitepress/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -6,7 +6,7 @@ Operating rules for this repository. The product detects copying risk in text an
 
 - `architecture.spec.md` owns cross-cutting requirements only: goal and proof boundary, global flow, privacy/security, reproducibility, project placement, implementation scope, and typed component boundaries. It contains the ownership index.
 - Each subproject owns its requirements in `<dir>/<dir>.spec.md` paired with `<dir>/<dir>.task.md`: `core/`, `model/`, `datasets/`, `server/`, `web/`, `docs/`. A requirement is normative in the document that owns it per the root ownership index.
-- Requirements carry stable `REQ-NNN` IDs and explicit acceptance criteria. IDs are permanent: never renumber or reuse them; supersede in place and note the replacement.
+- Requirements carry stable `REQ-NNN` IDs and explicit acceptance criteria. IDs are permanent: never renumber or reuse them; supersede in place and note the replacement. Former `REQ-069` is reserved and must not be reused.
 - Do not duplicate requirements between root and local specs. The spec mandates stacks and boundaries only where a requirement fixes them; do not prescribe extra packages, versions, or unrelated technology, and keep unspecified choices free. No commands are invented here: use only runtimes, package managers, and commands the repository already configures or documents.
 
 ## Paired task files
@@ -28,13 +28,20 @@ Operating rules for this repository. The product detects copying risk in text an
 ## File placement and stacks (REQ-053, REQ-055, and local specs)
 
 - Every project or component, including documentation sites, must live in its own dedicated subdirectory below the repository root. Do not put application or library code, scripts, tests, project manifests, lockfiles, project config, site content, or build output directly in the root; keep project-specific files in their owning subtree.
-- Repository governance and repo-wide metadata (`AGENTS.md`, `architecture.spec.md`, `architecture.task.md`, `.gitignore`) and local tool metadata (`.orca/`) are allowed at the root; never place project payload in metadata.
+- Repository governance and repo-wide metadata (`AGENTS.md`, `architecture.spec.md`, `architecture.task.md`, `.gitignore`), root CI workflow metadata (`.github/workflows/`, workflow definitions only), and local tool metadata (`.orca/`) are allowed at the root; never place project payload in metadata.
 - Required stacks and paths (paths relative to the repo root; each is a dedicated subproject; details in each owning local spec):
   - `core/`, `datasets/`, `server/` — Rust subprojects: main detection engine, dataset preparation, and backend (REQ-055 in root; typed domain boundaries in REQ-060).
   - `model/` — Python only, model definition/training/inference/evaluation; a native `uv` project using `uv_build`, committed `uv.lock`, project-local `.venv`, and `uv sync`/`uv run` with no alternative package managers (REQ-054 in [model/model.spec.md](model/model.spec.md)); model work must be independently debuggable and testable with `uv` without building Rust first.
   - `web/` — only a blank Vite + React + TypeScript page; no Vue, no API client, no requests, no content (REQ-056 and optional explicit type generation from server stdout only, REQ-059, in [web/web.spec.md](web/web.spec.md)); this blank-page scaffold remains mandatory until a separately approved M5 web activation.
   - `docs/` — standalone VitePress site; Vue allowed only internally within docs (REQ-057 in [docs/docs.spec.md](docs/docs.spec.md)).
 - Before creating any file, check its destination path against the owning spec and the owning subtree; do not create unnecessary new directories.
+
+## CI pinning (.github/workflows)
+
+- GitHub Actions workflow definitions live only under `.github/workflows/` as root repository metadata; no project payload or build output belongs there. CI-only changes live in workflows and need no spec or task update unless product behavior or contracts change.
+- Every external GitHub Action MUST be pinned to a full immutable 40-hex commit SHA with an inline comment naming the exact upstream release version; mutable tags, branches, and shortened SHAs are prohibited.
+- Node, pnpm, and Rust toolchains MUST be pinned to exact versions (never ranges or `latest`) with installer checksum/integrity verification; dependency installs MUST use frozen lockfiles (`pnpm --frozen-lockfile`, `cargo --locked`, `uv --locked`).
+- Workflows MUST use least-privilege permissions and MUST NOT persist generated contracts or auto-enable remote settings.
 
 ## Service contract and component boundaries (REQ-058, REQ-059, REQ-060)
 
