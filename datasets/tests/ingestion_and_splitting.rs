@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use homework_datasets::{
     Adjudication, AuthorizedDatasetIngestor, AuthorizedIngestor, CalibrationPart, DatasetError,
     DatasetSplitResult, DeterministicGroupedSplitter, ExampleMetadata, HardNegativeClass,
-    IngestedDataset, IngestionAuthorization, IngestionBatch, Label, LabeledExample,
-    LeakageSafeSplitter, LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy, SupportingSpan,
+    HeldOutUnitKind, IngestedDataset, IngestionAuthorization, IngestionBatch, Label,
+    LabeledExample, LeakageSafeSplitter, LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy,
+    SupportingSpan,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -952,11 +953,12 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
     let held_out = BTreeSet::from(["forced-ex-1".to_owned()]);
     let dataset = ingest_ok(examples.clone());
     let plan = DeterministicGroupedSplitter
-        .assign_splits_with_plan(
+        .assign_splits_with_plan_and_held_out_kind(
             &dataset,
             &policy("seed-forced"),
             &BTreeMap::new(),
             &held_out,
+            Some(HeldOutUnitKind::Offering),
         )
         .expect("forced constraints should remain feasible");
     let by_id = splits_by_example(&plan.result);
@@ -964,7 +966,20 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
     assert_eq!(by_id["forced-ex-1"], Split::Test);
     assert_eq!(plan.forced_constraints.synthetic_components_to_train, 1);
     assert_eq!(plan.forced_constraints.held_out_components_to_test, 1);
+    assert_eq!(plan.held_out_unit_kind, Some(HeldOutUnitKind::Offering));
     assert!(plan.actual_group_counts.values().all(|count| *count > 0));
+    let kind_without_held_out = DeterministicGroupedSplitter
+        .assign_splits_with_plan_and_held_out_kind(
+            &dataset,
+            &policy("seed-forced"),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            Some(HeldOutUnitKind::Time),
+        );
+    assert_eq!(
+        kind_without_held_out.unwrap_err(),
+        DatasetError::InvalidInput("held_out_kind_without_held_out_components")
+    );
 
     let mut conflicting_examples = examples;
     conflicting_examples[0].synthetic = true;

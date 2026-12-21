@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::validation::{is_sha256_hex, validate_ingested};
 use crate::{
-    DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, IngestedDataset,
-    LabeledExample, LeakageSafeSplitter, LeakageUnitKind, Split, SplitExample, SplitPolicy,
-    SplitProof,
+    DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, HeldOutUnitKind,
+    IngestedDataset, LabeledExample, LeakageSafeSplitter, LeakageUnitKind, Split, SplitExample,
+    SplitPolicy, SplitProof,
 };
 
 /// Calibration partition recorded outside the six-field exchange.
@@ -48,6 +48,7 @@ pub struct GroupedSplitPlan {
     pub target_example_counts: BTreeMap<Split, u64>,
     pub group_count_deviations: BTreeMap<Split, i64>,
     pub forced_constraints: ForcedConstraints,
+    pub held_out_unit_kind: Option<HeldOutUnitKind>,
     pub calibration_fit_component_ids: Vec<String>,
     pub calibration_check_component_ids: Vec<String>,
     pub calibration_fit_group_count: u64,
@@ -67,6 +68,7 @@ impl GroupedSplitPlan {
         proof.target_example_counts = self.target_example_counts.clone();
         proof.group_count_deviations = self.group_count_deviations.clone();
         proof.forced_constraints = self.forced_constraints;
+        proof.held_out_unit_kind = self.held_out_unit_kind;
         proof.calibration_fit_component_ids = self.calibration_fit_component_ids.clone();
         proof.calibration_check_component_ids = self.calibration_check_component_ids.clone();
         proof.calibration_fit_group_count = self.calibration_fit_group_count;
@@ -556,6 +558,7 @@ impl DeterministicGroupedSplitter {
                 synthetic_components_to_train: forced_train,
                 held_out_components_to_test: forced_test,
             },
+            held_out_unit_kind: None,
             calibration_fit_component_ids,
             calibration_check_component_ids,
             calibration_fit_group_count: fit_group_count,
@@ -564,6 +567,33 @@ impl DeterministicGroupedSplitter {
             calibration_check_example_count,
             blocked_or_unsupported_strata: Vec::new(),
         })
+    }
+
+    /// Split with held-out components forced to `test` and record whether the
+    /// held-out unit is time- or offering-based. A kind without any forced
+    /// held-out component is rejected.
+    pub fn assign_splits_with_plan_and_held_out_kind(
+        &self,
+        dataset: &IngestedDataset,
+        policy: &SplitPolicy,
+        content_sha256_by_example: &BTreeMap<String, String>,
+        held_out_example_ids: &BTreeSet<String>,
+        held_out_unit_kind: Option<HeldOutUnitKind>,
+    ) -> Result<GroupedSplitPlan, DatasetError> {
+        let mut plan = self.assign_splits_with_plan(
+            dataset,
+            policy,
+            content_sha256_by_example,
+            held_out_example_ids,
+        )?;
+        if held_out_unit_kind.is_some() && plan.forced_constraints.held_out_components_to_test == 0
+        {
+            return Err(DatasetError::InvalidInput(
+                "held_out_kind_without_held_out_components",
+            ));
+        }
+        plan.held_out_unit_kind = held_out_unit_kind;
+        Ok(plan)
     }
 }
 
