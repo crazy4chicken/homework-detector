@@ -1,0 +1,13 @@
+Synthetic lab report D2 (generated fixture content).
+
+[PROVIDED STARTER TEMPLATE - shared skeleton]
+Title:
+Question:
+Prediction:
+Procedure (numbered steps):
+Data table headings:
+Conclusion sentence starters:
+
+My prediction: the crushed tablet will dissolve faster in water at a higher temperature.
+My procedure: I used a stopwatch and a glass rod to stir the mixture at a steady pace.
+My conclusion: the tablet in the warmer water cleared sooner, but careful stirring may also have helped.

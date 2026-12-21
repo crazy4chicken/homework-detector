@@ -1,0 +1,97 @@
+{
+  "syn-ex-001": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-001"
+  },
+  "syn-ex-002": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-002"
+  },
+  "syn-ex-003": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-003"
+  },
+  "syn-ex-004": {
+    "hard_negative_class": "StarterFileOrTemplate",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-004"
+  },
+  "syn-ex-005": {
+    "hard_negative_class": "StarterFileOrTemplate",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-005"
+  },
+  "syn-ex-006": {
+    "hard_negative_class": "CommonLibraryOrBoilerplate",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-006"
+  },
+  "syn-ex-007": {
+    "hard_negative_class": "CommonLibraryOrBoilerplate",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-007"
+  },
+  "syn-ex-008": {
+    "hard_negative_class": "CitedOrLicensedMaterial",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-008"
+  },
+  "syn-ex-009": {
+    "hard_negative_class": "CitedOrLicensedMaterial",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-009"
+  },
+  "syn-ex-010": {
+    "hard_negative_class": "PriorYearAuthorizedReuse",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-010"
+  },
+  "syn-ex-011": {
+    "hard_negative_class": "PriorYearAuthorizedReuse",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-011"
+  },
+  "syn-ex-012": {
+    "hard_negative_class": "GeneratedCode",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-012"
+  },
+  "syn-ex-013": {
+    "hard_negative_class": "PermittedGroupWork",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-013"
+  },
+  "syn-ex-014": {
+    "hard_negative_class": "PermittedGroupWork",
+    "synthetic": true,
+    "adjudication_id": "syn-adj-014"
+  },
+  "syn-ex-015": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-015"
+  },
+  "syn-ex-016": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-016"
+  },
+  "syn-ex-017": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-017"
+  },
+  "syn-ex-018": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-018"
+  },
+  "syn-ex-019": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn-adj-019"
+  }
+}

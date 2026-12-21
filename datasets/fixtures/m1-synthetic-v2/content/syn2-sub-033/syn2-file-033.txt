@@ -1,0 +1,3 @@
+Synthetic short observation U1 (generated fixture content).
+
+The result was within the expected range. I therefore repeated the measurement once to check the instrument reading.

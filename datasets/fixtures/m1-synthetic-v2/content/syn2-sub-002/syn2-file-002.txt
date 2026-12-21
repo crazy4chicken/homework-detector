@@ -1,0 +1,9 @@
+Synthetic long-form essay T2 (generated fixture content).
+
+Fieldwork at a small harbour begins with careful listening. Before I joined the survey, I spent an hour on the upper deck recording the sounds around the depot: the bell at the gangway, the rattle of a trolley, and the low whistle that warns passengers when the ramp is raised.
+
+The second morning was colder and clearer. A retired engineer showed me how to read the painted depth marks on the pier. He said that the oldest marks were repainted every spring, but their positions had not changed in twenty years.
+
+The salt marsh behind the ferry depot floods twice each day, and the survey team mapped how water moved through its narrow channels. They placed numbered stakes along the bank, noted the direction of the current at each stake, and compared those notes with the height of the tide.
+
+These notes are meant for a class presentation. They describe a fictional place and a fictional survey; the observations were invented to give the development fixture a long passage whose shared section sits well inside both files.

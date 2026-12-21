@@ -1,0 +1,4 @@
+# The synthetic fixtures are byte-exact generated artifacts. Their manifest
+# digests and --check mode depend on LF bytes, so never let Git rewrite their
+# line endings on checkout.
+fixtures/** -text

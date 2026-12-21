@@ -1,0 +1,13 @@
+Synthetic lab report D1 (generated fixture content).
+
+[PROVIDED STARTER TEMPLATE - shared skeleton]
+Title:
+Question:
+Prediction:
+Procedure (numbered steps):
+Data table headings:
+Conclusion sentence starters:
+
+My prediction: the warm beaker will cool more slowly when wrapped in the provided cloth.
+My procedure: I measured the temperature every minute for eight minutes and wrote each reading in the data table.
+My conclusion: the cloth slowed cooling during the first four minutes, but the difference became small afterwards.

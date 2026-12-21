@@ -1,0 +1,9 @@
+Synthetic report F1 (generated fixture content).
+
+[STANDARD COURSE REPORT BOILERPLATE - shared across the cohort]
+Units: all measurements are reported in SI units to two decimal places.
+Uncertainty: an estimate is given when the instrument scale is readable.
+Rounding: intermediate values are rounded only in the final table.
+Academic integrity: all outside sources are listed in the reference section.
+
+Our water-sample trial recorded a mean clarity of 7.40 metres using the supplied Secchi disc at the north dock.

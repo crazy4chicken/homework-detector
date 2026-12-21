@@ -1,0 +1,435 @@
+use std::collections::BTreeMap;
+
+use homework_datasets::{
+    CalibrationPart, DatasetError, DatasetSplitExchange, ExampleStratum, IngestionAuthorization,
+    Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
+    PackageDigestManifest, PackageFileReference, PackageManifest, PackageSubmission, Side, Split,
+    SplitExample, SupportingSpan, validate_annotations_and_companion,
+};
+
+const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const SHA_HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+const SHA_NON_UTF8: &str = "b3d510ef04275ca8e698e5b3cbb0ece3949ef9252f0cdc839e9ee347409a2209";
+
+fn authorization() -> IngestionAuthorization {
+    IngestionAuthorization {
+        authorization_id: "package-auth-1".to_owned(),
+        policy_version: "authorization-policy/1".to_owned(),
+        assignment_id: "assignment-1".to_owned(),
+        cohort_ids: vec!["cohort-a".to_owned()],
+        cross_cohort_authorized: false,
+        authorized_by: "fixture-authorizer".to_owned(),
+        authorized_on: "2026-12-21".to_owned(),
+    }
+}
+
+fn file_reference() -> PackageFileReference {
+    PackageFileReference {
+        file_id: "file-1".to_owned(),
+        path: "content/sample.txt".to_owned(),
+        media_type: "text".to_owned(),
+        encoding: "utf-8".to_owned(),
+        byte_length: 3,
+        content_sha256: SHA_ABC.to_owned(),
+    }
+}
+
+fn valid_manifest() -> PackageManifest {
+    PackageManifest {
+        package_id: "package-fixture-1".to_owned(),
+        package_version: "1.0.0".to_owned(),
+        schema_version: "datasets-package/1".to_owned(),
+        ontology_version: "homework-ontology/1".to_owned(),
+        authorization: authorization(),
+        approved_retention_expiry: "2027-01-01".to_owned(),
+        submissions: vec![PackageSubmission {
+            submission_id: "submission-1".to_owned(),
+            author_key: Some("author-key-1".to_owned()),
+            cohort_id: "cohort-a".to_owned(),
+            assignment_id: "assignment-1".to_owned(),
+            files: vec![file_reference()],
+        }],
+    }
+}
+
+#[test]
+fn valid_manifest_and_contents_pass_standalone_validation() {
+    let manifest = valid_manifest();
+    let summary = manifest.validate().expect("valid package manifest");
+    assert_eq!(summary.submission_count, 1);
+    assert_eq!(summary.file_count, 1);
+    assert_eq!(summary.total_decoded_bytes, 3);
+    assert!(summary.oversized_file_ids.is_empty());
+    assert_eq!(
+        manifest.submissions[0].files[0].validate_bytes(b"abc"),
+        Ok(())
+    );
+
+    let contents = BTreeMap::from([("content/sample.txt".to_owned(), b"abc".to_vec())]);
+    assert_eq!(manifest.validate_contents(&contents), Ok(summary));
+}
+
+#[test]
+fn manifest_requires_retention_expiry_and_authorization_scope() {
+    let mut no_retention = valid_manifest();
+    no_retention.approved_retention_expiry.clear();
+    assert_eq!(
+        no_retention.validate().unwrap_err(),
+        DatasetError::InvalidInput("missing_approved_retention_expiry")
+    );
+
+    let mut wrong_cohort = valid_manifest();
+    wrong_cohort.submissions[0].cohort_id = "cohort-b".to_owned();
+    assert_eq!(
+        wrong_cohort.validate().unwrap_err(),
+        DatasetError::Unauthorized
+    );
+
+    let mut wrong_assignment = valid_manifest();
+    wrong_assignment.submissions[0].assignment_id = "assignment-2".to_owned();
+    assert_eq!(
+        wrong_assignment.validate().unwrap_err(),
+        DatasetError::Unauthorized
+    );
+
+    let mut duplicate_file = valid_manifest();
+    let mut second = file_reference();
+    second.path = "content/second.txt".to_owned();
+    duplicate_file.submissions[0].files.push(second);
+    assert_eq!(
+        duplicate_file.validate().unwrap_err(),
+        DatasetError::InvalidInput("duplicate_file_id")
+    );
+}
+
+#[test]
+fn manifest_rejects_unsafe_paths_encoding_media_and_uppercase_hash() {
+    for path in ["../escape.txt", "/absolute.txt", "a\\b.txt", "a//b.txt"] {
+        let mut manifest = valid_manifest();
+        manifest.submissions[0].files[0].path = path.to_owned();
+        assert_eq!(
+            manifest.validate().unwrap_err(),
+            DatasetError::InvalidInput("unsafe_package_path"),
+            "{path}"
+        );
+    }
+    let mut wrong_media = valid_manifest();
+    wrong_media.submissions[0].files[0].media_type = "pdf".to_owned();
+    assert_eq!(
+        wrong_media.validate().unwrap_err(),
+        DatasetError::InvalidInput("invalid_media_type")
+    );
+    let mut wrong_encoding = valid_manifest();
+    wrong_encoding.submissions[0].files[0].encoding = "latin-1".to_owned();
+    assert_eq!(
+        wrong_encoding.validate().unwrap_err(),
+        DatasetError::InvalidInput("invalid_encoding")
+    );
+    let mut uppercase_hash = valid_manifest();
+    uppercase_hash.submissions[0].files[0].content_sha256 = SHA_ABC.to_uppercase();
+    assert_eq!(
+        uppercase_hash.validate().unwrap_err(),
+        DatasetError::InvalidInput("invalid_content_sha256")
+    );
+}
+
+#[test]
+fn content_validation_checks_length_utf8_and_hash() {
+    let file = file_reference();
+    assert_eq!(
+        file.validate_bytes(b"abcd").unwrap_err(),
+        DatasetError::InvalidInput("byte_length_mismatch")
+    );
+    let non_utf8 = PackageFileReference {
+        file_id: "binary-file".to_owned(),
+        path: "content/binary.txt".to_owned(),
+        media_type: "text".to_owned(),
+        encoding: "utf-8".to_owned(),
+        byte_length: 2,
+        content_sha256: SHA_NON_UTF8.to_owned(),
+    };
+    assert_eq!(
+        non_utf8.validate_bytes(&[0xff, 0xfe]).unwrap_err(),
+        DatasetError::InvalidInput("non_utf8_content")
+    );
+    let mut bad_hash = file.clone();
+    bad_hash.content_sha256 = SHA_HELLO.to_owned();
+    assert_eq!(
+        bad_hash.validate_bytes(b"abc").unwrap_err(),
+        DatasetError::InvalidInput("content_hash_mismatch")
+    );
+
+    let manifest = valid_manifest();
+    let missing = BTreeMap::new();
+    assert_eq!(
+        manifest.validate_contents(&missing).unwrap_err(),
+        DatasetError::InvalidInput("missing_package_file")
+    );
+    let unexpected = BTreeMap::from([
+        ("content/sample.txt".to_owned(), b"abc".to_vec()),
+        ("content/extra.txt".to_owned(), b"abc".to_vec()),
+    ]);
+    assert_eq!(
+        manifest.validate_contents(&unexpected).unwrap_err(),
+        DatasetError::InvalidInput("unexpected_package_file")
+    );
+}
+
+#[test]
+fn manifest_enforces_submission_per_file_and_aggregate_limits() {
+    let mut too_many = valid_manifest();
+    let submission = too_many.submissions[0].clone();
+    too_many.submissions = (0..501)
+        .map(|index| {
+            let mut item = submission.clone();
+            item.submission_id = format!("submission-{index}");
+            item.files[0].file_id = format!("file-{index}");
+            item.files[0].path = format!("content/file-{index}.txt");
+            item
+        })
+        .collect();
+    assert_eq!(
+        too_many.validate().unwrap_err(),
+        DatasetError::InvalidInput("submission_limit_exceeded")
+    );
+
+    let mut oversized = valid_manifest();
+    oversized.submissions[0].files[0].byte_length = MAX_DECODED_BYTES_PER_FILE + 1;
+    let summary = oversized.validate().expect("per-file excess is isolated");
+    assert_eq!(summary.oversized_file_ids, vec!["file-1".to_owned()]);
+
+    let mut aggregate = valid_manifest();
+    let digest = "a".repeat(64);
+    aggregate.submissions[0].files = (0..33)
+        .map(|index| PackageFileReference {
+            file_id: format!("large-{index}"),
+            path: format!("content/large-{index}.txt"),
+            media_type: "text".to_owned(),
+            encoding: "utf-8".to_owned(),
+            byte_length: 1_048_576,
+            content_sha256: digest.clone(),
+        })
+        .collect();
+    assert_eq!(
+        aggregate.validate().unwrap_err(),
+        DatasetError::InvalidInput("aggregate_size_limit_exceeded")
+    );
+}
+
+fn valid_digest_manifest() -> PackageDigestManifest {
+    let mut entries = BTreeMap::new();
+    for name in PackageDigestManifest::REQUIRED_ARTIFACTS {
+        entries.insert(name.to_owned(), "b".repeat(64));
+    }
+    entries.insert("content/sample.txt".to_owned(), SHA_ABC.to_owned());
+    PackageDigestManifest {
+        package_id: "package-fixture-1".to_owned(),
+        package_version: "1.0.0".to_owned(),
+        package_sha256: "c".repeat(64),
+        entries,
+    }
+}
+
+#[test]
+fn digest_manifest_covers_required_artifacts_and_original_files() {
+    let manifest = valid_manifest();
+    let digests = valid_digest_manifest();
+    assert_eq!(digests.validate(), Ok(()));
+    assert_eq!(digests.validate_against_manifest(&manifest), Ok(()));
+    assert_eq!(digests.verify_recorded_digests(&digests.entries), Ok(()));
+
+    let mut missing_required = digests.clone();
+    missing_required.entries.remove("exchange.json");
+    assert_eq!(
+        missing_required.validate().unwrap_err(),
+        DatasetError::InvalidInput("missing_required_digest_entry")
+    );
+
+    let mut missing_file = digests.clone();
+    missing_file.entries.remove("content/sample.txt");
+    assert_eq!(
+        missing_file
+            .validate_against_manifest(&manifest)
+            .unwrap_err(),
+        DatasetError::InvalidInput("missing_file_digest_entry")
+    );
+
+    let mut mismatch = digests.clone();
+    mismatch
+        .entries
+        .insert("content/sample.txt".to_owned(), SHA_HELLO.to_owned());
+    assert_eq!(
+        mismatch
+            .verify_recorded_digests(&valid_digest_manifest().entries)
+            .unwrap_err(),
+        DatasetError::InvalidInput("digest_mismatch")
+    );
+}
+
+fn two_submission_manifest() -> PackageManifest {
+    let mut manifest = valid_manifest();
+    let mut second_file = file_reference();
+    second_file.file_id = "file-2".to_owned();
+    second_file.path = "content/sample-2.txt".to_owned();
+    manifest.submissions.push(PackageSubmission {
+        submission_id: "submission-2".to_owned(),
+        author_key: Some("author-key-2".to_owned()),
+        cohort_id: "cohort-a".to_owned(),
+        assignment_id: "assignment-1".to_owned(),
+        files: vec![second_file],
+    });
+    manifest
+}
+
+fn calibration_exchange() -> DatasetSplitExchange {
+    DatasetSplitExchange {
+        examples: vec![SplitExample {
+            example_id: "ex-1".to_owned(),
+            left_id: "submission-1".to_owned(),
+            right_id: "submission-2".to_owned(),
+            label: Label::CopyingPositive,
+            split: Split::Calibration,
+            source_group_id: "group-1".to_owned(),
+        }],
+    }
+}
+
+fn valid_companion() -> BTreeMap<String, PackageCompanionRecord> {
+    BTreeMap::from([(
+        "ex-1".to_owned(),
+        PackageCompanionRecord {
+            hard_negative_class: None,
+            synthetic: false,
+            adjudication_id: "adj-1".to_owned(),
+            stratum: ExampleStratum::default(),
+            calibration_part: Some(CalibrationPart::Fit),
+        },
+    )])
+}
+
+fn valid_annotations() -> BTreeMap<String, PackageAnnotationRecord> {
+    BTreeMap::from([(
+        "adj-1".to_owned(),
+        PackageAnnotationRecord {
+            adjudication_id: "adj-1".to_owned(),
+            left_id: "submission-1".to_owned(),
+            right_id: "submission-2".to_owned(),
+            group_id: None,
+            label: Label::CopyingPositive,
+            hard_negative_class: None,
+            adjudicator: "annotator-1".to_owned(),
+            adjudicated_on: "2026-12-21".to_owned(),
+            definition_version: "homework-ontology/1".to_owned(),
+            rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
+            supporting_spans: vec![
+                SupportingSpan {
+                    side: Side::Left,
+                    file_id: "file-1".to_owned(),
+                    content_sha256: SHA_ABC.to_owned(),
+                    start_byte: 0,
+                    end_byte: 3,
+                },
+                SupportingSpan {
+                    side: Side::Right,
+                    file_id: "file-2".to_owned(),
+                    content_sha256: SHA_ABC.to_owned(),
+                    start_byte: 0,
+                    end_byte: 3,
+                },
+            ],
+        },
+    )])
+}
+
+#[test]
+fn annotations_companion_gold_spans_and_calibration_partition_validate() {
+    let manifest = two_submission_manifest();
+    let exchange = calibration_exchange();
+    let companion = valid_companion();
+    let annotations = valid_annotations();
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &companion, &annotations),
+        Ok(())
+    );
+
+    let mut missing = valid_companion();
+    missing.get_mut("ex-1").unwrap().calibration_part = None;
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &missing, &annotations)
+            .unwrap_err(),
+        DatasetError::InvalidInput("missing_calibration_part")
+    );
+
+    let mut synthetic = valid_companion();
+    synthetic.get_mut("ex-1").unwrap().synthetic = true;
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &synthetic, &annotations)
+            .unwrap_err(),
+        DatasetError::SplitLeakage
+    );
+
+    let mut wrong_pair = valid_annotations();
+    wrong_pair.get_mut("adj-1").unwrap().left_id = "submission-x".to_owned();
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &companion, &wrong_pair)
+            .unwrap_err(),
+        DatasetError::InvalidInput("annotation_pair_mismatch")
+    );
+
+    let mut wrong_label = valid_annotations();
+    wrong_label.get_mut("adj-1").unwrap().label = Label::UnrelatedNegative;
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &companion, &wrong_label)
+            .unwrap_err(),
+        DatasetError::InvalidInput("annotation_label_mismatch")
+    );
+
+    let mut wrong_hash = valid_annotations();
+    wrong_hash.get_mut("adj-1").unwrap().supporting_spans[0].content_sha256 = SHA_HELLO.to_owned();
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &companion, &wrong_hash)
+            .unwrap_err(),
+        DatasetError::InvalidInput("gold_span_hash_mismatch")
+    );
+
+    let mut out_of_bounds = valid_annotations();
+    out_of_bounds.get_mut("adj-1").unwrap().supporting_spans[0].end_byte = 4;
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &companion, &out_of_bounds)
+            .unwrap_err(),
+        DatasetError::InvalidInput("gold_span_out_of_bounds")
+    );
+
+    let empty_annotations = BTreeMap::new();
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &companion, &empty_annotations)
+            .unwrap_err(),
+        DatasetError::InvalidInput("missing_annotation_record")
+    );
+}
+
+#[test]
+fn retention_expiry_is_validated_and_compared_without_reading_a_clock() {
+    let manifest = valid_manifest();
+    assert_eq!(manifest.retention_expired_on("2026-12-31"), Ok(false));
+    assert_eq!(manifest.validate_retention_on("2026-12-31"), Ok(()));
+    assert_eq!(manifest.retention_expired_on("2027-01-01"), Ok(true));
+    assert_eq!(
+        manifest.validate_retention_on("2027-01-01").unwrap_err(),
+        DatasetError::InvalidInput("retention_expired")
+    );
+    assert_eq!(manifest.retention_expired_on("2027-01-02"), Ok(true));
+    assert_eq!(
+        manifest.retention_expired_on("not-a-date").unwrap_err(),
+        DatasetError::InvalidInput("invalid_as_of_date")
+    );
+
+    let mut invalid = valid_manifest();
+    invalid.approved_retention_expiry = "2027-02-30".to_owned();
+    assert_eq!(
+        invalid.validate().unwrap_err(),
+        DatasetError::InvalidInput("invalid_retention_expiry")
+    );
+    invalid.approved_retention_expiry = "2028-02-29".to_owned();
+    assert!(invalid.validate().is_ok());
+}

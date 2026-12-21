@@ -1,0 +1,112 @@
+{
+  "syn2-ex-001": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-001"
+  },
+  "syn2-ex-002": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-002"
+  },
+  "syn2-ex-003": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-003"
+  },
+  "syn2-ex-004": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-004"
+  },
+  "syn2-ex-005": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-005"
+  },
+  "syn2-ex-006": {
+    "hard_negative_class": "StarterFileOrTemplate",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-006"
+  },
+  "syn2-ex-007": {
+    "hard_negative_class": "CommonLibraryOrBoilerplate",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-007"
+  },
+  "syn2-ex-008": {
+    "hard_negative_class": "CitedOrLicensedMaterial",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-008"
+  },
+  "syn2-ex-009": {
+    "hard_negative_class": "PriorYearAuthorizedReuse",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-009"
+  },
+  "syn2-ex-010": {
+    "hard_negative_class": "GeneratedCode",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-010"
+  },
+  "syn2-ex-011": {
+    "hard_negative_class": "PermittedGroupWork",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-011"
+  },
+  "syn2-ex-012": {
+    "hard_negative_class": "PermittedGroupWork",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-012"
+  },
+  "syn2-ex-013": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-013"
+  },
+  "syn2-ex-014": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-014"
+  },
+  "syn2-ex-015": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-015"
+  },
+  "syn2-ex-016": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-016"
+  },
+  "syn2-ex-017": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-017"
+  },
+  "syn2-ex-018": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-018"
+  },
+  "syn2-ex-019": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-019"
+  },
+  "syn2-ex-020": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-020"
+  },
+  "syn2-ex-021": {
+    "hard_negative_class": null,
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-021"
+  },
+  "syn2-ex-022": {
+    "hard_negative_class": "CommonLibraryOrBoilerplate",
+    "synthetic": true,
+    "adjudication_id": "syn2-adj-022"
+  }
+}

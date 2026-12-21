@@ -1,0 +1,7 @@
+Ensayo sintético J1 (muestra del año actual, contenido de fixtura).
+
+La política de reutilización de este ejemplo sintético permite usar un párrafo del archivo anterior cuando el docente lo autoriza.
+
+El párrafo reutilizado dice: "El huerto escolar puede estudiarse como un ecosistema pequeño, porque la sombra, la humedad del suelo y los insectos visitantes cambian de una esquina a otra."
+
+Para la tarea de este año añadí nuevas mediciones de temperatura del suelo tomadas antes y después del almuerzo.
