@@ -80,7 +80,7 @@ flowchart TD
 
 - 服务端：Rust Axum 框架，utoipa 注解生成 OpenAPI 3.1
 - 前端：Vite + React + TypeScript
-- 编码器：基于现有模型架构的统一向量空间实现
+- 编码器：基于现有模型架构的统一向量空间实现，训练数据来源与流程见[真实数据与模型训练](/guide/data-and-training)
 - 数据存储：内容快照使用内容地址哈希，确保不可变性
 
 ### 3.2 版本管理
