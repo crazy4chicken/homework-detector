@@ -93,7 +93,11 @@ impl<'a> Iterator for ExhaustivePairs<'a> {
 
         let left = &self.submissions[self.left];
         let right = &self.submissions[self.right];
-        let pair_id = pair_id(&self.scope_hasher, left.submission_id(), right.submission_id());
+        let pair_id = pair_id(
+            &self.scope_hasher,
+            left.submission_id(),
+            right.submission_id(),
+        );
 
         self.right += 1;
         if self.right == submission_count {
@@ -110,7 +114,7 @@ impl<'a> Iterator for ExhaustivePairs<'a> {
 }
 
 /// Hash the canonical scope prefix once before any pair is derived.
-fn scope_hash_state(scope: &DetectionScope) -> Sha256 {
+pub(crate) fn scope_hash_state(scope: &DetectionScope) -> Sha256 {
     let mut state = Sha256::new();
     update_framed(&mut state, PAIR_ID_DOMAIN_LABEL);
     update_framed(&mut state, scope.assignment_id.as_bytes());
@@ -132,7 +136,11 @@ fn scope_hash_state(scope: &DetectionScope) -> Sha256 {
 }
 
 /// Derive the unordered pair identifier by cloning the scope hash state.
-fn pair_id(scope_hasher: &Sha256, left_submission_id: &str, right_submission_id: &str) -> Id {
+pub(crate) fn pair_id(
+    scope_hasher: &Sha256,
+    left_submission_id: &str,
+    right_submission_id: &str,
+) -> Id {
     let (first, second) = if left_submission_id <= right_submission_id {
         (left_submission_id, right_submission_id)
     } else {

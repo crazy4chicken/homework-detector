@@ -3,17 +3,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ComparisonMode;
 use crate::detection::DetectionError;
 use crate::digest;
-use crate::input::{DetectionScope, Exclusion, ExclusionOwner, RunInput, VersionManifest};
+use crate::input::{
+    CandidatePolicy, CollaborationGroup, DetectionScope, Exclusion, ExclusionOwner, RunInput,
+    VersionManifest,
+};
 use crate::snapshot::{self, SnapshotFile};
 use crate::validation;
 
 /// Immutable prepared run: validated scope, verified file snapshots installed
-/// from the raw input, and the exclusion ledger.
+/// from the raw input, validated manifest policy/collaboration context, and the
+/// exclusion ledger.
 #[derive(Debug)]
 pub struct PreparedRun {
     pub(crate) scope: DetectionScope,
     pub(crate) mode: ComparisonMode,
     pub(crate) versions: VersionManifest,
+    pub(crate) candidate_policy: Option<CandidatePolicy>,
+    pub(crate) collaboration_groups: Vec<CollaborationGroup>,
     pub(crate) submissions: Vec<SnapshotSubmission>,
     pub(crate) sources: Vec<SnapshotSource>,
     pub(crate) exclusions: Vec<Exclusion>,
@@ -60,12 +66,14 @@ impl RunInput {
     /// sorted by `submission_id` for deterministic preparation. Shared-source
     /// registry metadata from the manifest is extracted into [`SnapshotSource`]
     /// entries; raw base64 content and other request data are not retained.
-    pub fn prepare(self) -> Result<PreparedRun, DetectionError> {
-        let prepared = analyze(&self, true)?;
+    pub fn prepare(mut self) -> Result<PreparedRun, DetectionError> {
+        let mut prepared = analyze(&self, true)?;
         let computed = digest::snapshot_digest(&prepared);
         if computed != prepared.versions.input_snapshot_sha256 {
             return Err(snapshot_digest_mismatch());
         }
+        prepared.candidate_policy = self.manifest.candidate_policy.take();
+        prepared.collaboration_groups = std::mem::take(&mut self.manifest.collaboration_groups);
         Ok(prepared)
     }
 }
@@ -123,6 +131,8 @@ fn analyze(
         scope,
         mode: manifest.mode,
         versions: manifest.versions.clone(),
+        candidate_policy: None,
+        collaboration_groups: Vec::new(),
         submissions,
         sources,
         exclusions,
@@ -231,6 +241,16 @@ impl PreparedRun {
 
     pub fn versions(&self) -> &VersionManifest {
         &self.versions
+    }
+
+    /// Validated candidate policy retained from the original manifest.
+    pub fn candidate_policy(&self) -> Option<&CandidatePolicy> {
+        self.candidate_policy.as_ref()
+    }
+
+    /// Validated collaboration groups retained from the original manifest.
+    pub fn collaboration_groups(&self) -> &[CollaborationGroup] {
+        &self.collaboration_groups
     }
 
     pub fn submissions(&self) -> &[SnapshotSubmission] {
