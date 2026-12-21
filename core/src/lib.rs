@@ -23,6 +23,7 @@ pub mod input;
 pub mod model;
 pub mod review;
 pub mod risk;
+pub mod views;
 
 pub use coverage::*;
 pub use detection::*;
