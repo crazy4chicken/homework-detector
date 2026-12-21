@@ -20,7 +20,7 @@ Optional semantic candidates must follow the same split, manifest, seed and labe
 
 ## 2. Phase and split isolation
 
-- No fitting, model selection, scorer/evaluator effectiveness outputs or development measurements occur before the M2 formal split lock and M0 approval. Synthetic unit outputs such as `reports/candidate-comparison.json` are explicitly structural/unit evidence and never pilot or effectiveness evidence.
+- No fitting, model selection, scorer/evaluator effectiveness outputs or development measurements occur before the M2 formal split lock and M0 approval. Synthetic unit comparison output (stdout of `compare`) is explicitly structural/unit evidence and never pilot or effectiveness evidence; it is generated on demand and not committed.
 - Once the M2 split is locked, development selection reads only `train`/development records and excludes `uncertain` and synthetic examples from fitting/selection denominators; calibration and locked `test` are never used for selection or tuning.
 - Candidate comparison never reads `calibration` or `test` records; tests use synthetic unit fixtures and assert held-out records do not affect comparison output.
 
@@ -35,11 +35,11 @@ Optional semantic candidates must follow the same split, manifest, seed and labe
 
 ```bash
 cd model
-uv run --locked python -m homework_model compare --output reports/candidate-comparison.json
+uv run --locked python -m homework_model compare
 uv run --locked python -m homework_model verify-handoff
 ```
 
-`reports/candidate-comparison.json` is a synthetic unit/structural output only. Its previous `selected_candidate` is an internal unit-test artifact metric, not a real model selection claim. `reports/development-evaluation-report.json` is likewise a synthetic structural report example.
+The `compare` stdout is a synthetic unit/structural output only. Any `selected_candidate` field is an internal unit-test artifact metric, not a real model selection claim. `report` stdout is likewise a synthetic structural report example. Both are generated on demand and not committed.
 
 ## 5. Exit evidence and limitations
 

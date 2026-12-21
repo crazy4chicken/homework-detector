@@ -44,9 +44,9 @@ uv run --locked python -m unittest discover -s tests
 其他可重复的离线命令：
 
 ```bash
-uv run --locked python -m homework_model compare --output reports/candidate-comparison.json
+uv run --locked python -m homework_model compare
 uv run --locked python -m homework_model verify-handoff
-uv run --locked python -m homework_model report --output reports/development-evaluation-report.json
+uv run --locked python -m homework_model report
 ```
 
 - `compare` 只在 `train` 划分上比较候选编码器与基线；输出仅为合成单元结构证据，不读取 `calibration`/`test`，不构成 M2 split lock 之前的开发测量或真实模型选择。
@@ -73,8 +73,6 @@ uv run --locked python -m homework_model report --output reports/development-eva
   - `calibrator.json`：Platt 校准参数、`support_records`（fit/check 正负例与独立组计数）、适用范围与质量状态
   - `manifest.json`：产物 ID、SHA-256、种子、容差、`uv.lock` 摘要、评估器版本与 `parity_python: 3.12`
 - `fixtures/development.json`：确定性合成单元夹具，含输入、同伴元数据、分层、`assignments`、`calibration_parts`、证据跨度、类型化错误期望、分数与概率期望
-- `reports/candidate-comparison.json`：合成单元夹具上的候选对比结构输出（不代表真实模型选择或效果证据）
-- `reports/development-evaluation-report.json`：合成测试划分上的完整评估报告示例（仅用于验证输出结构；合成样例会被排除）
 - `decisions/m0-model-decisions.md`：按更新后规格修订的 A 侧 M0 决策记录（待人工 M0 审批与 Lead/B 联合确认）
 - `candidate-comparison-plan.md`：修订后的候选对比计划、相位边界与限制
 - `evaluation-protocol.md`：修订后的正式评估协议与报告输入规范（内部文档，英文）
