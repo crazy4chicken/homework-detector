@@ -4,8 +4,10 @@ use crate::{Id, MediaType};
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawSimilarity {
     pub localized_match_strength: f64,
-    pub left_matched_coverage: f64,
-    pub right_matched_coverage: f64,
+    /// Matched raw-byte coverage per side; unavailable (`None`) when either
+    /// side has zero eligible raw bytes.
+    pub left_matched_coverage: Option<f64>,
+    pub right_matched_coverage: Option<f64>,
     pub spatial_distribution: f64,
     pub matched_chunk_pairs: u64,
     pub exact_match: bool,
