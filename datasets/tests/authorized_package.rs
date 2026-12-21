@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use homework_datasets::{
-    CalibrationPart, DatasetError, DatasetSplitExchange, ExampleStratum, IngestionAuthorization,
-    Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
-    PackageDigestManifest, PackageFileReference, PackageManifest, PackageSubmission, Side, Split,
-    SplitExample, SupportingSpan, validate_annotations_and_companion,
+    CalibrationPart, ConflictResolutionRecord, DatasetError, DatasetSplitExchange, ExampleStratum,
+    IngestionAuthorization, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
+    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageManifest,
+    PackageSubmission, Side, Split, SplitExample, SupportingSpan,
+    validate_annotations_and_companion,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -473,5 +474,36 @@ fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
         )
         .unwrap_err(),
         DatasetError::InvalidInput("missing_required_digest_entry")
+    );
+}
+
+#[test]
+fn conflict_resolution_preserves_prior_ids_and_names_the_resolving_record() {
+    let mut record = ConflictResolutionRecord {
+        conflict_key: "pair:submission-1|submission-2".to_owned(),
+        prior_adjudication_ids: vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()],
+        resolved_adjudication_id: "adj-new".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-2".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: "Synthetic conflict resolution fixture.".to_owned(),
+    };
+    assert_eq!(record.validate(), Ok(()));
+    record.prior_adjudication_ids.pop();
+    assert_eq!(
+        record.validate().unwrap_err(),
+        DatasetError::InvalidInput("conflict_requires_prior_records")
+    );
+    record.prior_adjudication_ids = vec!["same".to_owned(), "same".to_owned()];
+    assert_eq!(
+        record.validate().unwrap_err(),
+        DatasetError::InvalidInput("duplicate_prior_adjudication_id")
+    );
+    record.prior_adjudication_ids = vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()];
+    record.rationale.clear();
+    assert_eq!(
+        record.validate().unwrap_err(),
+        DatasetError::InvalidInput("missing_rationale")
     );
 }

@@ -522,6 +522,50 @@ pub struct PackageAnnotationRecord {
     pub supporting_spans: Vec<SupportingSpan>,
 }
 
+/// Recorded resolution of conflicting labels for one canonical unordered pair
+/// or group. Prior conflicting records stay in version history; this record
+/// names the new resolving adjudication without rewriting them in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictResolutionRecord {
+    pub conflict_key: String,
+    pub prior_adjudication_ids: Vec<String>,
+    pub resolved_adjudication_id: String,
+    pub resolved_label: Label,
+    pub resolving_adjudicator: String,
+    pub resolved_on: String,
+    pub definition_version: String,
+    pub rationale: String,
+}
+
+impl ConflictResolutionRecord {
+    pub fn validate(&self) -> Result<(), DatasetError> {
+        require_present(&self.conflict_key, "missing_conflict_key")?;
+        if self.prior_adjudication_ids.len() < 2 {
+            return Err(DatasetError::InvalidInput(
+                "conflict_requires_prior_records",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for id in &self.prior_adjudication_ids {
+            require_present(id, "empty_prior_adjudication_id")?;
+            if !seen.insert(id.as_str()) {
+                return Err(DatasetError::InvalidInput(
+                    "duplicate_prior_adjudication_id",
+                ));
+            }
+        }
+        require_present(
+            &self.resolved_adjudication_id,
+            "missing_resolved_adjudication_id",
+        )?;
+        require_present(&self.resolving_adjudicator, "missing_adjudicator")?;
+        require_present(&self.resolved_on, "missing_adjudicated_on")?;
+        require_present(&self.definition_version, "missing_definition_version")?;
+        require_present(&self.rationale, "missing_rationale")?;
+        Ok(())
+    }
+}
+
 /// Validate companion metadata, annotations, gold spans, and calibration
 /// partition against the package manifest and unchanged six-field exchange.
 pub fn validate_annotations_and_companion(
