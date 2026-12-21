@@ -45,6 +45,9 @@ fn valid_manifest() -> PackageManifest {
         approved_retention_expiry: "2027-01-01".to_owned(),
         submissions: vec![PackageSubmission {
             submission_id: "submission-1".to_owned(),
+            author_key: Some("author-key-1".to_owned()),
+            cohort_id: "cohort-a".to_owned(),
+            assignment_id: "assignment-1".to_owned(),
             files: vec![file_reference()],
         }],
     }
@@ -264,6 +267,9 @@ fn two_submission_manifest() -> PackageManifest {
     second_file.path = "content/sample-2.txt".to_owned();
     manifest.submissions.push(PackageSubmission {
         submission_id: "submission-2".to_owned(),
+        author_key: Some("author-key-2".to_owned()),
+        cohort_id: "cohort-a".to_owned(),
+        assignment_id: "assignment-1".to_owned(),
         files: vec![second_file],
     });
     manifest
@@ -431,10 +437,8 @@ fn manifest_json_matches_shared_pilot_package_shape() {
     assert!(json.contains("\"cohort_ids\":[\"cohort-a\"]"));
     assert!(json.contains("\"cross_cohort_authorized\":false"));
     assert!(json.contains("\"approved_retention_expiry\":\"2027-01-01\""));
-    assert!(json.contains("\"submissions\":[{\"submission_id\":\"submission-1\",\"files\":[{"));
+    assert!(json.contains("\"submission_id\":\"submission-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"author_key\":\"author-key-1\",\"files\":[{"));
     assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
-    assert!(!json.contains("author_key"));
-    assert!(!json.contains("cohort_id\":\"cohort-a"));
     assert_eq!(manifest.to_json_bytes(), json.as_bytes());
 }
 
@@ -459,7 +463,7 @@ fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
     assert_eq!(digest.entries.len(), 6);
     assert_eq!(digest.digest_files_map(), &digest.entries);
     let json = digest.to_json_string();
-    assert!(json.contains("\"files\":{"));
+    assert!(json.contains("\"entries\":{"));
     assert!(json.contains("\"manifest.json\":"));
     assert!(json.contains("\"content/sample.txt\":\""));
 

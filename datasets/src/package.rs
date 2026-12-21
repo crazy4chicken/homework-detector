@@ -152,6 +152,9 @@ impl PackageFileReference {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageSubmission {
     pub submission_id: String,
+    pub author_key: Option<String>,
+    pub cohort_id: String,
+    pub assignment_id: String,
     pub files: Vec<PackageFileReference>,
 }
 
@@ -204,6 +207,12 @@ impl PackageManifest {
         if self.submissions.len() > MAX_SUBMISSIONS {
             return Err(DatasetError::InvalidInput("submission_limit_exceeded"));
         }
+        let authorized_cohorts: BTreeSet<&str> = self
+            .authorization
+            .cohort_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
         let mut submission_ids: BTreeSet<&str> = BTreeSet::new();
         let mut file_ids: BTreeSet<&str> = BTreeSet::new();
         let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -212,8 +221,21 @@ impl PackageManifest {
         let mut oversized_file_ids = Vec::new();
         for submission in &self.submissions {
             require_present(&submission.submission_id, "missing_submission_id")?;
+            require_present(&submission.cohort_id, "missing_submission_cohort_id")?;
+            require_present(
+                &submission.assignment_id,
+                "missing_submission_assignment_id",
+            )?;
+            if let Some(author_key) = &submission.author_key {
+                require_present(author_key, "empty_author_key")?;
+            }
             if !submission_ids.insert(submission.submission_id.as_str()) {
                 return Err(DatasetError::InvalidInput("duplicate_submission_id"));
+            }
+            if !authorized_cohorts.contains(submission.cohort_id.as_str())
+                || submission.assignment_id != self.authorization.assignment_id
+            {
+                return Err(DatasetError::Unauthorized);
             }
             if submission.files.is_empty() {
                 return Err(DatasetError::InvalidInput("submission_without_files"));
@@ -389,8 +411,8 @@ impl PackageDigestManifest {
         Ok(())
     }
 
-    /// Map suitable for the shared `digests.json` `files` object consumed by
-    /// the model-side pilot resolver.
+    /// Map suitable for the shared digest manifest `entries` object consumed
+    /// by the model-side pilot resolver.
     pub fn digest_files_map(&self) -> &BTreeMap<String, String> {
         &self.entries
     }
@@ -417,8 +439,8 @@ impl PackageDigestManifest {
         Ok(digest)
     }
 
-    /// Deterministic JSON for `digests.json`. The `files` object is the shared
-    /// map consumed by the model-side `PilotPackageResolver`.
+    /// Deterministic JSON for `digests.json`. The `entries` object is the
+    /// shared map consumed by the model-side `PilotPackageResolver`.
     pub fn to_json_string(&self) -> String {
         let entries = self
             .entries
@@ -427,7 +449,7 @@ impl PackageDigestManifest {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"package_id\":{},\"package_version\":{},\"package_sha256\":{},\"files\":{{{}}}}}",
+            "{{\"package_id\":{},\"package_version\":{},\"package_sha256\":{},\"entries\":{{{}}}}}",
             json_quote(&self.package_id),
             json_quote(&self.package_version),
             json_quote(&self.package_sha256),
@@ -445,9 +467,16 @@ impl PackageSubmission {
             .map(PackageFileReference::to_json_string)
             .collect::<Vec<_>>()
             .join(",");
+        let author_key = match &self.author_key {
+            Some(author_key) => format!(",\"author_key\":{}", json_quote(author_key)),
+            None => String::new(),
+        };
         format!(
-            "{{\"submission_id\":{},\"files\":[{}]}}",
+            "{{\"submission_id\":{},\"cohort_id\":{},\"assignment_id\":{}{},\"files\":[{}]}}",
             json_quote(&self.submission_id),
+            json_quote(&self.cohort_id),
+            json_quote(&self.assignment_id),
+            author_key,
             files
         )
     }
