@@ -21,6 +21,9 @@ use crate::{
 pub const MAX_SUBMISSIONS: usize = 500;
 pub const MAX_DECODED_BYTES_PER_FILE: u64 = 1_048_576;
 pub const MAX_TOTAL_DECODED_BYTES: u64 = 33_554_432;
+/// Shared pilot-package schema version used by the model-side standalone
+/// resolver (`model/src/homework_model/pilot_package.py`).
+pub const PACKAGE_SCHEMA_VERSION: &str = "1";
 
 fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
     if !value.is_ascii() {
@@ -116,9 +119,6 @@ impl PackageFileReference {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageSubmission {
     pub submission_id: String,
-    pub author_key: Option<String>,
-    pub cohort_id: String,
-    pub assignment_id: String,
     pub files: Vec<PackageFileReference>,
 }
 
@@ -152,6 +152,9 @@ impl PackageManifest {
         require_present(&self.package_id, "missing_package_id")?;
         require_present(&self.package_version, "missing_package_version")?;
         require_present(&self.schema_version, "missing_schema_version")?;
+        if self.schema_version != PACKAGE_SCHEMA_VERSION {
+            return Err(DatasetError::InvalidInput("invalid_package_schema_version"));
+        }
         require_present(&self.ontology_version, "missing_ontology_version")?;
         require_present(
             &self.approved_retention_expiry,
@@ -168,12 +171,6 @@ impl PackageManifest {
         if self.submissions.len() > MAX_SUBMISSIONS {
             return Err(DatasetError::InvalidInput("submission_limit_exceeded"));
         }
-        let authorized_cohorts: BTreeSet<&str> = self
-            .authorization
-            .cohort_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
         let mut submission_ids: BTreeSet<&str> = BTreeSet::new();
         let mut file_ids: BTreeSet<&str> = BTreeSet::new();
         let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -182,21 +179,8 @@ impl PackageManifest {
         let mut oversized_file_ids = Vec::new();
         for submission in &self.submissions {
             require_present(&submission.submission_id, "missing_submission_id")?;
-            require_present(&submission.cohort_id, "missing_submission_cohort_id")?;
-            require_present(
-                &submission.assignment_id,
-                "missing_submission_assignment_id",
-            )?;
-            if let Some(author_key) = &submission.author_key {
-                require_present(author_key, "empty_author_key")?;
-            }
             if !submission_ids.insert(submission.submission_id.as_str()) {
                 return Err(DatasetError::InvalidInput("duplicate_submission_id"));
-            }
-            if !authorized_cohorts.contains(submission.cohort_id.as_str())
-                || submission.assignment_id != self.authorization.assignment_id
-            {
-                return Err(DatasetError::Unauthorized);
             }
             if submission.files.is_empty() {
                 return Err(DatasetError::InvalidInput("submission_without_files"));
@@ -370,6 +354,12 @@ impl PackageDigestManifest {
             }
         }
         Ok(())
+    }
+
+    /// Map suitable for the shared `digests.json` `files` object consumed by
+    /// the model-side pilot resolver.
+    pub fn digest_files_map(&self) -> &BTreeMap<String, String> {
+        &self.entries
     }
 }
 

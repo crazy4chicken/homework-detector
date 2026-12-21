@@ -38,15 +38,12 @@ fn valid_manifest() -> PackageManifest {
     PackageManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
-        schema_version: "datasets-package/1".to_owned(),
+        schema_version: "1".to_owned(),
         ontology_version: "homework-ontology/1".to_owned(),
         authorization: authorization(),
         approved_retention_expiry: "2027-01-01".to_owned(),
         submissions: vec![PackageSubmission {
             submission_id: "submission-1".to_owned(),
-            author_key: Some("author-key-1".to_owned()),
-            cohort_id: "cohort-a".to_owned(),
-            assignment_id: "assignment-1".to_owned(),
             files: vec![file_reference()],
         }],
     }
@@ -78,18 +75,11 @@ fn manifest_requires_retention_expiry_and_authorization_scope() {
         DatasetError::InvalidInput("missing_approved_retention_expiry")
     );
 
-    let mut wrong_cohort = valid_manifest();
-    wrong_cohort.submissions[0].cohort_id = "cohort-b".to_owned();
+    let mut wrong_schema = valid_manifest();
+    wrong_schema.schema_version = "datasets-package/1".to_owned();
     assert_eq!(
-        wrong_cohort.validate().unwrap_err(),
-        DatasetError::Unauthorized
-    );
-
-    let mut wrong_assignment = valid_manifest();
-    wrong_assignment.submissions[0].assignment_id = "assignment-2".to_owned();
-    assert_eq!(
-        wrong_assignment.validate().unwrap_err(),
-        DatasetError::Unauthorized
+        wrong_schema.validate().unwrap_err(),
+        DatasetError::InvalidInput("invalid_package_schema_version")
     );
 
     let mut duplicate_file = valid_manifest();
@@ -273,9 +263,6 @@ fn two_submission_manifest() -> PackageManifest {
     second_file.path = "content/sample-2.txt".to_owned();
     manifest.submissions.push(PackageSubmission {
         submission_id: "submission-2".to_owned(),
-        author_key: Some("author-key-2".to_owned()),
-        cohort_id: "cohort-a".to_owned(),
-        assignment_id: "assignment-1".to_owned(),
         files: vec![second_file],
     });
     manifest
