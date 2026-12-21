@@ -16,6 +16,7 @@ pub(crate) const MAX_SUBMISSIONS: usize = 500;
 pub(crate) const MAX_FILE_DECODED_BYTES: usize = 1_048_576;
 pub(crate) const MAX_TOTAL_DECODED_BYTES: usize = 33_554_432;
 
+pub mod chunks;
 pub mod coverage;
 pub mod detection;
 pub mod evidence;
