@@ -1,15 +1,78 @@
-"""Evaluation protocol for model assessment on exchanged dataset splits."""
+"""Evaluation protocol and frozen-model evaluator (REQ-041–REQ-045, REQ-066).
+
+The evaluator never fits, selects, calibrates, or tunes on the split it
+evaluates. Every metric is accompanied by its evaluation count, status, and
+slice/coverage context; unknown quantities are reported as missing rather than
+fabricated.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Protocol, TypeVar, runtime_checkable
+import math
+import random
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
-from .dataset import CompanionMetadataMap, DatasetExample
+from ._canonical import sha256_hex, to_jsonable
+from .calibration import Calibrator
+from .dataset import (
+    CompanionMetadata,
+    CompanionMetadataMap,
+    DatasetExample,
+    HardNegativeClass,
+    Label,
+)
+from .errors import EvaluationError
+from .scoring import LinearScorer
 
-__all__ = ["Evaluator"]
+__all__ = [
+    "ABLATION_FAMILIES",
+    "EVALUATOR_VERSION",
+    "EvaluationConfig",
+    "EvaluationContext",
+    "EvaluationReport",
+    "Evaluator",
+    "EvidenceSpan",
+    "MetricEstimate",
+    "ModelEvaluator",
+    "REQUIRED_ABLATION_FAMILIES",
+    "ablation_config_name",
+]
 
 ReportT = TypeVar("ReportT", covariant=True)
+EVALUATOR_VERSION = "1.0.0"
+
+LABEL_DEFINITIONS: Mapping[str, str] = {
+    Label.COPYING_POSITIVE.value: "adjudicated copying positive (ranking target class 1)",
+    Label.SHARED_SOURCE_NEGATIVE.value: "fully explained shared-source negative",
+    Label.PERMITTED_COLLABORATION_NEGATIVE.value: "fully explained permitted-collaboration negative",
+    Label.UNRELATED_NEGATIVE.value: "unrelated negative (target class 0)",
+    Label.UNCERTAIN.value: "uncertain; excluded from metric aggregation",
+}
+
+ABLATION_FAMILIES: Mapping[str, tuple[str, ...]] = {
+    "exact_hash_baseline": ("default",),
+    "lexical_fuzzy_baseline": ("default",),
+    "whole_document_pooling": ("default",),
+    "chunked_shared_encoder": ("default",),
+    "cohort_normalization": ("off", "on"),
+    "normalization_view_variants": ("default", "alternate"),
+    "chunk_size_overlap_variants": ("small", "large_overlap"),
+    "aggregation": ("top_1", "coverage_top_k"),
+    "common_source_handling": ("off", "on"),
+    "evaluation_mode": ("candidate", "exhaustive"),
+    "small_cohort_fallback": ("off", "on"),
+    "calibration": ("off", "on"),
+}
+REQUIRED_ABLATION_FAMILIES: tuple[str, ...] = tuple(ABLATION_FAMILIES)
+
+
+def ablation_config_name(family: str, variant: str) -> str:
+    """Return the registered ``<family>:<variant>`` configuration name."""
+    if family not in ABLATION_FAMILIES or variant not in ABLATION_FAMILIES[family]:
+        raise EvaluationError("unknown ablation configuration", code="unknown_ablation_config")
+    return f"{family}:{variant}"
 
 
 @runtime_checkable
@@ -21,13 +84,738 @@ class Evaluator(Protocol[ReportT]):
         examples: Sequence[DatasetExample],
         companion_metadata: CompanionMetadataMap | None = None,
     ) -> ReportT:
-        """Evaluate on the declared split and return a typed report.
-
-        Evaluation must respect split locks, report coverage and slice
-        context, and derive uncertainty by independent unit (REQ-031,
-        REQ-041, REQ-042). It must not tune thresholds or refit on test data.
-        Optional ``companion_metadata`` is keyed by ``example_id`` and carries
-        hard-negative class, synthetic flag, and adjudication ID outside the
-        six-field exchange record.
-        """
+        """Evaluate on the declared split and return a typed report."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationConfig:
+    """Deterministic evaluation settings recorded in every report."""
+
+    bootstrap_resamples: int = 200
+    bootstrap_seed: int = 20260101
+    confidence_level: float = 0.95
+    review_budget_k: int = 10
+    review_capacity: int = 10
+    fixed_precision: float = 0.8
+    min_group_size: int = 2
+
+    def __post_init__(self) -> None:
+        if self.bootstrap_resamples < 0:
+            raise EvaluationError("bootstrap_resamples must be non-negative", code="invalid_evaluation_config")
+        if not 0.0 < self.confidence_level < 1.0:
+            raise EvaluationError("confidence_level must be between zero and one", code="invalid_evaluation_config")
+        if self.review_budget_k < 1 or self.review_capacity < 1:
+            raise EvaluationError("review budgets must be positive", code="invalid_evaluation_config")
+        if not 0.0 < self.fixed_precision <= 1.0:
+            raise EvaluationError("fixed_precision must be in (0, 1]", code="invalid_evaluation_config")
+        if self.min_group_size < 1:
+            raise EvaluationError("min_group_size must be positive", code="invalid_evaluation_config")
+
+
+@dataclass(frozen=True, slots=True)
+class MetricEstimate:
+    """Metric value with cluster-bootstrap interval and evaluation status."""
+
+    value: float | None
+    ci_low: float | None
+    ci_high: float | None
+    n: int
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceSpan:
+    """One raw-byte evidence span on a pair side (zero-based, half-open)."""
+
+    side: str
+    start: int
+    end: int
+    content_hash: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.side not in ("left", "right"):
+            raise EvaluationError("evidence span side must be left or right", code="invalid_evidence_side")
+        if self.start < 0 or self.end <= self.start:
+            raise EvaluationError("evidence span offsets must satisfy 0 <= start < end", code="invalid_evidence_offsets")
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationContext:
+    """Optional frozen inputs supplied by Lead/B for the declared split."""
+
+    raw_scores: Mapping[str, float] = field(default_factory=dict)
+    strata: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    gold_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
+    predicted_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
+    content_resolver: Callable[[str], bytes] | None = None
+    mode: str = "exhaustive"
+    coverage_ledger: Mapping[str, int] = field(default_factory=dict)
+    candidate_evaluated_ids: frozenset[str] | None = None
+    exhaustive_reference_ids: frozenset[str] | None = None
+    fully_explained_ids: frozenset[str] = field(default_factory=frozenset)
+    ablation_scores: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    split_proof: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationReport:
+    """Typed aggregate evaluation report; never contains submission content."""
+
+    evaluator_version: str
+    split: str
+    dataset: Mapping[str, Any]
+    label_definitions: Mapping[str, str]
+    split_provenance: Mapping[str, Any]
+    metrics: Mapping[str, MetricEstimate]
+    slices: Mapping[str, Mapping[str, Mapping[str, MetricEstimate]]]
+    hard_negative_fpr: Mapping[str, MetricEstimate]
+    calibration: Mapping[str, Any]
+    evidence: Mapping[str, Any]
+    groups: Mapping[str, Any]
+    coverage: Mapping[str, Any]
+    synthetic_accounting: Mapping[str, Any]
+    ablations: Mapping[str, Any]
+    ablation_matrix_missing: tuple[str, ...]
+    compute_cost: Mapping[str, Any]
+    provenance: Mapping[str, str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_jsonable(self)
+
+
+@dataclass(frozen=True, slots=True)
+class _Ranked:
+    example_id: str
+    score: float
+    target: int
+    group: str
+    hard_negative_class: str | None
+
+
+def _average_precision(rows: Sequence[_Ranked]) -> float | None:
+    positives = sum(row.target for row in rows)
+    if positives == 0:
+        return None
+    hits = 0
+    total = 0.0
+    for rank, row in enumerate(rows, 1):
+        if row.target == 1:
+            hits += 1
+            total += hits / rank
+    return total / positives
+
+
+def _pr_auc(rows: Sequence[_Ranked]) -> float | None:
+    positives = sum(row.target for row in rows)
+    if positives == 0:
+        return None
+    hits = 0
+    previous_recall = 0.0
+    previous_precision = 1.0
+    area = 0.0
+    for rank, row in enumerate(rows, 1):
+        hits += row.target
+        recall = hits / positives
+        precision = hits / rank
+        area += (recall - previous_recall) * (precision + previous_precision) / 2.0
+        previous_recall = recall
+        previous_precision = precision
+    return area
+
+
+def _recall_at_k(rows: Sequence[_Ranked], k: int) -> float | None:
+    positives = sum(row.target for row in rows)
+    if positives == 0:
+        return None
+    return sum(row.target for row in rows[:k]) / positives
+
+
+def _precision_at_capacity(rows: Sequence[_Ranked], capacity: int) -> float | None:
+    if not rows:
+        return None
+    top = rows[:capacity]
+    return sum(row.target for row in top) / len(top)
+
+
+def _recall_at_fixed_precision(rows: Sequence[_Ranked], target_precision: float) -> float | None:
+    positives = sum(row.target for row in rows)
+    if positives == 0:
+        return None
+    hits = 0
+    best: float | None = None
+    for rank, row in enumerate(rows, 1):
+        hits += row.target
+        if hits / rank >= target_precision:
+            best = hits / positives
+    return best
+
+
+def _quantile(sorted_values: Sequence[float], q: float) -> float:
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    position = (len(sorted_values) - 1) * q
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return sorted_values[lower]
+    weight = position - lower
+    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+
+
+def _bootstrap_interval(
+    rows: Sequence[_Ranked],
+    metric: Callable[[Sequence[_Ranked]], float | None],
+    config: EvaluationConfig,
+) -> tuple[float | None, float | None]:
+    if config.bootstrap_resamples == 0:
+        return None, None
+    groups = sorted({row.group for row in rows})
+    if not groups:
+        return None, None
+    by_group: dict[str, list[_Ranked]] = {group: [row for row in rows if row.group == group] for group in groups}
+    rng = random.Random(config.bootstrap_seed)
+    samples: list[float] = []
+    for _ in range(config.bootstrap_resamples):
+        drawn = [by_group[groups[rng.randrange(len(groups))]] for _ in range(len(groups))]
+        resampled = [row for block in drawn for row in block]
+        resampled.sort(key=lambda row: (-row.score, row.example_id))
+        value = metric(resampled)
+        if value is not None and math.isfinite(value):
+            samples.append(value)
+    if not samples:
+        return None, None
+    samples.sort()
+    alpha = (1.0 - config.confidence_level) / 2.0
+    return _quantile(samples, alpha), _quantile(samples, 1.0 - alpha)
+
+
+def _estimate(
+    rows: Sequence[_Ranked],
+    metric: Callable[[Sequence[_Ranked]], float | None],
+    config: EvaluationConfig,
+    *,
+    bootstrap: bool = True,
+) -> MetricEstimate:
+    value = metric(rows)
+    if value is None or not math.isfinite(value):
+        return MetricEstimate(value=None, ci_low=None, ci_high=None, n=len(rows), status="insufficient_data")
+    if not bootstrap:
+        return MetricEstimate(value=value, ci_low=None, ci_high=None, n=len(rows), status="ok")
+    low, high = _bootstrap_interval(rows, metric, config)
+    status = "ok" if low is not None and high is not None else "no_ci"
+    return MetricEstimate(value=value, ci_low=low, ci_high=high, n=len(rows), status=status)
+
+
+def _metric_functions(config: EvaluationConfig) -> Mapping[str, Callable[[Sequence[_Ranked]], float | None]]:
+    return {
+        "average_precision": _average_precision,
+        "pr_auc": _pr_auc,
+        "recall_at_k": lambda rows: _recall_at_k(rows, config.review_budget_k),
+        "precision_at_capacity": lambda rows: _precision_at_capacity(rows, config.review_capacity),
+        "recall_at_fixed_precision": lambda rows: _recall_at_fixed_precision(rows, config.fixed_precision),
+    }
+
+
+def _primary_metrics(
+    rows: Sequence[_Ranked], config: EvaluationConfig, *, bootstrap: bool = True
+) -> dict[str, MetricEstimate]:
+    return {
+        name: _estimate(rows, metric, config, bootstrap=bootstrap)
+        for name, metric in _metric_functions(config).items()
+    }
+
+
+def _resolve_metadata(
+    examples: Sequence[DatasetExample], companion_metadata: CompanionMetadataMap | None
+) -> Mapping[str, CompanionMetadata] | None:
+    if companion_metadata is None:
+        return None
+    resolved: dict[str, CompanionMetadata] = {}
+    for example in examples:
+        entry = companion_metadata.get(example.example_id)
+        if entry is None:
+            raise EvaluationError(
+                "companion metadata missing for an example", code="missing_companion_metadata"
+            )
+        if not isinstance(entry, CompanionMetadata):
+            raise EvaluationError("companion metadata entries must be CompanionMetadata", code="invalid_companion_metadata")
+        if entry.hard_negative_class is not None and not isinstance(entry.hard_negative_class, HardNegativeClass):
+            raise EvaluationError("invalid hard-negative class", code="invalid_companion_metadata")
+        if not isinstance(entry.synthetic, bool) or not isinstance(entry.adjudication_id, str):
+            raise EvaluationError("invalid companion metadata fields", code="invalid_companion_metadata")
+        resolved[example.example_id] = entry
+    return resolved
+
+
+def _rows_for(
+    examples: Sequence[DatasetExample],
+    scores: Mapping[str, float],
+    metadata: Mapping[str, CompanionMetadata] | None,
+) -> list[_Ranked]:
+    rows: list[_Ranked] = []
+    for example in examples:
+        if example.label == Label.UNCERTAIN:
+            continue
+        score = scores.get(example.example_id)
+        if score is None:
+            raise EvaluationError("score missing for an evaluated example", code="missing_scores")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+            raise EvaluationError("scores must be finite numbers", code="invalid_score")
+        entry = metadata.get(example.example_id) if metadata is not None else None
+        hard_negative = (
+            entry.hard_negative_class.value
+            if entry is not None and entry.hard_negative_class is not None
+            else None
+        )
+        rows.append(
+            _Ranked(
+                example_id=example.example_id,
+                score=float(score),
+                target=1 if example.label == Label.COPYING_POSITIVE else 0,
+                group=example.source_group_id,
+                hard_negative_class=hard_negative,
+            )
+        )
+    rows.sort(key=lambda row: (-row.score, row.example_id))
+    return rows
+
+
+def _hard_negative_fpr(rows: Sequence[_Ranked], threshold: float | None) -> dict[str, MetricEstimate]:
+    classes = sorted({row.hard_negative_class for row in rows if row.target == 0 and row.hard_negative_class})
+    result: dict[str, MetricEstimate] = {}
+    for cls in classes:
+        members = [row for row in rows if row.target == 0 and row.hard_negative_class == cls]
+        if threshold is None:
+            result[cls] = MetricEstimate(None, None, None, len(members), "insufficient_data")
+            continue
+        false_positives = sum(1 for row in members if row.score >= threshold)
+        result[cls] = MetricEstimate(false_positives / len(members), None, None, len(members), "ok")
+    return result
+
+
+def _capacity_threshold(rows: Sequence[_Ranked], capacity: int) -> float | None:
+    if not rows:
+        return None
+    top = rows[:capacity]
+    return top[-1].score if top else None
+
+
+def _coverage_section(context: EvaluationContext) -> dict[str, Any]:
+    ledger = {str(key): int(value) for key, value in context.coverage_ledger.items()}
+    section: dict[str, Any] = {"mode": context.mode, "ledger": ledger}
+    if context.mode not in ("exhaustive", "candidate", "unknown"):
+        raise EvaluationError("mode must be exhaustive, candidate, or unknown", code="invalid_evaluation_mode")
+    if context.mode == "candidate":
+        section["status"] = "incomplete_coverage"
+        if context.exhaustive_reference_ids is None:
+            section["recall"] = {
+                "value": None,
+                "ci_low": None,
+                "ci_high": None,
+                "n": 0,
+                "status": "unknown",
+            }
+        else:
+            reference = set(context.exhaustive_reference_ids)
+            evaluated = set(context.candidate_evaluated_ids or frozenset())
+            if reference:
+                covered = len(reference & evaluated)
+                section["recall"] = {
+                    "value": covered / len(reference),
+                    "ci_low": None,
+                    "ci_high": None,
+                    "n": len(reference),
+                    "status": "ok",
+                }
+            else:
+                section["recall"] = {
+                    "value": None,
+                    "ci_low": None,
+                    "ci_high": None,
+                    "n": 0,
+                    "status": "insufficient_data",
+                }
+    elif context.mode == "exhaustive":
+        section["status"] = "exhaustive"
+        section["recall"] = {"value": 1.0, "ci_low": None, "ci_high": None, "n": 0, "status": "not_applicable"}
+    else:
+        section["status"] = "unknown"
+        section["recall"] = {"value": None, "ci_low": None, "ci_high": None, "n": 0, "status": "unknown"}
+    return section
+
+
+def _evaluate_evidence(
+    examples: Sequence[DatasetExample],
+    gold_spans: Mapping[str, Sequence[EvidenceSpan]],
+    predicted_spans: Mapping[str, Sequence[EvidenceSpan]],
+    resolver: Callable[[str], bytes] | None,
+) -> dict[str, Any]:
+    if not gold_spans and not predicted_spans:
+        return {"status": "unavailable", "reason": "no evidence spans supplied"}
+    if not gold_spans or not predicted_spans:
+        return {"status": "unavailable", "reason": "both gold and predicted spans are required"}
+    if resolver is None:
+        return {"status": "unavailable", "reason": "authorized content resolver is required"}
+    by_id = {example.example_id: example for example in examples}
+    referenced_ids = sorted(set(gold_spans) | set(predicted_spans))
+    total_spans = 0
+    valid_offset = 0
+    hash_checked = 0
+    hash_valid = 0
+    matched_pairs: list[float] = []
+    predicted_total = 0
+    gold_total = 0
+    top_evidence_examples = 0
+    top_evidence_hits = 0
+    for example_id in referenced_ids:
+        example = by_id.get(example_id)
+        if example is None:
+            raise EvaluationError("evidence references an unknown example", code="unknown_evidence_example")
+        gold = tuple(gold_spans.get(example_id, ()))
+        predicted = tuple(predicted_spans.get(example_id, ()))
+        side_submission = {"left": example.left_id, "right": example.right_id}
+        for span in (*gold, *predicted):
+            total_spans += 1
+            if not isinstance(span, EvidenceSpan):
+                raise EvaluationError("evidence spans must be EvidenceSpan records", code="invalid_evidence_span")
+            try:
+                content = resolver(side_submission[span.side])
+            except Exception as exc:  # authorized resolver failure is reported, never content
+                raise EvaluationError("content resolver failed", code="resolver_failed") from exc
+            if 0 <= span.start < span.end <= len(content):
+                valid_offset += 1
+            if span.content_hash is not None:
+                hash_checked += 1
+                if span.content_hash.lower() == sha256_hex(content):
+                    hash_valid += 1
+        for side in ("left", "right"):
+            gold_side = [span for span in gold if span.side == side]
+            predicted_side = [span for span in predicted if span.side == side]
+            gold_total += len(gold_side)
+            predicted_total += len(predicted_side)
+            candidates: list[tuple[float, int, int]] = []
+            for pi, pspan in enumerate(predicted_side):
+                for gi, gspan in enumerate(gold_side):
+                    overlap = min(pspan.end, gspan.end) - max(pspan.start, gspan.start)
+                    if overlap > 0:
+                        union = max(pspan.end, gspan.end) - min(pspan.start, gspan.start)
+                        candidates.append((overlap / union, pi, gi))
+            candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+            used_p: set[int] = set()
+            used_g: set[int] = set()
+            for iou, pi, gi in candidates:
+                if pi in used_p or gi in used_g:
+                    continue
+                used_p.add(pi)
+                used_g.add(gi)
+                matched_pairs.append(iou)
+            if gold_side:
+                top_evidence_examples += 1
+                if predicted_side:
+                    top = predicted_side[0]
+                    if any(min(top.end, g.end) - max(top.start, g.start) > 0 for g in gold_side):
+                        top_evidence_hits += 1
+    matched = len(matched_pairs)
+    precision = matched / predicted_total if predicted_total else None
+    recall = matched / gold_total if gold_total else None
+    mean_iou = math.fsum(matched_pairs) / matched if matched else None
+    combined = valid_offset / total_spans if total_spans else 0.0
+    hash_ratio = hash_valid / hash_checked if hash_checked else None
+    return {
+        "status": "ok" if total_spans and combined == 1.0 and (hash_ratio in (None, 1.0)) else "failed",
+        "total_spans": total_spans,
+        "offset_validity": combined,
+        "hash_validity": hash_ratio,
+        "offset_hash_validity": combined if hash_ratio in (None, 1.0) else min(combined, hash_ratio),
+        "span_precision": precision,
+        "span_recall": recall,
+        "mean_iou": mean_iou,
+        "matched_spans": matched,
+        "predicted_spans": predicted_total,
+        "gold_spans": gold_total,
+        "top_evidence_contains_copied_passage_rate": (
+            top_evidence_hits / top_evidence_examples if top_evidence_examples else None
+        ),
+        "top_evidence_examples": top_evidence_examples,
+    }
+
+
+def _group_section(rows: Sequence[_Ranked], threshold: float | None, min_group_size: int) -> dict[str, Any]:
+    groups: dict[str, list[_Ranked]] = {}
+    for row in rows:
+        groups.setdefault(row.group, []).append(row)
+    large_groups = {group: members for group, members in groups.items() if len(members) >= min_group_size}
+    large_negatives = [row for members in large_groups.values() for row in members if row.target == 0]
+    negatives = [row for row in rows if row.target == 0]
+    section: dict[str, Any] = {
+        "groups": len(groups),
+        "large_groups": len(large_groups),
+        "min_group_size": min_group_size,
+        "threshold": threshold,
+    }
+    if threshold is None or not negatives:
+        section["overmerge_false_high_risk_rate"] = None
+        section["status"] = "insufficient_data"
+        return section
+    if not large_negatives:
+        section["overmerge_false_high_risk_rate"] = None
+        section["status"] = "insufficient_data"
+        return section
+    flagged_large = sum(1 for row in large_negatives if row.score >= threshold)
+    flagged_all = sum(1 for row in negatives if row.score >= threshold)
+    section["overmerge_false_high_risk_rate"] = flagged_large / len(large_negatives)
+    section["false_high_risk_rate"] = flagged_all / len(negatives)
+    section["large_group_negatives"] = len(large_negatives)
+    section["status"] = "ok"
+    return section
+
+
+class ModelEvaluator:
+    """Frozen-model evaluator; never fits, calibrates, or tunes thresholds."""
+
+    version = EVALUATOR_VERSION
+
+    def __init__(
+        self,
+        scorer: LinearScorer | None = None,
+        *,
+        feature_provider: Callable[[DatasetExample], Mapping[str, float]] | None = None,
+        calibrator: Calibrator | None = None,
+        context: EvaluationContext | None = None,
+        config: EvaluationConfig | None = None,
+        provenance: Mapping[str, str] | None = None,
+    ) -> None:
+        self._scorer = scorer
+        self._feature_provider = feature_provider
+        self._calibrator = calibrator
+        self._context = context or EvaluationContext()
+        self._config = config or EvaluationConfig()
+        self._provenance = dict(provenance or {})
+
+    @property
+    def config(self) -> EvaluationConfig:
+        return self._config
+
+    def _scores(self, examples: Sequence[DatasetExample]) -> dict[str, float]:
+        context = self._context
+        scores: dict[str, float] = {}
+        for example in examples:
+            if example.label == Label.UNCERTAIN:
+                continue
+            if example.example_id in context.raw_scores:
+                scores[example.example_id] = context.raw_scores[example.example_id]
+        missing = [
+            example for example in examples
+            if example.label != Label.UNCERTAIN and example.example_id not in scores
+        ]
+        if missing:
+            if self._scorer is None or self._feature_provider is None:
+                raise EvaluationError("scores missing and no scorer/feature provider supplied", code="missing_scores")
+            for example in missing:
+                features = self._feature_provider(example)
+                scores[example.example_id] = self._scorer.score(features)
+        return scores
+
+    def _calibration_section(self, examples: Sequence[DatasetExample], scores: Mapping[str, float]) -> dict[str, Any]:
+        calibrator = self._calibrator
+        if calibrator is None:
+            return {"status": "not_configured"}
+        artifact = calibrator.artifact
+        report = calibrator.report
+        status_counts: dict[str, int] = {"calibrated": 0, "uncalibrated": 0, "fully_explained": 0}
+        for example in examples:
+            if example.label == Label.UNCERTAIN:
+                continue
+            outcome = calibrator.calibrate(
+                scores[example.example_id],
+                stratum=self._context.strata.get(example.example_id),
+                fully_explained=example.example_id in self._context.fully_explained_ids,
+            )
+            status_counts[outcome.status] = status_counts.get(outcome.status, 0) + 1
+        section: dict[str, Any] = {
+            "status": "ok",
+            "target": artifact.target,
+            "reference_population": artifact.reference_population,
+            "base_rate": artifact.base_rate,
+            "artifact_id": artifact.artifact_id,
+            "artifact_sha256": calibrator.artifact_sha256,
+            "stratum_names": list(artifact.stratum_names),
+            "support_counts": {key: count for key, count in artifact.support_counts},
+            "applicability_domain": {key: [low, high] for key, low, high in artifact.applicability},
+            "outcome_status_counts": status_counts,
+            "risk_band_policy": "core-owned thresholds; model calibration emits no risk band",
+        }
+        if report is not None:
+            quality = report.quality
+            section["quality"] = {
+                "status": quality.status,
+                "n_held_out": quality.n_held_out,
+                "brier": quality.brier,
+                "log_loss": quality.log_loss,
+                "ece": quality.ece,
+                "interval_coverage": quality.interval_coverage,
+                "reliability_bins": [
+                    {
+                        "lower": item.lower,
+                        "upper": item.upper,
+                        "count": item.count,
+                        "mean_predicted": item.mean_predicted,
+                        "observed_rate": item.observed_rate,
+                    }
+                    for item in quality.reliability_bins
+                ],
+            }
+        return section
+
+    def _ablations(
+        self,
+        examples: Sequence[DatasetExample],
+        metadata: Mapping[str, CompanionMetadata] | None,
+        config: EvaluationConfig,
+    ) -> tuple[dict[str, Any], tuple[str, ...]]:
+        supplied = self._context.ablation_scores
+        results: dict[str, Any] = {}
+        present_families: set[str] = set()
+        for config_name in sorted(supplied):
+            family = config_name.split(":", 1)[0]
+            if family not in ABLATION_FAMILIES:
+                raise EvaluationError("unknown ablation family", code="unknown_ablation_family")
+            present_families.add(family)
+            rows = _rows_for(examples, supplied[config_name], metadata)
+            primary = _primary_metrics(rows, config, bootstrap=False)
+            results[config_name] = {
+                "family": family,
+                "variant": config_name.split(":", 1)[1] if ":" in config_name else None,
+                "metrics": {name: estimate.value for name, estimate in primary.items()},
+                "compute_cost": {"examples_scored": len(rows), "bootstrap_resamples": 0},
+                "status": "ok",
+            }
+        missing = tuple(family for family in REQUIRED_ABLATION_FAMILIES if family not in present_families)
+        return results, missing
+
+    def evaluate(
+        self,
+        examples: Sequence[DatasetExample],
+        companion_metadata: CompanionMetadataMap | None = None,
+    ) -> EvaluationReport:
+        if not isinstance(examples, Sequence) or isinstance(examples, (str, bytes)) or not examples:
+            raise EvaluationError("examples must be a non-empty sequence", code="empty_evaluation_set")
+        if any(not isinstance(example, DatasetExample) for example in examples):
+            raise EvaluationError("examples must be DatasetExample records", code="invalid_example")
+        seen_ids: set[str] = set()
+        for example in examples:
+            if example.example_id in seen_ids:
+                raise EvaluationError("duplicate example_id in evaluation set", code="duplicate_example_id")
+            seen_ids.add(example.example_id)
+        splits = sorted({example.split.value for example in examples})
+        if len(splits) != 1:
+            raise EvaluationError("evaluation must target one declared split", code="mixed_splits")
+        split_name = splits[0]
+        metadata = _resolve_metadata(examples, companion_metadata)
+        scores = self._scores(examples)
+        rows = _rows_for(examples, scores, metadata)
+        config = self._config
+
+        metrics = _primary_metrics(rows, config)
+
+        slice_values: dict[str, set[str]] = {}
+        for example in examples:
+            assignment = self._context.strata.get(example.example_id, {})
+            for name, value in assignment.items():
+                slice_values.setdefault(str(name), set()).add(str(value))
+        slices: dict[str, dict[str, dict[str, MetricEstimate]]] = {}
+        for name in sorted(slice_values):
+            slices[name] = {}
+            for value in sorted(slice_values[name]):
+                subset = [
+                    row
+                    for row in rows
+                    if str(self._context.strata.get(row.example_id, {}).get(name, "")) == value
+                ]
+                slices[name][value] = _primary_metrics(subset, config)
+
+        threshold = _capacity_threshold(rows, config.review_capacity)
+        hard_negative = _hard_negative_fpr(rows, threshold)
+
+        composition: dict[str, int] = {}
+        by_label: dict[str, int] = {}
+        for example in examples:
+            composition[example.split.value] = composition.get(example.split.value, 0) + 1
+            by_label[example.label.value] = by_label.get(example.label.value, 0) + 1
+        uncertain = sum(1 for example in examples if example.label == Label.UNCERTAIN)
+
+        synthetic_count = 0
+        adjudications: set[str] = set()
+        if metadata is not None:
+            for entry in metadata.values():
+                synthetic_count += int(entry.synthetic)
+                adjudications.add(entry.adjudication_id)
+        synthetic_accounting = {
+            "supplied": metadata is not None,
+            "synthetic": synthetic_count,
+            "real": len(examples) - synthetic_count if metadata is not None else None,
+            "fraction_synthetic": synthetic_count / len(examples) if metadata is not None else None,
+            "adjudication_ids": len(adjudications) if metadata is not None else None,
+        }
+
+        split_provenance = {
+            "split": split_name,
+            "split_proof_supplied": bool(self._context.split_proof),
+            "split_proof": dict(self._context.split_proof),
+        }
+
+        provenance: dict[str, str] = {"evaluator_version": EVALUATOR_VERSION}
+        provenance.update({str(key): str(value) for key, value in self._provenance.items()})
+        if self._scorer is not None:
+            provenance["scorer_artifact_id"] = self._scorer.artifact_id
+            provenance["scorer_artifact_sha256"] = self._scorer.artifact_sha256
+        if self._calibrator is not None:
+            provenance["calibrator_artifact_id"] = self._calibrator.artifact_id
+            provenance["calibrator_artifact_sha256"] = self._calibrator.artifact_sha256
+        provenance["bootstrap_seed"] = str(config.bootstrap_seed)
+        provenance["bootstrap_resamples"] = str(config.bootstrap_resamples)
+        provenance["confidence_level"] = str(config.confidence_level)
+        provenance["review_budget_k"] = str(config.review_budget_k)
+        provenance["review_capacity"] = str(config.review_capacity)
+        provenance["fixed_precision"] = str(config.fixed_precision)
+
+        ablations, missing = self._ablations(examples, metadata, config)
+        compute_cost = {
+            "examples_evaluated": len(rows),
+            "examples_total": len(examples),
+            "bootstrap_resamples": config.bootstrap_resamples,
+            "bootstrap_metric_evaluations": config.bootstrap_resamples
+            * (1 + sum(len(values) for values in slice_values.values()) + 1),
+            "ablations_evaluated": len(ablations),
+        }
+        return EvaluationReport(
+            evaluator_version=EVALUATOR_VERSION,
+            split=split_name,
+            dataset={
+                "n_examples": len(examples),
+                "by_split": composition,
+                "by_label": by_label,
+                "n_usable": len(rows),
+                "n_uncertain_excluded": uncertain,
+            },
+            label_definitions=dict(LABEL_DEFINITIONS),
+            split_provenance=split_provenance,
+            metrics=metrics,
+            slices=slices,
+            hard_negative_fpr=hard_negative,
+            calibration=self._calibration_section(examples, scores),
+            evidence=_evaluate_evidence(
+                examples,
+                self._context.gold_spans,
+                self._context.predicted_spans,
+                self._context.content_resolver,
+            ),
+            groups=_group_section(rows, threshold, config.min_group_size),
+            coverage=_coverage_section(self._context),
+            synthetic_accounting=synthetic_accounting,
+            ablations=ablations,
+            ablation_matrix_missing=missing,
+            compute_cost=compute_cost,
+            provenance=provenance,
+        )

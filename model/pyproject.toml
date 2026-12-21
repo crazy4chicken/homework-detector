@@ -1,10 +1,13 @@
 [project]
 name = "homework-model"
-version = "0.1.0"
-description = "Typed interfaces and records for the homework copying-risk model boundary."
+version = "0.2.0"
+description = "Offline shared encoder, raw scorer, calibration, and evaluator for the homework copying-risk model."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
+
+[project.scripts]
+homework-model = "homework_model.debug:main"
 
 [build-system]
 requires = ["uv_build>=0.13.14,<0.14"]

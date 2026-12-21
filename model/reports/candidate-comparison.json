@@ -1,0 +1,278 @@
+{
+  "candidates": [
+    {
+      "artifact_id": null,
+      "artifact_sha256": null,
+      "compute_cost": {
+        "bootstrap_resamples": 50,
+        "pairs_scored": 10,
+        "vector_dimension": null
+      },
+      "description": "exact raw UTF-8 SHA-256 equality baseline (1.0 equal, 0.0 otherwise)",
+      "kind": "baseline",
+      "metrics": {
+        "average_precision": {
+          "ci_high": 1.0,
+          "ci_low": 0.1964285714285714,
+          "n": 10,
+          "status": "ok",
+          "value": 0.8095238095238094
+        },
+        "pr_auc": {
+          "ci_high": 1.0,
+          "ci_low": 0.10500000000000004,
+          "n": 10,
+          "status": "ok",
+          "value": 0.7936507936507936
+        },
+        "precision_at_capacity": {
+          "ci_high": 0.7,
+          "ci_low": 0.1111111111111111,
+          "n": 10,
+          "status": "ok",
+          "value": 0.3
+        },
+        "recall_at_fixed_precision": {
+          "ci_high": 1.0,
+          "ci_low": 0.4900000000000001,
+          "n": 10,
+          "status": "ok",
+          "value": 0.6666666666666666
+        },
+        "recall_at_k": {
+          "ci_high": 1.0,
+          "ci_low": 0.9272727272727274,
+          "n": 10,
+          "status": "ok",
+          "value": 1.0
+        }
+      },
+      "name": "exact_hash_baseline",
+      "status": "ok",
+      "vector_dimension": null
+    },
+    {
+      "artifact_id": null,
+      "artifact_sha256": null,
+      "compute_cost": {
+        "bootstrap_resamples": 50,
+        "pairs_scored": 10,
+        "vector_dimension": null
+      },
+      "description": "difflib.SequenceMatcher ratio over NFKC-casefold-whitespace normalized text",
+      "kind": "baseline",
+      "metrics": {
+        "average_precision": {
+          "ci_high": 1.0,
+          "ci_low": 0.26666666666666666,
+          "n": 10,
+          "status": "ok",
+          "value": 0.4777777777777777
+        },
+        "pr_auc": {
+          "ci_high": 1.0,
+          "ci_low": 0.18333333333333335,
+          "n": 10,
+          "status": "ok",
+          "value": 0.37777777777777777
+        },
+        "precision_at_capacity": {
+          "ci_high": 0.7,
+          "ci_low": 0.1111111111111111,
+          "n": 10,
+          "status": "ok",
+          "value": 0.3
+        },
+        "recall_at_fixed_precision": {
+          "ci_high": null,
+          "ci_low": null,
+          "n": 10,
+          "status": "insufficient_data",
+          "value": null
+        },
+        "recall_at_k": {
+          "ci_high": 1.0,
+          "ci_low": 1.0,
+          "n": 10,
+          "status": "ok",
+          "value": 1.0
+        }
+      },
+      "name": "lexical_fuzzy_baseline",
+      "status": "ok",
+      "vector_dimension": null
+    },
+    {
+      "artifact_id": "stub-simple-hashing-encoder@1.0.0",
+      "artifact_sha256": "0c053ad3fba46875bf30c17de0a72648f6870bae251ac8040571fdb90015d228",
+      "compute_cost": {
+        "bootstrap_resamples": 50,
+        "pairs_scored": 10,
+        "vector_dimension": 16
+      },
+      "description": "pinned simple/stub hashing encoder, whole-document embedding cosine",
+      "kind": "encoder",
+      "metrics": {
+        "average_precision": {
+          "ci_high": 1.0,
+          "ci_low": 0.3274603174603175,
+          "n": 10,
+          "status": "ok",
+          "value": 0.5333333333333333
+        },
+        "pr_auc": {
+          "ci_high": 1.0,
+          "ci_low": 0.23000000000000004,
+          "n": 10,
+          "status": "ok",
+          "value": 0.40555555555555556
+        },
+        "precision_at_capacity": {
+          "ci_high": 0.7,
+          "ci_low": 0.1111111111111111,
+          "n": 10,
+          "status": "ok",
+          "value": 0.3
+        },
+        "recall_at_fixed_precision": {
+          "ci_high": null,
+          "ci_low": null,
+          "n": 10,
+          "status": "insufficient_data",
+          "value": null
+        },
+        "recall_at_k": {
+          "ci_high": 1.0,
+          "ci_low": 1.0,
+          "n": 10,
+          "status": "ok",
+          "value": 1.0
+        }
+      },
+      "name": "stub_simple_hashing_encoder",
+      "status": "ok",
+      "vector_dimension": 16
+    },
+    {
+      "artifact_id": "homework-model-hashed-ngram-shared-encoder@1.0.0",
+      "artifact_sha256": "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2",
+      "compute_cost": {
+        "bootstrap_resamples": 50,
+        "pairs_scored": 10,
+        "vector_dimension": 64
+      },
+      "description": "frozen offline hashed n-gram shared encoder, whole-document embedding cosine",
+      "kind": "encoder",
+      "metrics": {
+        "average_precision": {
+          "ci_high": 1.0,
+          "ci_low": 0.26666666666666666,
+          "n": 10,
+          "status": "ok",
+          "value": 0.4777777777777777
+        },
+        "pr_auc": {
+          "ci_high": 1.0,
+          "ci_low": 0.18333333333333335,
+          "n": 10,
+          "status": "ok",
+          "value": 0.37777777777777777
+        },
+        "precision_at_capacity": {
+          "ci_high": 0.7,
+          "ci_low": 0.1111111111111111,
+          "n": 10,
+          "status": "ok",
+          "value": 0.3
+        },
+        "recall_at_fixed_precision": {
+          "ci_high": null,
+          "ci_low": null,
+          "n": 10,
+          "status": "insufficient_data",
+          "value": null
+        },
+        "recall_at_k": {
+          "ci_high": 1.0,
+          "ci_low": 1.0,
+          "n": 10,
+          "status": "ok",
+          "value": 1.0
+        }
+      },
+      "name": "hashed_ngram_shared_encoder",
+      "status": "ok",
+      "vector_dimension": 64
+    },
+    {
+      "artifact_id": "homework-model-hashed-ngram-shared-encoder@1.0.0",
+      "artifact_sha256": "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2",
+      "compute_cost": {
+        "bootstrap_resamples": 50,
+        "pairs_scored": 10,
+        "vector_dimension": 64
+      },
+      "description": "frozen offline hashed n-gram shared encoder, maximum chunk-pair cosine",
+      "kind": "encoder",
+      "metrics": {
+        "average_precision": {
+          "ci_high": 1.0,
+          "ci_low": 0.26666666666666666,
+          "n": 10,
+          "status": "ok",
+          "value": 0.4777777777777777
+        },
+        "pr_auc": {
+          "ci_high": 1.0,
+          "ci_low": 0.18333333333333335,
+          "n": 10,
+          "status": "ok",
+          "value": 0.37777777777777777
+        },
+        "precision_at_capacity": {
+          "ci_high": 0.7,
+          "ci_low": 0.1111111111111111,
+          "n": 10,
+          "status": "ok",
+          "value": 0.3
+        },
+        "recall_at_fixed_precision": {
+          "ci_high": null,
+          "ci_low": null,
+          "n": 10,
+          "status": "insufficient_data",
+          "value": null
+        },
+        "recall_at_k": {
+          "ci_high": 1.0,
+          "ci_low": 1.0,
+          "n": 10,
+          "status": "ok",
+          "value": 1.0
+        }
+      },
+      "name": "hashed_ngram_chunked_encoder",
+      "status": "ok",
+      "vector_dimension": 64
+    }
+  ],
+  "evaluation_config": {
+    "bootstrap_resamples": 50,
+    "bootstrap_seed": 20260101,
+    "fixed_precision": 0.8,
+    "review_budget_k": 10,
+    "review_capacity": 10
+  },
+  "fixture_id": "synthetic-development-v1",
+  "manifest_fixture_id": "synthetic-development-v1",
+  "notes": [
+    "synthetic development fixture only; no authorized real data or locked-test claim",
+    "calibration and test-split records are excluded from candidate comparison",
+    "optional Qwen3-Embedding-0.6B and + LoRA experiments are not run"
+  ],
+  "schema": "homework-model.candidate-comparison/1",
+  "selected_candidate": "exact_hash_baseline",
+  "selection_rule": "highest train-split average_precision; tie-break by recall_at_k, then precision_at_capacity, then lower vector dimension, then candidate name",
+  "split": "train",
+  "synthetic": true
+}

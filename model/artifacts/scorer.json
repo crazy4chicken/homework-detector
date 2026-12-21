@@ -1,0 +1,1 @@
+{"artifact_id":"homework-model-logistic-scorer@1.0.0","bias":-2.6196146987458295,"features":["chunk_max_cosine","embedding_cosine","lexical_jaccard"],"schema":"homework-model.scoring-artifact/1","version":"1.0.0","weights":[2.7315851194240097,2.9426362369289523,-2.8026720685445823]}

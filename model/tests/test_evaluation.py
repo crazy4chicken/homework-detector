@@ -1,0 +1,340 @@
+"""Focused evaluator tests (REQ-041–REQ-045, REQ-066)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import unittest
+
+from homework_model import (
+    ABLATION_FAMILIES,
+    REQUIRED_ABLATION_FAMILIES,
+    CompanionMetadata,
+    DatasetExample,
+    EvaluationConfig,
+    EvaluationContext,
+    EvaluationError,
+    EvidenceSpan,
+    HardNegativeClass,
+    Label,
+    LinearScorer,
+    ModelEvaluator,
+    Split,
+)
+from homework_model.debug import default_artifact_dir
+
+
+def build_examples() -> list[DatasetExample]:
+    return [
+        DatasetExample("p1", "l1", "r1", Label.COPYING_POSITIVE, Split.TEST, "g1"),
+        DatasetExample("n1", "l1", "r2", Label.UNRELATED_NEGATIVE, Split.TEST, "g1"),
+        DatasetExample("p2", "l2", "r3", Label.COPYING_POSITIVE, Split.TEST, "g2"),
+        DatasetExample("n2", "l3", "r4", Label.SHARED_SOURCE_NEGATIVE, Split.TEST, "g2"),
+        DatasetExample("u1", "l5", "r6", Label.UNCERTAIN, Split.TEST, "g3"),
+    ]
+
+
+SCORES = {"p1": 0.9, "n1": 0.8, "p2": 0.4, "n2": 0.1, "u1": 0.99}
+STRATA = {
+    "p1": {"modality": "text"},
+    "n1": {"modality": "text"},
+    "p2": {"modality": "code"},
+    "n2": {"modality": "code"},
+    "u1": {"modality": "text"},
+}
+
+
+def build_metadata() -> dict[str, CompanionMetadata]:
+    return {
+        "p1": CompanionMetadata(None, False, "adj-1"),
+        "n1": CompanionMetadata(None, False, "adj-2"),
+        "p2": CompanionMetadata(None, False, "adj-3"),
+        "n2": CompanionMetadata(HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE, False, "adj-4"),
+        "u1": CompanionMetadata(None, True, "adj-5"),
+    }
+
+
+def config() -> EvaluationConfig:
+    return EvaluationConfig(
+        bootstrap_resamples=80,
+        bootstrap_seed=7,
+        review_budget_k=2,
+        review_capacity=2,
+        fixed_precision=0.8,
+        min_group_size=2,
+    )
+
+
+class MetricTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.examples = build_examples()
+        self.metadata = build_metadata()
+        self.context = EvaluationContext(raw_scores=SCORES, strata=STRATA)
+        self.evaluator = ModelEvaluator(context=self.context, config=config(), provenance={"encoder_artifact_id": "enc@1"})
+
+    def test_primary_metrics_match_hand_computed_values(self) -> None:
+        report = self.evaluator.evaluate(self.examples, self.metadata)
+        self.assertAlmostEqual(report.metrics["average_precision"].value, (1.0 + 2.0 / 3.0) / 2.0)
+        self.assertAlmostEqual(report.metrics["recall_at_k"].value, 0.5)
+        self.assertAlmostEqual(report.metrics["precision_at_capacity"].value, 0.5)
+        self.assertAlmostEqual(report.metrics["recall_at_fixed_precision"].value, 0.5)
+        self.assertAlmostEqual(report.metrics["pr_auc"].value, 0.5 + 0.5 * (0.5 + 2.0 / 3.0) / 2.0)
+        self.assertEqual(report.metrics["average_precision"].n, 4)
+
+    def test_every_primary_metric_has_ci_slice_and_coverage_context(self) -> None:
+        report = self.evaluator.evaluate(self.examples, self.metadata)
+        for name, estimate in report.metrics.items():
+            self.assertEqual(estimate.status, "ok", name)
+            self.assertIsNotNone(estimate.ci_low, name)
+            self.assertIsNotNone(estimate.ci_high, name)
+            self.assertLessEqual(estimate.ci_low, estimate.ci_high, name)
+        self.assertEqual(report.slices["modality"]["text"]["average_precision"].value, 1.0)
+        self.assertEqual(set(report.slices["modality"]), {"text", "code"})
+        self.assertEqual(report.coverage["mode"], "exhaustive")
+        self.assertEqual(report.dataset["n_uncertain_excluded"], 1)
+        self.assertEqual(report.dataset["n_usable"], 4)
+
+    def test_evaluation_is_deterministic_and_json_serializable(self) -> None:
+        first = self.evaluator.evaluate(self.examples, self.metadata)
+        second = self.evaluator.evaluate(self.examples, self.metadata)
+        self.assertEqual(first, second)
+        payload = json.dumps(first.to_dict(), sort_keys=True)
+        self.assertIn("average_precision", payload)
+        self.assertEqual(first.provenance["encoder_artifact_id"], "enc@1")
+        self.assertEqual(first.provenance["bootstrap_seed"], "7")
+
+    def test_hard_negative_fpr_is_reported_by_class(self) -> None:
+        report = self.evaluator.evaluate(self.examples, self.metadata)
+        self.assertIn("CommonLibraryOrBoilerplate", report.hard_negative_fpr)
+        estimate = report.hard_negative_fpr["CommonLibraryOrBoilerplate"]
+        self.assertEqual(estimate.value, 0.0)
+        self.assertEqual(estimate.n, 1)
+        self.assertEqual(estimate.status, "ok")
+
+    def test_synthetic_accounting_and_companion_metadata_are_used(self) -> None:
+        report = self.evaluator.evaluate(self.examples, self.metadata)
+        accounting = report.synthetic_accounting
+        self.assertTrue(accounting["supplied"])
+        self.assertEqual(accounting["synthetic"], 1)
+        self.assertEqual(accounting["real"], 4)
+        self.assertEqual(accounting["adjudication_ids"], 5)
+
+    def test_groups_overmerge_metric_uses_independent_units(self) -> None:
+        report = self.evaluator.evaluate(self.examples, self.metadata)
+        self.assertEqual(report.groups["groups"], 2)
+        self.assertEqual(report.groups["large_groups"], 2)
+        self.assertIsNotNone(report.groups["overmerge_false_high_risk_rate"])
+        self.assertEqual(report.compute_cost["examples_evaluated"], 4)
+
+    def test_missing_scores_and_mixed_splits_and_missing_metadata_errors(self) -> None:
+        empty = ModelEvaluator(context=EvaluationContext(), config=config())
+        with self.assertRaises(EvaluationError) as missing:
+            empty.evaluate(self.examples, self.metadata)
+        self.assertEqual(missing.exception.code, "missing_scores")
+
+        mixed = list(self.examples)
+        mixed[0] = DatasetExample("p1", "l1", "r1", Label.COPYING_POSITIVE, Split.CALIBRATION, "g1")
+        with self.assertRaises(EvaluationError) as mixed_error:
+            self.evaluator.evaluate(mixed, self.metadata)
+        self.assertEqual(mixed_error.exception.code, "mixed_splits")
+
+        partial = dict(self.metadata)
+        partial.pop("p1")
+        with self.assertRaises(EvaluationError) as metadata_error:
+            self.evaluator.evaluate(self.examples, partial)
+        self.assertEqual(metadata_error.exception.code, "missing_companion_metadata")
+
+    def test_evaluator_does_not_refit_or_rescore_when_scores_are_frozen(self) -> None:
+        class CountingScorer:
+            artifact_id = "counting-scorer@1"
+            artifact_sha256 = "a" * 64
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def score(self, features: dict[str, float]) -> float:  # pragma: no cover - must not be called
+                self.calls += 1
+                return 0.0
+
+        scorer = CountingScorer()
+        evaluator = ModelEvaluator(
+            scorer=scorer,  # type: ignore[arg-type]
+            context=EvaluationContext(raw_scores=SCORES, strata=STRATA),
+            config=config(),
+        )
+        report = evaluator.evaluate(self.examples, self.metadata)
+        self.assertEqual(scorer.calls, 0)
+        self.assertEqual(report.provenance["scorer_artifact_id"], "counting-scorer@1")
+        self.assertEqual(report.provenance["scorer_artifact_sha256"], "a" * 64)
+
+
+class CoverageAndAblationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.examples = build_examples()
+        self.metadata = build_metadata()
+
+    def test_candidate_coverage_is_unknown_without_exhaustive_reference(self) -> None:
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            coverage_ledger={"eligible": 10, "evaluated": 4, "not_evaluated": 6},
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(report.coverage["status"], "incomplete_coverage")
+        self.assertEqual(report.coverage["recall"]["status"], "unknown")
+        self.assertEqual(report.coverage["ledger"]["eligible"], 10)
+
+    def test_candidate_recall_uses_exhaustive_reference(self) -> None:
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            coverage_ledger={"eligible": 5, "evaluated": 3},
+            exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2", "x"}),
+            candidate_evaluated_ids=frozenset({"p1", "n1", "p2"}),
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertAlmostEqual(report.coverage["recall"]["value"], 3.0 / 5.0)
+        self.assertEqual(report.coverage["recall"]["status"], "ok")
+
+    def test_ablation_registry_has_twelve_required_families(self) -> None:
+        self.assertEqual(len(REQUIRED_ABLATION_FAMILIES), 12)
+        self.assertIn("cohort_normalization", REQUIRED_ABLATION_FAMILIES)
+        self.assertIn("calibration", REQUIRED_ABLATION_FAMILIES)
+
+    def test_complete_ablation_matrix_has_no_missing_families(self) -> None:
+        ablation_scores = {
+            f"{family}:{variant}": SCORES
+            for family, variants in ABLATION_FAMILIES.items()
+            for variant in variants
+        }
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            ablation_scores=ablation_scores,
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(report.ablation_matrix_missing, ())
+        self.assertEqual(len(report.ablations), len(ablation_scores))
+        for entry in report.ablations.values():
+            self.assertEqual(entry["status"], "ok")
+            self.assertIsNotNone(entry["metrics"]["average_precision"])
+            self.assertEqual(entry["compute_cost"]["examples_scored"], 4)
+
+    def test_ablations_report_metrics_and_missing_families(self) -> None:
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            ablation_scores={
+                "cohort_normalization:off": SCORES,
+                "cohort_normalization:on": SCORES,
+            },
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertIn("cohort_normalization:off", report.ablations)
+        self.assertIn("cohort_normalization:on", report.ablations)
+        self.assertAlmostEqual(
+            report.ablations["cohort_normalization:on"]["metrics"]["average_precision"],
+            report.metrics["average_precision"].value,
+        )
+        self.assertNotIn("cohort_normalization", report.ablation_matrix_missing)
+        self.assertEqual(len(report.ablation_matrix_missing), 11)
+        self.assertEqual(report.ablations["cohort_normalization:on"]["compute_cost"]["examples_scored"], 4)
+
+    def test_unknown_ablation_family_is_rejected(self) -> None:
+        context = EvaluationContext(raw_scores=SCORES, ablation_scores={"unknown_family:on": SCORES})
+        with self.assertRaises(EvaluationError) as context_error:
+            ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(context_error.exception.code, "unknown_ablation_family")
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.examples = [build_examples()[0], build_examples()[1], build_examples()[2]]
+        self.metadata = build_metadata()
+        self.content = {
+            "l1": b"alpha beta gamma",
+            "r1": b"alpha beta delta",
+            "r2": b"unrelated words",
+            "l2": b"another sample",
+            "r3": b"another example",
+        }
+
+    def resolver(self, submission_id: str) -> bytes:
+        return self.content[submission_id]
+
+    def make_context(self, predicted: dict[str, tuple[EvidenceSpan, ...]], gold: dict[str, tuple[EvidenceSpan, ...]]) -> EvaluationContext:
+        return EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans=gold,
+            predicted_spans=predicted,
+            content_resolver=self.resolver,
+        )
+
+    def test_evidence_span_precision_recall_iou_and_validity(self) -> None:
+        left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
+        right_hash = hashlib.sha256(self.content["r1"]).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash), EvidenceSpan("right", 0, 10, right_hash))}
+        predicted = {"p1": (EvidenceSpan("left", 0, 10), EvidenceSpan("right", 0, 10))}
+        report = ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        evidence = report.evidence
+        self.assertEqual(evidence["status"], "ok")
+        self.assertEqual(evidence["offset_validity"], 1.0)
+        self.assertEqual(evidence["hash_validity"], 1.0)
+        self.assertEqual(evidence["offset_hash_validity"], 1.0)
+        self.assertEqual(evidence["span_precision"], 1.0)
+        self.assertEqual(evidence["span_recall"], 1.0)
+        self.assertEqual(evidence["mean_iou"], 1.0)
+        self.assertEqual(evidence["top_evidence_contains_copied_passage_rate"], 1.0)
+
+    def test_invalid_span_offset_or_hash_fails_validity(self) -> None:
+        wrong_hash = "0" * 64
+        gold = {"p1": (EvidenceSpan("left", 0, 10, wrong_hash),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, 999),)}
+        report = ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertEqual(report.evidence["status"], "failed")
+        self.assertLess(report.evidence["offset_validity"], 1.0)
+        self.assertLess(report.evidence["hash_validity"], 1.0)
+
+    def test_evidence_unavailable_without_spans(self) -> None:
+        report = ModelEvaluator(
+            context=EvaluationContext(raw_scores=SCORES, strata=STRATA), config=config()
+        ).evaluate(self.examples, self.metadata)
+        self.assertEqual(report.evidence["status"], "unavailable")
+
+
+class ProtocolAndIntegrityTests(unittest.TestCase):
+    def test_evaluator_conforms_to_protocol_and_does_not_mutate_inputs(self) -> None:
+        from homework_model import Evaluator
+
+        examples = build_examples()
+        before = list(examples)
+        scores = dict(SCORES)
+        evaluator = ModelEvaluator(context=EvaluationContext(raw_scores=scores, strata=STRATA), config=config())
+        self.assertIsInstance(evaluator, Evaluator)
+        evaluator.evaluate(examples, build_metadata())
+        self.assertEqual(examples, before)
+        self.assertEqual(scores, SCORES)
+
+    def test_frozen_scorer_provenance_is_reported_and_unchanged(self) -> None:
+        scorer = LinearScorer.load(default_artifact_dir() / "scorer.json")
+        before = scorer.artifact_sha256
+        evaluator = ModelEvaluator(
+            scorer=scorer,
+            context=EvaluationContext(raw_scores=SCORES, strata=STRATA),
+            config=config(),
+        )
+        report = evaluator.evaluate(build_examples(), build_metadata())
+        self.assertEqual(scorer.artifact_sha256, before)
+        self.assertEqual(report.provenance["scorer_artifact_sha256"], before)
+        self.assertEqual(report.provenance["evaluator_version"], "1.0.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

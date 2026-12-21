@@ -1,0 +1,707 @@
+{
+  "fixture_id": "synthetic-development-v1",
+  "report": {
+    "ablation_matrix_missing": [
+      "exact_hash_baseline",
+      "lexical_fuzzy_baseline",
+      "whole_document_pooling",
+      "chunked_shared_encoder",
+      "cohort_normalization",
+      "normalization_view_variants",
+      "chunk_size_overlap_variants",
+      "aggregation",
+      "common_source_handling",
+      "evaluation_mode",
+      "small_cohort_fallback",
+      "calibration"
+    ],
+    "ablations": {},
+    "calibration": {
+      "applicability_domain": {
+        "assignment_family=programming": [
+          -2.6205859773671936,
+          0.22971763996144667
+        ],
+        "assignment_family=writing": [
+          -2.7655092971507518,
+          0.3665019148021047
+        ],
+        "cohort_size=large": [
+          -2.6205859773671936,
+          0.22971763996144667
+        ],
+        "cohort_size=small": [
+          -2.7655092971507518,
+          0.3665019148021047
+        ],
+        "global": [
+          -2.7655092971507518,
+          0.3665019148021047
+        ],
+        "language=en": [
+          -2.7655092971507518,
+          0.3665019148021047
+        ],
+        "length=medium": [
+          -2.7655092971507518,
+          0.3665019148021047
+        ],
+        "modality=code": [
+          -2.6205859773671936,
+          0.22971763996144667
+        ],
+        "modality=text": [
+          -2.7655092971507518,
+          0.3665019148021047
+        ]
+      },
+      "artifact_id": "homework-model-platt-calibrator@1.0.0",
+      "artifact_sha256": "65b692c2571c549f2668aa2d1786d8aa9f81daf5b9d05b1da7d61d4841bf88de",
+      "base_rate": 0.3333333333333333,
+      "outcome_status_counts": {
+        "calibrated": 5,
+        "fully_explained": 2,
+        "uncalibrated": 2
+      },
+      "quality": {
+        "brier": 0.2307896111687009,
+        "ece": 0.34356921666474666,
+        "interval_coverage": 0.5,
+        "log_loss": 1.055318606722283,
+        "n_held_out": 12,
+        "reliability_bins": [
+          {
+            "count": 5,
+            "lower": 0.0,
+            "mean_predicted": 0.04872655875564821,
+            "observed_rate": 0.0,
+            "upper": 0.1
+          },
+          {
+            "count": 1,
+            "lower": 0.1,
+            "mean_predicted": 0.16944691819433766,
+            "observed_rate": 0.0,
+            "upper": 0.2
+          },
+          {
+            "count": 0,
+            "lower": 0.2,
+            "mean_predicted": null,
+            "observed_rate": null,
+            "upper": 0.3
+          },
+          {
+            "count": 0,
+            "lower": 0.3,
+            "mean_predicted": null,
+            "observed_rate": null,
+            "upper": 0.4
+          },
+          {
+            "count": 1,
+            "lower": 0.4,
+            "mean_predicted": 0.47237135892465015,
+            "observed_rate": 1.0,
+            "upper": 0.5
+          },
+          {
+            "count": 2,
+            "lower": 0.5,
+            "mean_predicted": 0.5876126750973072,
+            "observed_rate": 1.0,
+            "upper": 0.6
+          },
+          {
+            "count": 1,
+            "lower": 0.6,
+            "mean_predicted": 0.6282453370637902,
+            "observed_rate": 1.0,
+            "upper": 0.7
+          },
+          {
+            "count": 0,
+            "lower": 0.7,
+            "mean_predicted": null,
+            "observed_rate": null,
+            "upper": 0.8
+          },
+          {
+            "count": 0,
+            "lower": 0.8,
+            "mean_predicted": null,
+            "observed_rate": null,
+            "upper": 0.9
+          },
+          {
+            "count": 2,
+            "lower": 0.9,
+            "mean_predicted": 0.9927964670937179,
+            "observed_rate": 0.0,
+            "upper": 1.0
+          }
+        ],
+        "status": "ok"
+      },
+      "reference_population": "authorized calibration split; see applicability domain and support counts",
+      "risk_band_policy": "core-owned thresholds; model calibration emits no risk band",
+      "status": "ok",
+      "stratum_names": [
+        "assignment_family",
+        "cohort_size",
+        "language",
+        "length",
+        "modality"
+      ],
+      "support_counts": {
+        "assignment_family=programming": 6,
+        "assignment_family=writing": 6,
+        "cohort_size=large": 6,
+        "cohort_size=small": 6,
+        "global": 12,
+        "language=en": 12,
+        "length=medium": 12,
+        "modality=code": 6,
+        "modality=text": 6
+      },
+      "target": "copying_positive"
+    },
+    "compute_cost": {
+      "ablations_evaluated": 0,
+      "bootstrap_metric_evaluations": 2400,
+      "bootstrap_resamples": 200,
+      "examples_evaluated": 9,
+      "examples_total": 10
+    },
+    "coverage": {
+      "ledger": {},
+      "mode": "exhaustive",
+      "recall": {
+        "ci_high": null,
+        "ci_low": null,
+        "n": 0,
+        "status": "not_applicable",
+        "value": 1.0
+      },
+      "status": "exhaustive"
+    },
+    "dataset": {
+      "by_label": {
+        "copying_positive": 3,
+        "permitted_collaboration_negative": 1,
+        "shared_source_negative": 1,
+        "uncertain": 1,
+        "unrelated_negative": 4
+      },
+      "by_split": {
+        "test": 10
+      },
+      "n_examples": 10,
+      "n_uncertain_excluded": 1,
+      "n_usable": 9
+    },
+    "evaluator_version": "1.0.0",
+    "evidence": {
+      "gold_spans": 4,
+      "hash_validity": 1.0,
+      "matched_spans": 4,
+      "mean_iou": 1.0,
+      "offset_hash_validity": 1.0,
+      "offset_validity": 1.0,
+      "predicted_spans": 4,
+      "span_precision": 1.0,
+      "span_recall": 1.0,
+      "status": "ok",
+      "top_evidence_contains_copied_passage_rate": 1.0,
+      "top_evidence_examples": 4,
+      "total_spans": 8
+    },
+    "groups": {
+      "false_high_risk_rate": 1.0,
+      "groups": 4,
+      "large_group_negatives": 6,
+      "large_groups": 4,
+      "min_group_size": 2,
+      "overmerge_false_high_risk_rate": 1.0,
+      "status": "ok",
+      "threshold": -2.7518773515246826
+    },
+    "hard_negative_fpr": {
+      "PermittedGroupWork": {
+        "ci_high": null,
+        "ci_low": null,
+        "n": 1,
+        "status": "ok",
+        "value": 1.0
+      },
+      "StarterFileOrTemplate": {
+        "ci_high": null,
+        "ci_low": null,
+        "n": 1,
+        "status": "ok",
+        "value": 1.0
+      }
+    },
+    "label_definitions": {
+      "copying_positive": "adjudicated copying positive (ranking target class 1)",
+      "permitted_collaboration_negative": "fully explained permitted-collaboration negative",
+      "shared_source_negative": "fully explained shared-source negative",
+      "uncertain": "uncertain; excluded from metric aggregation",
+      "unrelated_negative": "unrelated negative (target class 0)"
+    },
+    "metrics": {
+      "average_precision": {
+        "ci_high": 1.0,
+        "ci_low": 0.25,
+        "n": 9,
+        "status": "ok",
+        "value": 0.5333333333333333
+      },
+      "pr_auc": {
+        "ci_high": 1.0,
+        "ci_low": 0.125,
+        "n": 9,
+        "status": "ok",
+        "value": 0.40555555555555556
+      },
+      "precision_at_capacity": {
+        "ci_high": 0.5,
+        "ci_low": 0.125,
+        "n": 9,
+        "status": "ok",
+        "value": 0.3333333333333333
+      },
+      "recall_at_fixed_precision": {
+        "ci_high": null,
+        "ci_low": null,
+        "n": 9,
+        "status": "insufficient_data",
+        "value": null
+      },
+      "recall_at_k": {
+        "ci_high": 1.0,
+        "ci_low": 1.0,
+        "n": 9,
+        "status": "ok",
+        "value": 1.0
+      }
+    },
+    "provenance": {
+      "bootstrap_resamples": "200",
+      "bootstrap_seed": "20260101",
+      "calibrator_artifact_id": "homework-model-platt-calibrator@1.0.0",
+      "calibrator_artifact_sha256": "65b692c2571c549f2668aa2d1786d8aa9f81daf5b9d05b1da7d61d4841bf88de",
+      "confidence_level": "0.95",
+      "encoder_artifact_id": "homework-model-hashed-ngram-shared-encoder@1.0.0",
+      "encoder_artifact_sha256": "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2",
+      "evaluator_version": "1.0.0",
+      "fixed_precision": "0.8",
+      "fixture_id": "synthetic-development-v1",
+      "review_budget_k": "10",
+      "review_capacity": "10",
+      "scorer_artifact_id": "homework-model-logistic-scorer@1.0.0",
+      "scorer_artifact_sha256": "c68b46256efdeb9a6332aeca0ab845949712b7c2de6758be210bfb35047992b8"
+    },
+    "slices": {
+      "assignment_family": {
+        "programming": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.5,
+            "ci_low": 0.5,
+            "n": 2,
+            "status": "ok",
+            "value": 0.5
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          }
+        },
+        "writing": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 0.33333333333333326,
+            "n": 7,
+            "status": "ok",
+            "value": 0.5
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 0.16666666666666663,
+            "n": 7,
+            "status": "ok",
+            "value": 0.3333333333333333
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.42857142857142855,
+            "ci_low": 0.0,
+            "n": 7,
+            "status": "ok",
+            "value": 0.2857142857142857
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 7,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 7,
+            "status": "ok",
+            "value": 1.0
+          }
+        }
+      },
+      "cohort_size": {
+        "large": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.5,
+            "ci_low": 0.5,
+            "n": 2,
+            "status": "ok",
+            "value": 0.5
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 2,
+            "status": "ok",
+            "value": 1.0
+          }
+        },
+        "small": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 0.33333333333333326,
+            "n": 7,
+            "status": "ok",
+            "value": 0.5
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 0.16666666666666663,
+            "n": 7,
+            "status": "ok",
+            "value": 0.3333333333333333
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.42857142857142855,
+            "ci_low": 0.0,
+            "n": 7,
+            "status": "ok",
+            "value": 0.2857142857142857
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 7,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 7,
+            "status": "ok",
+            "value": 1.0
+          }
+        }
+      },
+      "language": {
+        "en": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 0.25,
+            "n": 9,
+            "status": "ok",
+            "value": 0.5333333333333333
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 0.125,
+            "n": 9,
+            "status": "ok",
+            "value": 0.40555555555555556
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.5,
+            "ci_low": 0.125,
+            "n": 9,
+            "status": "ok",
+            "value": 0.3333333333333333
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 9,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 9,
+            "status": "ok",
+            "value": 1.0
+          }
+        }
+      },
+      "length": {
+        "medium": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 0.25,
+            "n": 7,
+            "status": "ok",
+            "value": 0.5333333333333333
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 0.125,
+            "n": 7,
+            "status": "ok",
+            "value": 0.40555555555555556
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.75,
+            "ci_low": 0.2,
+            "n": 7,
+            "status": "ok",
+            "value": 0.42857142857142855
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 7,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 7,
+            "status": "ok",
+            "value": 1.0
+          }
+        },
+        "short": {
+          "average_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 2,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "pr_auc": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 2,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.0,
+            "ci_low": 0.0,
+            "n": 2,
+            "status": "ok",
+            "value": 0.0
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 2,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "recall_at_k": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 2,
+            "status": "insufficient_data",
+            "value": null
+          }
+        }
+      },
+      "modality": {
+        "code": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 1,
+            "status": "ok",
+            "value": 1.0
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 1,
+            "status": "ok",
+            "value": 1.0
+          },
+          "precision_at_capacity": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 1,
+            "status": "ok",
+            "value": 1.0
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 1,
+            "status": "ok",
+            "value": 1.0
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 1,
+            "status": "ok",
+            "value": 1.0
+          }
+        },
+        "mixed": {
+          "average_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 1,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "pr_auc": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 1,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.0,
+            "ci_low": 0.0,
+            "n": 1,
+            "status": "ok",
+            "value": 0.0
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 1,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "recall_at_k": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 1,
+            "status": "insufficient_data",
+            "value": null
+          }
+        },
+        "text": {
+          "average_precision": {
+            "ci_high": 1.0,
+            "ci_low": 0.33333333333333326,
+            "n": 7,
+            "status": "ok",
+            "value": 0.5
+          },
+          "pr_auc": {
+            "ci_high": 1.0,
+            "ci_low": 0.16666666666666663,
+            "n": 7,
+            "status": "ok",
+            "value": 0.3333333333333333
+          },
+          "precision_at_capacity": {
+            "ci_high": 0.42857142857142855,
+            "ci_low": 0.0,
+            "n": 7,
+            "status": "ok",
+            "value": 0.2857142857142857
+          },
+          "recall_at_fixed_precision": {
+            "ci_high": null,
+            "ci_low": null,
+            "n": 7,
+            "status": "insufficient_data",
+            "value": null
+          },
+          "recall_at_k": {
+            "ci_high": 1.0,
+            "ci_low": 1.0,
+            "n": 7,
+            "status": "ok",
+            "value": 1.0
+          }
+        }
+      }
+    },
+    "split": "test",
+    "split_provenance": {
+      "split": "test",
+      "split_proof": {
+        "kind": "synthetic-fixture",
+        "note": "not a real custody record; synthetic development fixture only"
+      },
+      "split_proof_supplied": true
+    },
+    "synthetic_accounting": {
+      "adjudication_ids": 10,
+      "fraction_synthetic": 1.0,
+      "real": 0,
+      "supplied": true,
+      "synthetic": 10
+    }
+  },
+  "schema": "homework-model.development-evaluation-report/1",
+  "scope": "synthetic development fixture only; not a formal locked-test evaluation",
+  "synthetic": true
+}
