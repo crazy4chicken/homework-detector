@@ -1,8 +1,14 @@
-//! Standalone typed domain contracts for the homework copying-risk detection engine.
+//! Standalone typed domain contracts and immutable run preparation for the
+//! homework copying-risk detection engine.
 //!
-//! This crate intentionally contains public types and boundary traits only. It does
-//! not implement detection, HTTP, persistence, or model execution, and has no
-//! third-party dependencies.
+//! This crate contains public domain types, input validation helpers, immutable
+//! content snapshots, and exhaustive pair enumeration. It does not implement
+//! detection scoring, HTTP, persistence, or model execution.
+
+mod pairs;
+mod prepare;
+mod snapshot;
+mod validation;
 
 pub mod coverage;
 pub mod detection;
@@ -17,8 +23,11 @@ pub use detection::*;
 pub use evidence::*;
 pub use input::*;
 pub use model::*;
+pub use pairs::ExhaustivePair;
+pub use prepare::{PreparedRun, SnapshotSource, SnapshotSubmission};
 pub use review::*;
 pub use risk::*;
+pub use snapshot::SnapshotFile;
 
 /// Opaque string identifier. No ordering or meaning is implied.
 pub type Id = String;

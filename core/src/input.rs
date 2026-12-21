@@ -75,6 +75,8 @@ pub struct DetectionScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrossCohortAuthorization {
     pub authorization_id: Id,
+    pub assignment_id: Id,
+    pub cohort_ids: Vec<Id>,
     pub authorized_by: Id,
     pub recorded_at: Timestamp,
 }
@@ -143,8 +145,10 @@ pub enum ExclusionReason {
     UnsafePath,
     UnsupportedMedia,
     Undecodable,
+    HashMismatch,
     Oversized,
     DuplicateSubmissionId,
+    DuplicateFileId,
     MissingScope,
     UnauthorizedCrossCohort,
     Other,
@@ -161,9 +165,11 @@ pub struct VersionManifest {
     pub candidate_index_parameters: Vec<NamedParameter>,
     pub encoder_artifact_id: String,
     pub encoder_artifact_sha256: Sha256,
+    pub tokenizer_revision: String,
     pub calibration_version: Option<String>,
     pub threshold_policy_version: String,
     pub configuration_version: String,
     pub random_seed: u64,
     pub runtime_version: String,
+    pub handoff_version: String,
 }
