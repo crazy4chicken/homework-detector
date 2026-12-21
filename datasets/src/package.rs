@@ -25,7 +25,7 @@ pub const MAX_TOTAL_DECODED_BYTES: u64 = 33_554_432;
 /// resolver (`model/src/homework_model/pilot_package.py`).
 pub const PACKAGE_SCHEMA_VERSION: &str = "1";
 
-fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
+pub(crate) fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
     if !value.is_ascii() {
         return None;
     }
