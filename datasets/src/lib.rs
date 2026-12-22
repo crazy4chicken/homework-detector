@@ -46,6 +46,22 @@ pub use splitter::{
 
 pub const NEAR_DUPLICATE_VERSION: &str = "homework-datasets/near-duplicate/v1";
 
+/// Package scope kind recorded in the split proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageKind {
+    Full,
+    DevelopmentSubset,
+}
+
+impl PackageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::DevelopmentSubset => "development_subset",
+        }
+    }
+}
+
 /// Assignment/cohort data scope for ingesting labeled examples (REQ-006, REQ-046).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatasetScope {

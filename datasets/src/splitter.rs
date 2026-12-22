@@ -65,6 +65,9 @@ impl GroupedSplitPlan {
     /// the sealing layer.
     pub fn apply_to_proof(&self, proof: &mut SplitProof) {
         proof.near_duplicate_version = crate::NEAR_DUPLICATE_VERSION.to_owned();
+        proof.package_kind = crate::PackageKind::Full;
+        proof.source_package_sha256 = None;
+        proof.source_split_proof_sha256 = None;
         proof.target_group_counts = self.target_group_counts.clone();
         proof.actual_group_counts = self.actual_group_counts.clone();
         proof.target_example_counts = self.target_example_counts.clone();

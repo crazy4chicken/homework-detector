@@ -7,8 +7,8 @@ use homework_datasets::{
     EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus,
     ExampleMetadata, ExampleStratum, ForcedConstraints, GenerationProvenance, HardNegativeClass,
     HeldOutUnitKind, InMemoryAuthorizedContentResolver, Label, LeakageUnit, LeakageUnitKind,
-    ReportValue, ResolvedContent, Side, Split, SplitExample, SplitProof, StoredContentFile,
-    StoredExampleContent, SupportingSpan, is_safe_package_path,
+    PackageKind, ReportValue, ResolvedContent, Side, Split, SplitExample, SplitProof,
+    StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -231,6 +231,9 @@ fn valid_bundle() -> EvaluationBundle {
             adjudication_sha256: hex_hash(203),
             content_manifest_sha256: hex_hash(204),
             immutable_version: "bundle-fixture-1/1.0.0".to_owned(),
+            package_kind: PackageKind::Full,
+            source_package_sha256: None,
+            source_split_proof_sha256: None,
         },
         content_manifest: ContentManifest { entries },
     };
@@ -265,6 +268,18 @@ fn valid_bundle_passes_relational_validation() {
     assert_invalid(
         &wrong_counts,
         DatasetError::InvalidInput("hard_negative_class_count_mismatch"),
+    );
+    let mut full_with_source = valid_bundle();
+    full_with_source.split_proof.source_package_sha256 = Some(hex_hash(7));
+    assert_invalid(
+        &full_with_source,
+        DatasetError::InvalidInput("full_package_source_hash_present"),
+    );
+    let mut subset_without_source = valid_bundle();
+    subset_without_source.split_proof.package_kind = PackageKind::DevelopmentSubset;
+    assert_invalid(
+        &subset_without_source,
+        DatasetError::InvalidInput("invalid_package_source_hashes"),
     );
 }
 

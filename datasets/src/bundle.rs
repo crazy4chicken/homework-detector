@@ -118,6 +118,9 @@ pub struct SplitProof {
     pub adjudication_sha256: String,
     pub content_manifest_sha256: String,
     pub immutable_version: String,
+    pub package_kind: crate::PackageKind,
+    pub source_package_sha256: Option<String>,
+    pub source_split_proof_sha256: Option<String>,
 }
 
 impl SplitProof {
@@ -132,6 +135,31 @@ impl SplitProof {
             return Err(DatasetError::InvalidInput("invalid_near_duplicate_version"));
         }
         require_present(&self.immutable_version, "missing_immutable_version")?;
+        let valid_source_hash = |value: &Option<String>| {
+            value.as_deref().is_some_and(|digest| {
+                is_sha256_hex(digest)
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        };
+        match self.package_kind {
+            crate::PackageKind::Full => {
+                if self.source_package_sha256.is_some() || self.source_split_proof_sha256.is_some()
+                {
+                    return Err(DatasetError::InvalidInput(
+                        "full_package_source_hash_present",
+                    ));
+                }
+            }
+            crate::PackageKind::DevelopmentSubset => {
+                if !valid_source_hash(&self.source_package_sha256)
+                    || !valid_source_hash(&self.source_split_proof_sha256)
+                {
+                    return Err(DatasetError::InvalidInput("invalid_package_source_hashes"));
+                }
+            }
+        }
         for class in HardNegativeClass::ALL {
             let counts =
                 self.hard_negative_class_counts

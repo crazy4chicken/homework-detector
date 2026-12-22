@@ -428,6 +428,21 @@ fn split_proof_json(proof: &SplitProof) -> String {
     push_json_string(&mut output, &proof.content_manifest_sha256);
     output.push_str(",\"immutable_version\":");
     push_json_string(&mut output, &proof.immutable_version);
+    output.push_str(",\"package_kind\":");
+    push_json_string(&mut output, proof.package_kind.as_str());
+    for (name, value) in [
+        ("source_package_sha256", &proof.source_package_sha256),
+        (
+            "source_split_proof_sha256",
+            &proof.source_split_proof_sha256,
+        ),
+    ] {
+        output.push_str(&format!(",\"{name}\":"));
+        match value {
+            Some(digest) => push_json_string(&mut output, digest),
+            None => output.push_str("null"),
+        }
+    }
     output.push('}');
     output
 }
