@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,66 @@ __all__ = ["MANIFEST_SCHEMA", "verify_frozen_package"]
 
 MANIFEST_SCHEMA = "homework-model.artifact-manifest/1"
 _REQUIRED_TOLERANCE = ("cosine", "score", "probability")
+_REQUIRED_ARTIFACTS = ("encoder", "scorer", "calibrator")
+
+
+def _artifact_file_path(value: object) -> str:
+    """Require a plain artifact filename resolved directly inside the package."""
+    if not isinstance(value, str) or not value:
+        raise ArtifactError("artifact filename must be a non-empty string", code="invalid_artifact_entry")
+    if (
+        Path(value).is_absolute()
+        or Path(value).name != value
+        or value in (".", "..")
+        or "/" in value
+        or "\\" in value
+    ):
+        raise ArtifactError(
+            "artifact filename must stay inside the artifact directory",
+            code="invalid_artifact_path",
+        )
+    return value
+
+
+def _load_manifest(directory: Path) -> Mapping[str, Any]:
+    """Read and type-check the frozen manifest without touching artifacts."""
+    manifest_path = directory / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ArtifactError("frozen manifest is not readable", code="missing_manifest") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ArtifactError("frozen manifest is not valid JSON", code="invalid_manifest") from exc
+    if not isinstance(manifest, Mapping):
+        raise ArtifactError("frozen manifest must be a JSON object", code="invalid_manifest")
+    if manifest.get("schema") != MANIFEST_SCHEMA:
+        raise ArtifactError("unsupported frozen manifest schema", code="invalid_manifest_schema")
+    return manifest
+
+
+def _required_artifact_entries(
+    manifest: Mapping[str, Any], directory: Path
+) -> Mapping[str, Mapping[str, Any]]:
+    """Validate required artifact entries and return them after path checks."""
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, Mapping):
+        raise ArtifactError("frozen manifest artifacts entry is invalid", code="invalid_artifact_entry")
+    entries: dict[str, Mapping[str, Any]] = {}
+    for name in _REQUIRED_ARTIFACTS:
+        entry = artifacts.get(name)
+        if not isinstance(entry, Mapping) or any(
+            not isinstance(entry.get(field), str) or not entry[field]
+            for field in ("file", "artifact_id", "sha256")
+        ):
+            raise ArtifactError(
+                f"frozen manifest {name} artifact entry is incomplete", code="invalid_artifact_entry"
+            )
+        _artifact_file_path(entry["file"])
+        candidate = directory / entry["file"]
+        if not candidate.is_file() or candidate.is_symlink():
+            raise ArtifactError("artifact file is not a regular package file", code="invalid_artifact_path")
+        entries[name] = entry
+    return entries
 
 
 def _package_root() -> Path:
@@ -33,27 +95,24 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
     with a stable code on any mismatch.
     """
     directory = Path(artifact_dir) if artifact_dir is not None else _debug.default_artifact_dir()
-    manifest_path = directory / "manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise ArtifactError("frozen manifest is not readable", code="missing_manifest") from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ArtifactError("frozen manifest is not valid JSON", code="invalid_manifest") from exc
-    if manifest.get("schema") != MANIFEST_SCHEMA:
-        raise ArtifactError("unsupported frozen manifest schema", code="invalid_manifest_schema")
-
+    manifest = _load_manifest(directory)
+    artifacts = _required_artifact_entries(manifest, directory)
     encoder, scorer, calibrator, loaded_manifest = _debug.load_frozen_bundle(directory)
     if manifest.get("evaluator_version") != EVALUATOR_VERSION:
         raise ArtifactError("evaluator version does not match frozen manifest", code="evaluator_version_mismatch")
     tolerance = manifest.get("tolerance")
-    if not isinstance(tolerance, dict) or any(
-        not isinstance(tolerance.get(name), (int, float))
-        or isinstance(tolerance.get(name), bool)
+    if not isinstance(tolerance, Mapping) or any(name not in tolerance for name in _REQUIRED_TOLERANCE):
+        raise ArtifactError("manifest tolerance is missing required numeric entries", code="missing_tolerance")
+    if any(
+        isinstance(tolerance[name], bool)
+        or not isinstance(tolerance[name], (int, float))
+        or not math.isfinite(float(tolerance[name]))
         or float(tolerance[name]) < 0
         for name in _REQUIRED_TOLERANCE
     ):
-        raise ArtifactError("manifest tolerance is missing required numeric entries", code="missing_tolerance")
+        raise ArtifactError(
+            "manifest tolerance entries must be finite non-negative numbers", code="invalid_tolerance"
+        )
     lock_hash = manifest.get("uv_lock_sha256")
     if not isinstance(lock_hash, str) or not lock_hash:
         raise ArtifactError("manifest is missing uv_lock_sha256", code="missing_lockfile_hash")
@@ -69,7 +128,12 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
         if not protocol_path.is_file() or normalized_text_sha256(protocol_path.read_bytes()) != protocol_hash:
             raise ArtifactError("evaluation protocol hash does not match manifest", code="protocol_hash_mismatch")
     ablation_families = manifest.get("ablation_families")
-    if not isinstance(ablation_families, list) or set(ablation_families) != set(REQUIRED_ABLATION_FAMILIES):
+    if (
+        not isinstance(ablation_families, list)
+        or any(not isinstance(name, str) for name in ablation_families)
+        or set(ablation_families) != set(REQUIRED_ABLATION_FAMILIES)
+        or len(ablation_families) != len(REQUIRED_ABLATION_FAMILIES)
+    ):
         raise ArtifactError("manifest ablation family registry does not match", code="ablation_registry_mismatch")
     seeds = manifest.get("seeds")
     if (
@@ -130,12 +194,7 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
                 "manifest calibration report schema does not match",
                 code="invalid_calibration_report_schema",
             )
-        report_file = report_entry["file"]
-        if Path(report_file).name != report_file or report_file in (".", ".."):
-            raise ArtifactError(
-                "manifest calibration report path must stay inside the artifact directory",
-                code="invalid_calibration_report_entry",
-            )
+        report_file = _artifact_file_path(report_entry["file"])
         calibrator_entry = manifest["artifacts"]["calibrator"]
         scorer_entry = manifest["artifacts"]["scorer"]
         if (

@@ -201,7 +201,7 @@ class DevelopmentPackageTests(unittest.TestCase):
                 (lambda entry: entry.update(schema="homework-model.other/1"), "invalid_calibration_report_schema"),
                 (lambda entry: entry.update(sha256="0" * 64), "calibration_report_hash_mismatch"),
                 (lambda entry: entry.pop("sha256"), "invalid_calibration_report_entry"),
-                (lambda entry: entry.update(file="../escape.json"), "invalid_calibration_report_entry"),
+                (lambda entry: entry.update(file="../escape.json"), "invalid_artifact_path"),
             ]
             for mutate, code in cases:
                 with self.subTest(code=code):
