@@ -74,6 +74,7 @@ class CompanionMetadata:
     hard_negative_class: HardNegativeClass | None
     synthetic: bool
     adjudication_id: str
+    component_id: str | None = None
 
 
 CompanionMetadataMap = Mapping[str, CompanionMetadata]

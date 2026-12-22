@@ -583,6 +583,8 @@ def fit_calibrator(
     strata: Mapping[str, Mapping[str, str]] | None = None,
     calibration_parts: Mapping[str, str] | None = None,
     synthetic: Mapping[str, bool] | None = None,
+    component_ids: Mapping[str, str] | None = None,
+    not_evaluated: Mapping[str, bool] | None = None,
     min_positives: int = MIN_POSITIVES,
     min_negatives: int = MIN_NEGATIVES,
     min_groups: int = MIN_GROUPS,
@@ -602,9 +604,11 @@ def fit_calibrator(
     strata_map = strata or {}
     synthetic_map = synthetic or {}
     parts_map = calibration_parts or {}
+    component_map = component_ids or {}
+    not_evaluated_map = not_evaluated or {}
     seen_ids: set[str] = set()
     rows: list[tuple[DatasetExample, float, float, str]] = []
-    excluded = {"uncertain": 0, "synthetic": 0}
+    excluded = {"uncertain": 0, "synthetic": 0, "not_evaluated": 0}
     for example in examples:
         if not isinstance(example, DatasetExample):
             raise CalibrationError("examples must be DatasetExample records", code="invalid_example")
@@ -627,6 +631,14 @@ def fit_calibrator(
         if synthetic_map.get(example.example_id, False):
             excluded["synthetic"] += 1
             continue
+        if not_evaluated_map.get(example.example_id, False):
+            excluded["not_evaluated"] += 1
+            continue
+        component_id = component_map.get(example.example_id)
+        if not isinstance(component_id, str) or not component_id:
+            raise CalibrationError(
+                "companion component_id is required for calibration", code="missing_component_id"
+            )
         part = parts_map.get(example.example_id)
         if part is None:
             raise CalibrationError(
@@ -678,8 +690,8 @@ def fit_calibrator(
         fit_neg = len(group_fit) - fit_pos
         check_pos = sum(1 for row in group_check if row[2] == 1.0)
         check_neg = len(group_check) - check_pos
-        fit_groups = _groups([row[0] for row in group_fit])
-        check_groups = _groups([row[0] for row in group_check])
+        fit_groups = len({component_map[row[0].example_id] for row in group_fit})
+        check_groups = len({component_map[row[0].example_id] for row in group_check})
         record = SupportRecord(
             key="",
             fit_positives=fit_pos,

@@ -174,6 +174,7 @@ def build_development_fixture() -> dict[str, Any]:
             "hard_negative_class": _HARD_NEGATIVE_BY_LABEL.get(label),
             "synthetic": True,
             "adjudication_id": f"adj-{example_id}",
+            "component_id": group,
         }
         modality = _pair_modality(left_id, right_id)
         strata[example_id] = {

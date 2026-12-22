@@ -43,6 +43,7 @@ from .errors import (
     TrainingError,
     ValidationError,
 )
+from .exclusions import EXCLUSION_REASONS, empty_exclusion_counts, validate_evaluation_inputs
 from .handoff import verify_frozen_package
 from .evaluation import (
     ABLATION_FAMILIES,
@@ -53,6 +54,9 @@ from .evaluation import (
     EvaluationReport,
     Evaluator,
     EvidenceSpan,
+    FileContentReference,
+    FrozenThreshold,
+    PairJoin,
     MetricEstimate,
     ModelEvaluator,
     ablation_config_name,
@@ -88,6 +92,10 @@ __all__ = [
     "EvaluationReport",
     "Evaluator",
     "EvidenceSpan",
+    "FileContentReference",
+    "FrozenThreshold",
+    "EXCLUSION_REASONS",
+    "PairJoin",
     "FEATURE_NAMES",
     "FeatureError",
     "HashingEncoder",
@@ -126,4 +134,6 @@ __all__ = [
     "load_encoder",
     "simple_encoder",
     "verify_frozen_package",
+    "empty_exclusion_counts",
+    "validate_evaluation_inputs",
 ]

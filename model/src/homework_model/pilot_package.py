@@ -1,17 +1,15 @@
-"""Read-only M1 authorized pilot package resolver following datasets v1 rules.
+"""Read-only M1 trimmed datasets v1 package resolver.
 
-Aligned with the datasets package contract: `PackageManifest`,
-`PackageDigestManifest`, `PackageFileReference`, and package annotations /
-companion metadata / exchange / split proof requirements. This A-owned
-resolver is standalone (no Rust build, no network, no writes) and distinct
-from B's locked evaluation resolver.
+The trimmed package contract has a declared `scope` (scope_id, assignment_id,
+cohort_ids, cross_cohort_authorized) rather than legacy authorization/approval/
+grant/retention fields. This resolver is standalone, read-only, requires no
+network or Rust build, and is distinct from B's evaluation resolver.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
-from datetime import date
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -33,6 +31,7 @@ REQUIRED_ARTIFACTS = (
     "manifest.json",
     "annotations.json",
     "companion_metadata.json",
+    "content_manifest.json",
     "exchange.json",
     "split_proof.json",
 )
@@ -47,16 +46,6 @@ def _is_nonempty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value)
 
 
-def _is_iso_date(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        date.fromisoformat(value)
-    except ValueError:
-        return False
-    return True
-
-
 def _load_json_file(path: Path, *, missing_code: str) -> Any:
     try:
         raw = path.read_bytes()
@@ -69,62 +58,53 @@ def _load_json_file(path: Path, *, missing_code: str) -> Any:
 
 
 class PilotPackageResolver:
-    """Validated read-only access to granted files of one M1 pilot package."""
+    """Validated read-only access to files of one trimmed datasets v1 package."""
 
-    def __init__(self, package_dir: str | Path, grants: Mapping[str, Any]) -> None:
+    def __init__(self, package_dir: str | Path, grants: Mapping[str, Any] | None = None) -> None:
+        # `grants` is accepted only as a backwards-compatible positional
+        # placeholder; the trimmed v1 package has no grant/approval records.
+        del grants
         self._root = Path(package_dir).resolve()
-        if not isinstance(grants, Mapping):
-            raise PackageError("pilot grants must be a mapping", code="invalid_grant")
         manifest_path = self._root / "manifest.json"
         manifest = _load_json_file(manifest_path, missing_code="missing_manifest")
         if not isinstance(manifest, Mapping):
             raise PackageError("pilot manifest must be an object", code="invalid_package_schema")
         for field in (
+            "schema_version",
             "package_id",
             "package_version",
-            "schema_version",
+            "package_kind",
             "ontology_version",
-            "authorization",
-            "approved_retention_expiry",
+            "scope",
             "submissions",
         ):
             if field not in manifest:
                 raise PackageError("pilot manifest is missing a required field", code="invalid_package_schema")
-        for field in ("package_id", "package_version", "schema_version", "ontology_version"):
+        for field in ("package_id", "package_version", "ontology_version"):
             if not _is_nonempty_str(manifest[field]):
                 raise PackageError("pilot manifest identity fields must be non-empty", code="invalid_package_schema")
         if manifest["schema_version"] != "1":
             raise PackageError("unsupported pilot package schema version", code="invalid_package_schema_version")
-        if not _is_iso_date(manifest["approved_retention_expiry"]):
-            raise PackageError("approved retention expiry must be an ISO date", code="invalid_retention_expiry")
-        authorization = manifest["authorization"]
-        if not isinstance(authorization, Mapping):
-            raise PackageError("pilot authorization must be an object", code="invalid_package_schema")
-        for field in (
-            "authorization_id",
-            "policy_version",
-            "assignment_id",
-            "cohort_ids",
-            "cross_cohort_authorized",
-            "authorized_by",
-            "authorized_on",
-        ):
-            if field not in authorization:
-                raise PackageError("pilot authorization is incomplete", code="invalid_package_schema")
-        for field in ("authorization_id", "policy_version", "assignment_id", "authorized_by"):
-            if not _is_nonempty_str(authorization[field]):
-                raise PackageError("pilot authorization fields must be non-empty", code="invalid_package_schema")
-        if not _is_iso_date(authorization["authorized_on"]):
-            raise PackageError("authorization date must be an ISO date", code="invalid_package_schema")
-        if not isinstance(authorization["cross_cohort_authorized"], bool):
+        if manifest["package_kind"] not in ("full", "development_subset"):
+            raise PackageError("unsupported package_kind", code="invalid_package_schema")
+        scope = manifest["scope"]
+        if not isinstance(scope, Mapping):
+            raise PackageError("pilot scope must be an object", code="invalid_package_schema")
+        for field in ("scope_id", "assignment_id", "cohort_ids", "cross_cohort_authorized"):
+            if field not in scope:
+                raise PackageError("pilot scope is incomplete", code="invalid_package_schema")
+        if not _is_nonempty_str(scope["scope_id"]) or not _is_nonempty_str(scope["assignment_id"]):
+            raise PackageError("pilot scope identifiers must be non-empty", code="invalid_package_schema")
+        if not isinstance(scope["cross_cohort_authorized"], bool):
             raise PackageError("cross_cohort_authorized must be a boolean", code="invalid_package_schema")
-        cohort_ids = authorization["cohort_ids"]
+        cohort_ids = scope["cohort_ids"]
         if (
             not isinstance(cohort_ids, list)
             or not cohort_ids
             or any(not _is_nonempty_str(item) for item in cohort_ids)
+            or len(set(cohort_ids)) != len(cohort_ids)
         ):
-            raise PackageError("authorization cohort_ids must be a non-empty list", code="invalid_package_schema")
+            raise PackageError("scope cohort_ids must be a non-empty unique list", code="invalid_package_schema")
         authorized_cohorts = set(cohort_ids)
 
         submissions = manifest["submissions"]
@@ -137,6 +117,7 @@ class PilotPackageResolver:
         file_entries: dict[str, dict[str, Any]] = {}
         submission_ids: set[str] = set()
         paths: set[str] = set()
+        observed_cohorts: set[str] = set()
         total_bytes = 0
         oversized: set[str] = set()
         for submission in submissions:
@@ -153,8 +134,9 @@ class PilotPackageResolver:
             if submission_id in submission_ids:
                 raise PackageError("duplicate submission_id in pilot package", code="duplicate_submission_id")
             submission_ids.add(submission_id)
-            if cohort_id not in authorized_cohorts or assignment_id != authorization["assignment_id"]:
-                raise PackageError("pilot submission is outside the authorized cohort/assignment", code="unauthorized_pilot_submission")
+            if cohort_id not in authorized_cohorts or assignment_id != scope["assignment_id"]:
+                raise PackageError("pilot submission is outside the declared scope", code="out_of_scope_submission")
+            observed_cohorts.add(cohort_id)
             files = submission.get("files")
             if not isinstance(files, list) or not files:
                 raise PackageError("every pilot submission requires files", code="invalid_package_schema")
@@ -195,17 +177,13 @@ class PilotPackageResolver:
                 total_bytes += byte_length
                 if byte_length > MAX_FILE_BYTES:
                     oversized.add(file_id)
+        if len(observed_cohorts) > 1 and not scope["cross_cohort_authorized"]:
+            raise PackageError("cross-cohort package requires declared authorization", code="cross_cohort_unauthorized")
         if total_bytes > MAX_TOTAL_BYTES:
             raise PackageError("pilot package exceeds the aggregate decoded byte limit", code="aggregate_limit_exceeded")
 
-        # B-style PackageDigestManifest: required artifacts and every original file covered.
-        digest_path = None
-        for candidate_name in ("digest_manifest.json", "digests.json"):
-            candidate = self._root / candidate_name
-            if candidate.exists():
-                digest_path = candidate
-                break
-        if digest_path is None:
+        digest_path = self._root / "digests.json"
+        if not digest_path.exists():
             raise PackageError("pilot package digest manifest is missing", code="missing_digest_manifest")
         digests = _load_json_file(digest_path, missing_code="malformed_package")
         if not isinstance(digests, Mapping):
@@ -242,40 +220,7 @@ class PilotPackageResolver:
             if sha256_hex(required_path.read_bytes()) != entries[required]:
                 raise PackageError("pilot package artifact digest mismatch", code="digest_mismatch")
 
-        permitted: set[str] = set()
-        raw_permitted = grants.get("permitted_files", grants.get("file_ids"))
-        if raw_permitted is None:
-            raise PackageError("pilot grants must list permitted files", code="missing_grant")
-        if isinstance(raw_permitted, str) or not isinstance(raw_permitted, Iterable):
-            raise PackageError("pilot grants permitted_files must be a list", code="invalid_grant")
-        for item in raw_permitted:
-            if not isinstance(item, str):
-                raise PackageError("pilot grant entries must be strings", code="invalid_grant")
-            permitted.add(item)
-        granted_ids = {file_id for file_id in file_entries if file_id in permitted}
-        granted_paths = {entry["path"] for entry in file_entries.values() if entry["path"] in permitted}
-        if not granted_ids and not granted_paths:
-            raise PackageError("no granted pilot files are present in the package", code="missing_grant")
-        grant_expiry = grants.get("approved_retention_expiry")
-        if grant_expiry is None:
-            raise PackageError("approved retention expiry is required", code="retention_not_approved")
-        if not _is_iso_date(grant_expiry):
-            raise PackageError("approved retention expiry must be an ISO date", code="invalid_retention_expiry")
-        if grant_expiry != manifest["approved_retention_expiry"]:
-            raise PackageError("pilot grant retention expiry conflicts with manifest", code="grant_mismatch")
-        grant_authorization = grants.get("authorization_id")
-        if grant_authorization is not None and grant_authorization != authorization["authorization_id"]:
-            raise PackageError("pilot grant authorization conflicts with manifest", code="grant_mismatch")
-        as_of_date = grants.get("as_of_date")
-        if as_of_date is None:
-            raise PackageError("explicit as_of_date retention context is required", code="retention_not_approved")
-        if not _is_iso_date(as_of_date):
-            raise PackageError("as_of_date must be an ISO date", code="invalid_as_of_date")
-        if date.fromisoformat(as_of_date) >= date.fromisoformat(grant_expiry):
-            raise PackageError("pilot package retention has expired", code="retention_expired")
         self._files = file_entries
-        self._granted_ids = granted_ids
-        self._granted_paths = granted_paths
         self._oversized = oversized
         self._manifest = manifest
         self.access_log: list[dict[str, str]] = []
@@ -301,33 +246,26 @@ class PilotPackageResolver:
     def manifest(self) -> Mapping[str, Any]:
         return self._manifest
 
+    def file_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(self._files))
+
     def granted_file_ids(self) -> tuple[str, ...]:
-        return tuple(
-            sorted(
-                file_id
-                for file_id, entry in self._files.items()
-                if file_id in self._granted_ids or entry["path"] in self._granted_paths
-            )
-        )
+        """Backwards-compatible alias: all files in the scoped package are readable."""
+        return self.file_ids()
 
     def file_descriptor(self, file_id: str) -> Mapping[str, Any]:
-        """Return a copy of the validated descriptor for a granted file (no content)."""
+        """Return a copy of the validated descriptor (no content)."""
         entry = self._files.get(file_id)
         if entry is None:
             raise PackageError("requested pilot file is not in the package", code="missing_package_file")
-        if file_id not in self._granted_ids and entry["path"] not in self._granted_paths:
-            raise PackageError("requested pilot file is not granted", code="ungranted_package_path")
         return dict(entry)
 
     def resolve(self, file_id: str, *, start: int = 0, end: int | None = None) -> bytes:
-        """Return verified immutable bytes (or requested byte range) for a granted file."""
+        """Return verified immutable bytes (or requested byte range) for a package file."""
         entry = self._files.get(file_id)
         if entry is None:
             self.access_log.append({"file_id": str(file_id), "outcome": "missing_package_file"})
             raise PackageError("requested pilot file is not in the package", code="missing_package_file")
-        if file_id not in self._granted_ids and entry["path"] not in self._granted_paths:
-            self.access_log.append({"file_id": file_id, "outcome": "ungranted_package_path"})
-            raise PackageError("requested pilot file is not granted", code="ungranted_package_path")
         if file_id in self._oversized:
             self.access_log.append({"file_id": file_id, "outcome": "file_too_large"})
             raise PackageError("pilot file exceeds the per-file decoded size limit", code="file_too_large")
@@ -336,7 +274,7 @@ class PilotPackageResolver:
             raw = path.read_bytes()
         except OSError as exc:
             self.access_log.append({"file_id": file_id, "outcome": "missing_package_file"})
-            raise PackageError("granted pilot file is missing", code="missing_package_file") from exc
+            raise PackageError("pilot file is missing", code="missing_package_file") from exc
         if len(raw) != entry["byte_length"]:
             self.access_log.append({"file_id": file_id, "outcome": "content_length_mismatch"})
             raise PackageError("pilot file length does not match manifest", code="content_length_mismatch")

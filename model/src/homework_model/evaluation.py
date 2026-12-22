@@ -23,7 +23,8 @@ from .dataset import (
     HardNegativeClass,
     Label,
 )
-from .errors import EvaluationError
+from .errors import EvaluationError, FeatureError
+from .exclusions import EXCLUSION_REASONS, empty_exclusion_counts
 from .scoring import LinearScorer
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "EvaluationReport",
     "Evaluator",
     "EvidenceSpan",
+    "FrozenThreshold",
     "MetricEstimate",
     "ModelEvaluator",
     "REQUIRED_ABLATION_FAMILIES",
@@ -134,12 +136,57 @@ class EvidenceSpan:
     start: int
     end: int
     content_hash: str | None = None
+    file_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.side not in ("left", "right"):
             raise EvaluationError("evidence span side must be left or right", code="invalid_evidence_side")
         if self.start < 0 or self.end <= self.start:
             raise EvaluationError("evidence span offsets must satisfy 0 <= start < end", code="invalid_evidence_offsets")
+
+
+@dataclass(frozen=True, slots=True)
+class FileContentReference:
+    """File-aware authorization reference passed to the content resolver."""
+
+    example_id: str
+    side: str
+    file_id: str
+    content_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenThreshold:
+    """Frozen raw-score threshold selected on held-out calibration/check data."""
+
+    raw_score_threshold: float
+    target_precision: float
+    calibration_artifact_id: str
+    calibration_artifact_sha256: str
+    provenance: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.raw_score_threshold):
+            raise EvaluationError("frozen threshold must be finite", code="invalid_frozen_threshold")
+        if not 0.0 < self.target_precision <= 1.0:
+            raise EvaluationError("target precision must be in (0, 1]", code="invalid_frozen_threshold")
+        if not self.calibration_artifact_id or not self.calibration_artifact_sha256:
+            raise EvaluationError("frozen threshold requires calibration provenance", code="invalid_frozen_threshold")
+
+
+@dataclass(frozen=True, slots=True)
+class PairJoin:
+    """Typed scoped pair join mapping an exchange example to canonical order."""
+
+    assignment_id: str
+    canonical_pair_id: str
+    orientation: str = "forward"
+
+    def __post_init__(self) -> None:
+        if not self.assignment_id or not self.canonical_pair_id:
+            raise EvaluationError("pair join requires assignment and canonical pair IDs", code="invalid_pair_join")
+        if self.orientation not in ("forward", "swapped"):
+            raise EvaluationError("orientation must be forward or swapped", code="invalid_pair_join")
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +198,7 @@ class EvaluationContext:
     gold_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
     predicted_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
     content_resolver: Callable[[str], bytes] | None = None
+    file_content_resolver: Callable[[FileContentReference], bytes] | None = None
     mode: str = "exhaustive"
     coverage_ledger: Mapping[str, int] = field(default_factory=dict)
     candidate_evaluated_ids: frozenset[str] | None = None
@@ -161,6 +209,12 @@ class EvaluationContext:
     assignments: Mapping[str, str] = field(default_factory=dict)
     canonical_pair_ids: Mapping[str, str] = field(default_factory=dict)
     target_precision_available_on_calibration: bool | None = None
+    frozen_threshold: FrozenThreshold | None = None
+    pair_joins: Mapping[str, PairJoin] = field(default_factory=dict)
+    not_evaluated_ids: frozenset[str] = field(default_factory=frozenset)
+    content_snapshot_digest: str = "unavailable"
+    replay_provenance: Mapping[str, str] = field(default_factory=dict)
+    input_exclusions: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +330,21 @@ def _recall_at_fixed_precision(rows: Sequence[_Ranked], target_precision: float)
         if hits / rank >= target_precision:
             best = hits / positives
     return best
+
+
+def _recall_at_score_threshold(rows: Sequence[_Ranked], threshold: float) -> float | None:
+    positives = sum(row.target for row in rows)
+    if positives == 0:
+        return None
+    flagged_positives = sum(1 for row in rows if row.score >= threshold and row.target == 1)
+    return flagged_positives / positives
+
+
+def _precision_at_score_threshold(rows: Sequence[_Ranked], threshold: float) -> float | None:
+    flagged = [row for row in rows if row.score >= threshold]
+    if not flagged:
+        return None
+    return sum(row.target for row in flagged) / len(flagged)
 
 
 def _per_assignment_top_k(rows: Sequence[_Ranked], k: int, *, recall: bool) -> float | None:
@@ -417,6 +486,8 @@ def _resolve_metadata(
             raise EvaluationError("invalid hard-negative class", code="invalid_companion_metadata")
         if not isinstance(entry.synthetic, bool) or not isinstance(entry.adjudication_id, str):
             raise EvaluationError("invalid companion metadata fields", code="invalid_companion_metadata")
+        if not isinstance(entry.component_id, str) or not entry.component_id:
+            raise EvaluationError("companion metadata requires component_id", code="missing_component_id")
         if entry.hard_negative_class is not None and example.label in (
             Label.COPYING_POSITIVE,
             Label.UNCERTAIN,
@@ -436,10 +507,12 @@ def _rows_for(
     *,
     assignments: Mapping[str, str] | None = None,
     canonical_pair_ids: Mapping[str, str] | None = None,
+    pair_joins: Mapping[str, PairJoin] | None = None,
 ) -> list[_Ranked]:
     rows: list[_Ranked] = []
     assignments = assignments or {}
     canonical_pair_ids = canonical_pair_ids or {}
+    pair_joins = pair_joins or {}
     for example in examples:
         if example.label == Label.UNCERTAIN:
             continue
@@ -454,15 +527,23 @@ def _rows_for(
             if entry is not None and entry.hard_negative_class is not None
             else None
         )
+        component_id = entry.component_id if entry is not None else ""
+        join = pair_joins.get(example.example_id)
+        if join is not None:
+            assignment_value = join.assignment_id
+            tie_key = join.canonical_pair_id
+        else:
+            assignment_value = assignments.get(example.example_id, "unassigned")
+            tie_key = canonical_pair_ids.get(example.example_id, example.example_id)
         rows.append(
             _Ranked(
                 example_id=example.example_id,
                 score=float(score),
                 target=1 if example.label == Label.COPYING_POSITIVE else 0,
-                group=example.source_group_id,
+                group=component_id,
                 hard_negative_class=hard_negative,
-                assignment=assignments.get(example.example_id, "unassigned"),
-                tie_key=canonical_pair_ids.get(example.example_id, example.example_id),
+                assignment=assignment_value,
+                tie_key=tie_key,
             )
         )
     rows.sort(key=lambda row: (-row.score, row.tie_key, row.example_id))
@@ -489,7 +570,7 @@ def _capacity_threshold(rows: Sequence[_Ranked], capacity: int) -> float | None:
     return top[-1].score if top else None
 
 
-def _coverage_section(context: EvaluationContext) -> dict[str, Any]:
+def _coverage_section(context: EvaluationContext, examples: Sequence[DatasetExample]) -> dict[str, Any]:
     ledger = {str(key): int(value) for key, value in context.coverage_ledger.items()}
     section: dict[str, Any] = {"mode": context.mode, "ledger": ledger}
     if context.mode not in ("exhaustive", "candidate", "unknown"):
@@ -524,6 +605,29 @@ def _coverage_section(context: EvaluationContext) -> dict[str, Any]:
                     "n": 0,
                     "status": "insufficient_data",
                 }
+            positive_reference = {
+                example.example_id
+                for example in examples
+                if example.example_id in reference and example.label == Label.COPYING_POSITIVE
+            }
+            if positive_reference:
+                covered_positives = len(positive_reference & evaluated)
+                missed = tuple(sorted(positive_reference - evaluated))
+                section["copying_positive_recall"] = {
+                    "value": covered_positives / len(positive_reference),
+                    "n": len(positive_reference),
+                    "status": "ok",
+                }
+                section["missed_positive_count"] = len(missed)
+                section["missed_positive_ids"] = missed
+            else:
+                section["copying_positive_recall"] = {
+                    "value": None,
+                    "n": len(positive_reference),
+                    "status": "insufficient_data",
+                }
+                section["missed_positive_count"] = 0
+                section["missed_positive_ids"] = ()
     elif context.mode == "exhaustive":
         section["status"] = "exhaustive"
         section["recall"] = {"value": 1.0, "ci_low": None, "ci_high": None, "n": 0, "status": "not_applicable"}
@@ -538,14 +642,24 @@ def _evaluate_evidence(
     gold_spans: Mapping[str, Sequence[EvidenceSpan]],
     predicted_spans: Mapping[str, Sequence[EvidenceSpan]],
     resolver: Callable[[str], bytes] | None,
+    *,
+    file_resolver: Callable[[FileContentReference], bytes] | None = None,
+    pair_joins: Mapping[str, PairJoin] | None = None,
 ) -> dict[str, Any]:
     if not gold_spans and not predicted_spans:
         return {"status": "unavailable", "reason": "no evidence spans supplied"}
     if not gold_spans or not predicted_spans:
         return {"status": "unavailable", "reason": "both gold and predicted spans are required"}
-    if resolver is None:
+    if resolver is None and file_resolver is None:
         return {"status": "unavailable", "reason": "authorized content resolver is required"}
     by_id = {example.example_id: example for example in examples}
+    swapped_ids = {
+        example_id
+        for example_id, join in (pair_joins or {}).items()
+        if join.orientation == "swapped"
+    }
+    def _flip(side: str) -> str:
+        return "right" if side == "left" else "left"
     referenced_ids = sorted(set(gold_spans) | set(predicted_spans))
     total_spans = 0
     valid_offset = 0
@@ -562,13 +676,29 @@ def _evaluate_evidence(
             raise EvaluationError("evidence references an unknown example", code="unknown_evidence_example")
         gold = tuple(gold_spans.get(example_id, ()))
         predicted = tuple(predicted_spans.get(example_id, ()))
+        if example_id in swapped_ids:
+            def _remap(span: EvidenceSpan) -> EvidenceSpan:
+                return EvidenceSpan(span.side if span.side not in ("left", "right") else _flip(span.side), span.start, span.end, span.content_hash, span.file_id)
+            gold = tuple(_remap(span) for span in gold)
+            predicted = tuple(_remap(span) for span in predicted)
         side_submission = {"left": example.left_id, "right": example.right_id}
         for span in (*gold, *predicted):
             total_spans += 1
             if not isinstance(span, EvidenceSpan):
                 raise EvaluationError("evidence spans must be EvidenceSpan records", code="invalid_evidence_span")
             try:
-                content = resolver(side_submission[span.side])
+                if file_resolver is not None:
+                    if not span.file_id:
+                        raise EvaluationError("file-aware evidence requires a file_id", code="missing_file_id")
+                    if not span.content_hash:
+                        raise EvaluationError("file-aware evidence requires a content_hash", code="missing_content_hash")
+                    content = file_resolver(
+                        FileContentReference(example_id, span.side, span.file_id, span.content_hash)
+                    )
+                else:
+                    content = resolver(side_submission[span.side])  # type: ignore[misc]
+            except EvaluationError:
+                raise
             except Exception as exc:  # authorized resolver failure is reported, never content
                 raise EvaluationError("content resolver failed", code="resolver_failed") from exc
             if not isinstance(content, (bytes, bytearray)):
@@ -596,6 +726,8 @@ def _evaluate_evidence(
             candidates: list[tuple[float, int, int]] = []
             for pi, pspan in enumerate(predicted_side):
                 for gi, gspan in enumerate(gold_side):
+                    if pspan.file_id != gspan.file_id:
+                        continue
                     overlap = min(pspan.end, gspan.end) - max(pspan.start, gspan.start)
                     if overlap > 0:
                         union = max(pspan.end, gspan.end) - min(pspan.start, gspan.start)
@@ -613,7 +745,11 @@ def _evaluate_evidence(
                 top_evidence_examples += 1
                 if predicted_side:
                     top = predicted_side[0]
-                    if any(min(top.end, g.end) - max(top.start, g.start) > 0 for g in gold_side):
+                    if any(
+                        top.file_id == g.file_id
+                        and min(top.end, g.end) - max(top.start, g.start) > 0
+                        for g in gold_side
+                    ):
                         top_evidence_hits += 1
     matched = len(matched_pairs)
     precision = matched / predicted_total if predicted_total else None
@@ -638,7 +774,6 @@ def _evaluate_evidence(
         ),
         "top_evidence_examples": top_evidence_examples,
     }
-
 
 def _group_section(rows: Sequence[_Ranked], threshold: float | None, min_group_size: int) -> dict[str, Any]:
     groups: dict[str, list[_Ranked]] = {}
@@ -696,9 +831,10 @@ class ModelEvaluator:
     def config(self) -> EvaluationConfig:
         return self._config
 
-    def _scores(self, examples: Sequence[DatasetExample]) -> dict[str, float]:
+    def _scores(self, examples: Sequence[DatasetExample]) -> tuple[dict[str, float], set[str]]:
         context = self._context
         scores: dict[str, float] = {}
+        not_evaluated: set[str] = set()
         for example in examples:
             if example.label == Label.UNCERTAIN:
                 continue
@@ -712,9 +848,14 @@ class ModelEvaluator:
             if self._scorer is None or self._feature_provider is None:
                 raise EvaluationError("scores missing and no scorer/feature provider supplied", code="missing_scores")
             for example in missing:
-                features = self._feature_provider(example)
-                scores[example.example_id] = self._scorer.score(features)
-        return scores
+                try:
+                    features = self._feature_provider(example)
+                    scores[example.example_id] = self._scorer.score(features)
+                except FeatureError as exc:
+                    if exc.code != "required_signal_unavailable":
+                        raise
+                    not_evaluated.add(example.example_id)
+        return scores, not_evaluated
 
     def _calibration_section(self, examples: Sequence[DatasetExample], scores: Mapping[str, float]) -> dict[str, Any]:
         calibrator = self._calibrator
@@ -769,12 +910,16 @@ class ModelEvaluator:
             if family not in ABLATION_FAMILIES:
                 raise EvaluationError("unknown ablation family", code="unknown_ablation_family")
             present_families.add(family)
+            config_examples = [
+                example for example in examples if example.example_id in supplied[config_name]
+            ]
             rows = _rows_for(
-                examples,
+                config_examples,
                 supplied[config_name],
                 metadata,
                 assignments=self._context.assignments,
                 canonical_pair_ids=self._context.canonical_pair_ids,
+                pair_joins=self._context.pair_joins,
             )
             primary = _primary_metrics(rows, config, bootstrap=False)
             results[config_name] = {
@@ -806,7 +951,13 @@ class ModelEvaluator:
             raise EvaluationError("evaluation must target one declared split", code="split_lock_violation")
         split_name = splits[0]
         metadata = _resolve_metadata(examples, companion_metadata)
-        exclusions: dict[str, int] = {"uncertain": 0, "synthetic": 0}
+        exclusions: dict[str, int] = empty_exclusion_counts()
+        for reason, count in self._context.input_exclusions.items():
+            if not isinstance(reason, str) or not reason:
+                raise EvaluationError("input exclusion reasons must be non-empty strings", code="invalid_exclusions")
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise EvaluationError("input exclusion counts must be non-negative integers", code="invalid_exclusions")
+            exclusions[reason] = exclusions.get(reason, 0) + count
         eligible_examples: list[DatasetExample] = []
         for example in examples:
             if example.label == Label.UNCERTAIN:
@@ -816,13 +967,23 @@ class ModelEvaluator:
                 exclusions["synthetic"] += 1
                 continue
             eligible_examples.append(example)
-        scores = self._scores(eligible_examples)
+        scores, auto_not_evaluated = self._scores(eligible_examples)
+        not_evaluated_ids = set(self._context.not_evaluated_ids) | auto_not_evaluated
+        if not_evaluated_ids:
+            remaining = []
+            for example in eligible_examples:
+                if example.example_id in not_evaluated_ids:
+                    exclusions["not_evaluated"] += 1
+                else:
+                    remaining.append(example)
+            eligible_examples = remaining
         rows = _rows_for(
             eligible_examples,
             scores,
             metadata,
             assignments=self._context.assignments,
             canonical_pair_ids=self._context.canonical_pair_ids,
+            pair_joins=self._context.pair_joins,
         )
         config = self._config
 
@@ -878,6 +1039,42 @@ class ModelEvaluator:
                 "fallback_output": None,
             }
 
+        frozen_threshold = self._context.frozen_threshold
+        if frozen_threshold is not None:
+            recall_at_threshold = _estimate(
+                rows,
+                lambda resampled: _recall_at_score_threshold(
+                    resampled, frozen_threshold.raw_score_threshold
+                ),
+                config,
+            )
+            precision_at_threshold = _estimate(
+                rows,
+                lambda resampled: _precision_at_score_threshold(
+                    resampled, frozen_threshold.raw_score_threshold
+                ),
+                config,
+            )
+            metrics["recall_at_target_precision"] = recall_at_threshold
+            metrics["precision_at_target_precision"] = precision_at_threshold
+            if recall_at_threshold.value is None or precision_at_threshold.value is None:
+                frozen_status = "unavailable"
+            elif precision_at_threshold.value >= frozen_threshold.target_precision:
+                frozen_status = "met"
+            else:
+                frozen_status = "target_unmet"
+            precision_target = {
+                "target_precision": frozen_threshold.target_precision,
+                "raw_score_threshold": frozen_threshold.raw_score_threshold,
+                "calibration_artifact_id": frozen_threshold.calibration_artifact_id,
+                "calibration_artifact_sha256": frozen_threshold.calibration_artifact_sha256,
+                "recall_at_target_precision": recall_at_threshold.value,
+                "precision_at_target_precision": precision_at_threshold.value,
+                "status": frozen_status,
+                "fallback_to": fallback_to if frozen_status == "unavailable" else [],
+                "fallback_output": None,
+            }
+
         slice_values: dict[str, set[str]] = {}
         for example in eligible_examples:
             assignment = self._context.strata.get(example.example_id, {})
@@ -892,7 +1089,25 @@ class ModelEvaluator:
                     for row in rows
                     if str(self._context.strata.get(row.example_id, {}).get(name, "")) == value
                 ]
-                slices[name][value] = _primary_metrics(subset, config)
+                subset_metrics = _primary_metrics(subset, config)
+                if frozen_threshold is not None:
+                    recall_value = _recall_at_score_threshold(subset, frozen_threshold.raw_score_threshold)
+                    precision_value = _precision_at_score_threshold(subset, frozen_threshold.raw_score_threshold)
+                    subset_metrics["recall_at_target_precision"] = MetricEstimate(
+                        value=recall_value,
+                        ci_low=None,
+                        ci_high=None,
+                        n=len(subset),
+                        status="ok" if recall_value is not None else "insufficient_data",
+                    )
+                    subset_metrics["precision_at_target_precision"] = MetricEstimate(
+                        value=precision_value,
+                        ci_low=None,
+                        ci_high=None,
+                        n=len(subset),
+                        status="ok" if precision_value is not None else "insufficient_data",
+                    )
+                slices[name][value] = subset_metrics
 
         threshold = _capacity_threshold(rows, config.review_capacity)
         hard_negative = _hard_negative_fpr(rows, threshold)
@@ -926,6 +1141,9 @@ class ModelEvaluator:
 
         provenance: dict[str, str] = {"evaluator_version": EVALUATOR_VERSION}
         provenance.update({str(key): str(value) for key, value in self._provenance.items()})
+        provenance["content_snapshot_digest"] = str(self._context.content_snapshot_digest)
+        for key, value in self._context.replay_provenance.items():
+            provenance[f"replay_{key}"] = str(value)
         if self._scorer is not None:
             provenance["scorer_artifact_id"] = self._scorer.artifact_id
             provenance["scorer_artifact_sha256"] = self._scorer.artifact_sha256
@@ -973,9 +1191,11 @@ class ModelEvaluator:
                 evidence_gold,
                 evidence_predicted,
                 self._context.content_resolver,
+                file_resolver=self._context.file_content_resolver,
+                pair_joins=self._context.pair_joins,
             ),
             groups=_group_section(rows, threshold, config.min_group_size),
-            coverage=_coverage_section(self._context),
+        coverage=_coverage_section(self._context, eligible_examples),
             synthetic_accounting=synthetic_accounting,
             ablations=ablations,
             ablation_matrix_missing=missing,

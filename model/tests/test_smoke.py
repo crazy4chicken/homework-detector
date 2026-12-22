@@ -12,7 +12,7 @@ from unittest import mock
 
 from homework_model import PilotPackageResolver, chunk_scalars, load_encoder, run_encoder_smoke
 from homework_model.debug import default_artifact_dir, main as debug_main
-from test_pilot_package import build_package, grants
+from test_pilot_package import build_package
 
 
 class SmokeTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class SmokeTests(unittest.TestCase):
 
     def test_smoke_is_structural_and_emits_no_scores_or_content(self) -> None:
         encoder = load_encoder(default_artifact_dir() / "encoder.json")
-        resolver = PilotPackageResolver(self.root, grants())
+        resolver = PilotPackageResolver(self.root)
         with mock.patch("homework_model.scoring.LinearScorer.score", side_effect=AssertionError("score must not be called")):
             result = run_encoder_smoke(resolver)
         self.assertTrue(result["ok"])
@@ -54,27 +54,23 @@ class SmokeTests(unittest.TestCase):
         for forbidden in ("metrics", "average_precision", "candidates", "calibrated"):
             self.assertNotIn(forbidden, payload)
 
-    def test_smoke_cli_reads_granted_package_only(self) -> None:
-        grants_file = Path(self._temp.name) / "grants.json"
-        grants_file.write_text(json.dumps(grants(permitted_files=["f1"])), encoding="utf-8")
+    def test_smoke_cli_reads_package_files(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
-            exit_code = debug_main(["smoke", "--package", str(self.root), "--grants", str(grants_file)])
+            exit_code = debug_main(["smoke", "--package", str(self.root)])
         self.assertEqual(exit_code, 0)
         result = json.loads(output.getvalue())
         self.assertTrue(result["ok"])
-        self.assertEqual(result["files_read"], 1)
+        self.assertEqual(result["files_read"], 2)
 
-    def test_smoke_cli_returns_typed_error_for_ungranted_file_cases(self) -> None:
-        grants_file = Path(self._temp.name) / "grants-empty.json"
-        grants_file.write_text(json.dumps({"permitted_files": ["nope"]}), encoding="utf-8")
+    def test_smoke_cli_returns_typed_error_for_missing_package(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
-            exit_code = debug_main(["smoke", "--package", str(self.root), "--grants", str(grants_file)])
+            exit_code = debug_main(["smoke", "--package", str(Path(self._temp.name) / "missing-package")])
         self.assertEqual(exit_code, 1)
         result = json.loads(output.getvalue())
         self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["code"], "missing_grant")
+        self.assertEqual(result["error"]["code"], "missing_manifest")
 
 
 if __name__ == "__main__":
