@@ -13,16 +13,16 @@ Status: Lead M0-L1 record, 2026-12-21. Records fixed technical decisions; not an
 | Parity | Same immutable revisions; ordered finite `f32` vectors; exact identifiers, statuses, and ranks; numeric/score parity within absolute tolerance `1e-6` and relative tolerance `1e-5`. |
 | Integration batch contract | Chunk/call contract is pinned by A's record: 256 Unicode-scalar chunks with 64 overlap, 16 chunks per batch; tolerances above remain Lead-fixed. |
 
-## 2. Hard limits and privacy baseline
+## 2. Hard limits and security baseline
 
 - Hard per-run limits: **500 submissions**, **1 MiB decoded per file**, **32 MiB total decoded including shared sources**, **64 MiB server request**.
-- Per-file isolation; aggregate excess rejected before acceptance; explicit redacted failure; **never silent truncation**; excluded files are reported, never scored on a prefix.
-- Loopback only; no third-party data; no telemetry; no external content egress; errors/diagnostics redact content; outputs advisory only.
+- Per-file isolation; aggregate excess rejected before acceptance; explicit secret-redacted failure; **never silent truncation**; excluded files are reported, never scored on a prefix.
+- Loopback only; no third-party data; no telemetry; no external content egress; errors/diagnostics redact secrets, tokens, credentials, stack traces, and internal diagnostics; outputs advisory only.
 
 ## 3. Sample handling
 
-- Public sample submissions may be stored in this public Git repository, including history and long-term redistribution, without approval or ledger; no time-limited internal copies are required.
-- Operational data stays outside the repository; committed repository content contains only opaque IDs and pseudonymous keys, with no private identifiers or credentials.
+- All datasets, samples, splits, fixtures, excerpts, and evidence are public data and may be stored in this public Git repository, including history and long-term redistribution, without approval, ledger, grant, custody, retention, or deletion gates; no time-limited internal copies are required.
+- No dataset privacy restriction applies to public content, identifiers, hashes, excerpts, or evidence; credentials, tokens, and secrets are never committed.
 - M1 uses one assignment and one cohort for same-assignment/cohort independent smoke only, not integrated.
 - No implementation change, measured outcome, or delivery evidence is claimed by this record.
 

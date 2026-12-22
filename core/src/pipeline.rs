@@ -25,6 +25,7 @@ use crate::cache::{
 };
 use crate::coverage::{
     CoverageLedger, ExhaustiveRecallReference, PairCoverageObservation, PairStatus,
+    eligible_pair_ids,
 };
 use crate::detection::{
     AuditAction, AuditRecord, DetectionEngine, DetectionError, GroupSummary, PairRecord,
@@ -135,6 +136,60 @@ impl<'a> PipelineOptions<'a> {
     }
 }
 
+/// Bind a caller-supplied exhaustive recall reference to the prepared run.
+///
+/// Rejects duplicate or empty pair identifiers and pair identifiers that are
+/// not eligible pairs of `prepared`. An explicit empty reference is preserved
+/// as `Some` with an empty canonical `pair_ids` list; no reference is `None`.
+/// Pair identifiers are stored in canonical sorted order so exact set identity
+/// is comparable without depending on caller ordering.
+pub fn bind_recall_reference(
+    prepared: &PreparedRun,
+    reference: Option<&ExhaustiveRecallReference>,
+) -> Result<Option<RecallReferenceBinding>, DetectionError> {
+    let Some(reference) = reference else {
+        return Ok(None);
+    };
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut canonical: Vec<Id> = Vec::with_capacity(reference.reference_pair_ids.len());
+    for pair_id in &reference.reference_pair_ids {
+        if pair_id.is_empty() || !seen.insert(pair_id.as_str()) {
+            return Err(pipeline_error(
+                "recall_reference_invalid",
+                "recall reference pair identifiers must be non-empty and unique",
+            ));
+        }
+        canonical.push(pair_id.clone());
+    }
+    let mut remaining = seen;
+    for eligible in eligible_pair_ids(prepared) {
+        remaining.remove(eligible.as_str());
+    }
+    if !remaining.is_empty() {
+        return Err(pipeline_error(
+            "recall_reference_invalid",
+            "recall reference contains pair identifiers outside the prepared run",
+        ));
+    }
+    canonical.sort_unstable();
+    let input_snapshot_sha256 = reference.input_snapshot_sha256.clone();
+    let scope = reference.scope.clone();
+    let reference_label = reference.reference.clone();
+    let binding_sha256 = recall_reference_binding_sha256(
+        &input_snapshot_sha256,
+        &scope,
+        &reference_label,
+        &canonical,
+    );
+    Ok(Some(RecallReferenceBinding {
+        input_snapshot_sha256,
+        scope,
+        reference: reference_label,
+        pair_ids: canonical,
+        binding_sha256,
+    }))
+}
+
 /// Verified snapshot/context provenance plus the bound replay provenance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineProvenance {
@@ -168,6 +223,84 @@ pub struct SubmissionComponent {
     pub component_id: Id,
 }
 
+/// Frozen exact membership and identity of a caller-supplied exhaustive recall
+/// reference. `None` on [`PipelineHandoff`] means no reference was supplied;
+/// `Some` with empty `pair_ids` is an explicit empty reference, distinct from
+/// unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecallReferenceBinding {
+    pub input_snapshot_sha256: Sha256,
+    pub scope: DetectionScope,
+    pub reference: String,
+    /// Canonical sorted unique eligible reference pair identifiers.
+    pub pair_ids: Vec<Id>,
+    /// Deterministic SHA-256 over snapshot, scope, label, and canonical pair IDs.
+    pub binding_sha256: Sha256,
+}
+
+impl RecallReferenceBinding {
+    pub fn pair_count(&self) -> usize {
+        self.pair_ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pair_ids.is_empty()
+    }
+
+    pub fn compute_sha256(&self) -> Sha256 {
+        recall_reference_binding_sha256(
+            &self.input_snapshot_sha256,
+            &self.scope,
+            &self.reference,
+            &self.pair_ids,
+        )
+    }
+
+    pub fn verify_sha256(&self) -> bool {
+        self.binding_sha256 == self.compute_sha256()
+    }
+}
+
+fn update_binding_part(hasher: &mut Hasher, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn recall_reference_binding_sha256(
+    input_snapshot_sha256: &str,
+    scope: &DetectionScope,
+    reference: &str,
+    pair_ids: &[Id],
+) -> Sha256 {
+    let mut hasher = Hasher::new();
+    update_binding_part(
+        &mut hasher,
+        b"homework-detector/recall-reference-binding/v1",
+    );
+    update_binding_part(&mut hasher, input_snapshot_sha256.as_bytes());
+    update_binding_part(&mut hasher, scope.cohort_id.as_bytes());
+    update_binding_part(&mut hasher, scope.assignment_id.as_bytes());
+    hasher.update((scope.included_cohort_ids.len() as u64).to_be_bytes());
+    for cohort_id in &scope.included_cohort_ids {
+        update_binding_part(&mut hasher, cohort_id.as_bytes());
+    }
+    match &scope.cross_cohort_authorization_id {
+        Some(identifier) => {
+            hasher.update([1u8]);
+            update_binding_part(&mut hasher, identifier.as_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+    update_binding_part(&mut hasher, reference.as_bytes());
+    hasher.update((pair_ids.len() as u64).to_be_bytes());
+    for pair_id in pair_ids {
+        update_binding_part(&mut hasher, pair_id.as_bytes());
+    }
+    lowercase_hex(hasher.finalize().as_slice())
+}
+
 /// Frozen typed in-memory handoff for downstream server and evaluation joins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineHandoff {
@@ -187,6 +320,7 @@ pub struct PipelineHandoff {
     pub exclusions: Vec<Exclusion>,
     pub audit_log: Vec<AuditRecord>,
     pub exhaustive_reference_pair_ids: Option<Vec<Id>>,
+    pub recall_reference_binding: Option<RecallReferenceBinding>,
     pub components: Vec<SubmissionComponent>,
 }
 
@@ -267,6 +401,7 @@ fn compare_pipeline_handoffs(
         && left.handoff.mode == right.handoff.mode
         && left.handoff.exhaustive_reference_pair_ids
             == right.handoff.exhaustive_reference_pair_ids
+        && left.handoff.recall_reference_binding == right.handoff.recall_reference_binding
         && left.handoff.replay_provenance == right.handoff.replay_provenance
         && left.handoff.replay_provenance.as_ref() == left.provenance.replay_provenance.as_ref()
         && right.handoff.replay_provenance.as_ref() == right.provenance.replay_provenance.as_ref()
@@ -516,6 +651,7 @@ pub fn run_pipeline(
     options: PipelineOptions<'_>,
 ) -> Result<PipelineOutput, DetectionError> {
     let manifest = options.manifest;
+    let recall_reference_binding = bind_recall_reference(prepared, options.recall_reference)?;
     validate_calibration_binding(
         manifest.versions.calibration_version.as_deref(),
         options.calibration,
@@ -1078,6 +1214,7 @@ pub fn run_pipeline(
         exclusions,
         audit_log,
         exhaustive_reference_pair_ids,
+        recall_reference_binding,
         components,
     };
     let provenance = PipelineProvenance {

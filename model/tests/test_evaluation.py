@@ -202,17 +202,23 @@ class CoverageAndAblationTests(unittest.TestCase):
         self.assertEqual(report.coverage["recall"]["status"], "unknown")
         self.assertEqual(report.coverage["ledger"]["eligible"], 10)
 
-    def test_candidate_recall_uses_exhaustive_reference(self) -> None:
+    def test_candidate_recall_uses_explicit_full_pair_counts(self) -> None:
         context = EvaluationContext(
             raw_scores=SCORES,
             strata=STRATA,
             mode="candidate",
-            coverage_ledger={"eligible": 5, "evaluated": 3},
+            coverage_ledger={
+                "eligible": 5,
+                "evaluated": 3,
+                "exhaustive_reference_pair_count": 5,
+                "candidate_evaluated_reference_pair_count": 3,
+            },
             exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2", "x"}),
             candidate_evaluated_ids=frozenset({"p1", "n1", "p2"}),
         )
         report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
         self.assertAlmostEqual(report.coverage["recall"]["value"], 3.0 / 5.0)
+        self.assertEqual(report.coverage["recall"]["n"], 5)
         self.assertEqual(report.coverage["recall"]["status"], "ok")
 
     def test_candidate_copying_positive_recall_keeps_missed_positives_in_denominator(self) -> None:
@@ -222,12 +228,207 @@ class CoverageAndAblationTests(unittest.TestCase):
             mode="candidate",
             exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2"}),
             candidate_evaluated_ids=frozenset({"p1", "n1"}),
-            coverage_ledger={"eligible": 4, "candidate": 2},
+            coverage_ledger={
+                "eligible": 4,
+                "candidate": 2,
+                "exhaustive_reference_pair_count": 4,
+                "candidate_evaluated_reference_pair_count": 2,
+            },
         )
         report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertAlmostEqual(report.coverage["recall"]["value"], 0.5)
         self.assertAlmostEqual(report.coverage["copying_positive_recall"]["value"], 0.5)
         self.assertEqual(report.coverage["missed_positive_count"], 1)
         self.assertEqual(report.coverage["missed_positive_ids"], ("p2",))
+
+    def test_full_pair_recall_is_not_inferred_from_split_subset(self) -> None:
+        subset_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "p2"}),
+            candidate_evaluated_ids=frozenset({"p1"}),
+        )
+        subset = ModelEvaluator(context=subset_context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertIsNone(subset.coverage["recall"]["value"])
+        self.assertEqual(subset.coverage["recall"]["status"], "unknown")
+        self.assertAlmostEqual(subset.coverage["copying_positive_recall"]["value"], 0.5)
+        self.assertEqual(subset.coverage["missed_positive_ids"], ("p2",))
+
+        partial_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "p2"}),
+            candidate_evaluated_ids=frozenset({"p1"}),
+            coverage_ledger={"exhaustive_reference_pair_count": 6},
+        )
+        partial = ModelEvaluator(context=partial_context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertIsNone(partial.coverage["recall"]["value"])
+        self.assertEqual(partial.coverage["recall"]["status"], "unknown")
+        self.assertEqual(partial.coverage["recall"]["n"], 6)
+
+        full_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "p2"}),
+            candidate_evaluated_ids=frozenset({"p1"}),
+            coverage_ledger={
+                "exhaustive_reference_pair_count": 6,
+                "candidate_evaluated_reference_pair_count": 1,
+            },
+        )
+        full = ModelEvaluator(context=full_context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertAlmostEqual(full.coverage["recall"]["value"], 1.0 / 6.0)
+        self.assertEqual(full.coverage["recall"]["n"], 6)
+        self.assertEqual(full.coverage["recall"]["status"], "ok")
+
+    def test_explicit_not_evaluated_is_honored_before_scoring_and_keeps_retrieval_coverage(self) -> None:
+        class ForbiddenScorer:
+            artifact_id = "forbidden-scorer@1"
+            artifact_sha256 = "b" * 64
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def score(self, features: dict[str, float]) -> float:  # pragma: no cover - must not run
+                self.calls += 1
+                raise AssertionError("scorer must not run for not_evaluated examples")
+
+        scorer = ForbiddenScorer()
+        provider_calls: list[str] = []
+
+        def provider(example: DatasetExample) -> dict[str, float]:
+            provider_calls.append(example.example_id)
+            raise AssertionError("feature provider must not run for not_evaluated examples")
+
+        context = EvaluationContext(
+            raw_scores={"p1": 0.9, "n1": 0.8, "n2": 0.1},
+            strata=STRATA,
+            mode="candidate",
+            not_evaluated_ids=frozenset({"p2"}),
+            exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            candidate_evaluated_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            coverage_ledger={
+                "exhaustive_reference_pair_count": 4,
+                "candidate_evaluated_reference_pair_count": 4,
+            },
+        )
+        report = ModelEvaluator(
+            scorer=scorer,  # type: ignore[arg-type]
+            feature_provider=provider,
+            context=context,
+            config=config(),
+        ).evaluate(self.examples, self.metadata)
+        self.assertEqual(scorer.calls, 0)
+        self.assertEqual(provider_calls, [])
+        self.assertEqual(report.exclusions["not_evaluated"], 1)
+        self.assertEqual(report.dataset["n_usable"], 3)
+        self.assertEqual(report.metrics["average_precision"].n, 3)
+        self.assertAlmostEqual(report.metrics["average_precision"].value, 1.0)
+        self.assertAlmostEqual(report.coverage["recall"]["value"], 1.0)
+        self.assertEqual(report.coverage["recall"]["n"], 4)
+        self.assertAlmostEqual(report.coverage["copying_positive_recall"]["value"], 1.0)
+        self.assertEqual(report.coverage["missed_positive_count"], 0)
+        self.assertEqual(report.coverage["missed_positive_ids"], ())
+
+    def test_scoreless_evidence_includes_retrieved_and_exhaustive_but_rejects_budget_miss(self) -> None:
+        examples = [self.examples[0], self.examples[2]]
+        metadata = {key: self.metadata[key] for key in ("p1", "p2")}
+        contents = {"p1": b"alpha beta gamma", "p2": b"another sample"}
+        hashes = {key: hashlib.sha256(value).hexdigest() for key, value in contents.items()}
+        gold = {
+            key: (EvidenceSpan("left", 0, len(value), hashes[key], "notes.txt"),)
+            for key, value in contents.items()
+        }
+        predicted = dict(gold)
+
+        def resolve(ref: FileContentReference) -> bytes:
+            return contents[ref.example_id]
+
+        candidate_context = EvaluationContext(
+            raw_scores={},
+            mode="candidate",
+            not_evaluated_ids=frozenset({"p1", "p2"}),
+            candidate_evaluated_ids=frozenset({"p1"}),
+            exhaustive_reference_ids=frozenset({"p1", "p2"}),
+            coverage_ledger={
+                "exhaustive_reference_pair_count": 2,
+                "candidate_evaluated_reference_pair_count": 1,
+            },
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=resolve,
+        )
+        report = ModelEvaluator(context=candidate_context, config=config()).evaluate(examples, metadata)
+        self.assertEqual(report.exclusions["not_evaluated"], 2)
+        self.assertEqual(report.dataset["n_usable"], 0)
+        self.assertAlmostEqual(report.coverage["recall"]["value"], 0.5)
+        self.assertAlmostEqual(report.coverage["copying_positive_recall"]["value"], 0.5)
+        self.assertEqual(report.coverage["missed_positive_ids"], ("p2",))
+        self.assertEqual(report.evidence["status"], "ok")
+        self.assertEqual(report.evidence["total_spans"], 2)
+        self.assertEqual(report.evidence["gold_spans"], 1)
+        self.assertEqual(report.evidence["predicted_spans"], 1)
+        self.assertEqual(report.evidence["span_precision"], 1.0)
+        self.assertEqual(report.evidence["span_recall"], 1.0)
+
+        exhaustive_context = EvaluationContext(
+            raw_scores={},
+            mode="exhaustive",
+            not_evaluated_ids=frozenset({"p1", "p2"}),
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=resolve,
+        )
+        exhaustive = ModelEvaluator(context=exhaustive_context, config=config()).evaluate(
+            examples, metadata
+        )
+        self.assertEqual(exhaustive.exclusions["not_evaluated"], 2)
+        self.assertEqual(exhaustive.evidence["total_spans"], 4)
+        self.assertEqual(exhaustive.evidence["status"], "ok")
+
+    def test_candidate_coverage_accounts_for_empty_and_unknown_exhaustive_references(self) -> None:
+        empty_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset(),
+            candidate_evaluated_ids=frozenset({"p1"}),
+        )
+        empty = ModelEvaluator(context=empty_context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertIsNone(empty.coverage["recall"]["value"])
+        self.assertEqual(empty.coverage["recall"]["status"], "insufficient_data")
+        self.assertIsNone(empty.coverage["copying_positive_recall"]["value"])
+        self.assertEqual(empty.coverage["copying_positive_recall"]["status"], "insufficient_data")
+        self.assertEqual(empty.coverage["missed_positive_count"], 0)
+
+        unknown_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "p2"}),
+            candidate_evaluated_ids=None,
+        )
+        unknown = ModelEvaluator(context=unknown_context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertIsNone(unknown.coverage["recall"]["value"])
+        self.assertEqual(unknown.coverage["recall"]["status"], "unknown")
+        self.assertEqual(unknown.coverage["recall"]["n"], 0)
+        self.assertIsNone(unknown.coverage["copying_positive_recall"]["value"])
+        self.assertEqual(unknown.coverage["copying_positive_recall"]["status"], "unknown")
+        self.assertIsNone(unknown.coverage["missed_positive_count"])
+        self.assertIsNone(unknown.coverage["missed_positive_ids"])
 
     def test_ablation_registry_has_twelve_required_families(self) -> None:
         self.assertEqual(len(REQUIRED_ABLATION_FAMILIES), 12)
@@ -316,14 +517,14 @@ class EvidenceTests(unittest.TestCase):
             strata=STRATA,
             gold_spans=gold,
             predicted_spans=predicted,
-            content_resolver=self.resolver,
+            file_content_resolver=lambda reference: self.content[reference.file_id],
         )
 
     def test_evidence_span_precision_recall_iou_and_validity(self) -> None:
         left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
         right_hash = hashlib.sha256(self.content["r1"]).hexdigest()
-        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash), EvidenceSpan("right", 0, 10, right_hash))}
-        predicted = {"p1": (EvidenceSpan("left", 0, 10), EvidenceSpan("right", 0, 10))}
+        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"), EvidenceSpan("right", 0, 10, right_hash, "r1"))}
+        predicted = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"), EvidenceSpan("right", 0, 10, right_hash, "r1"))}
         report = ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
             self.examples, self.metadata
         )
@@ -339,8 +540,8 @@ class EvidenceTests(unittest.TestCase):
 
     def test_invalid_span_offset_fails_validity(self) -> None:
         left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
-        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash),)}
-        predicted = {"p1": (EvidenceSpan("left", 0, 999),)}
+        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, 999, left_hash, "l1"),)}
         report = ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
             self.examples, self.metadata
         )
@@ -349,8 +550,9 @@ class EvidenceTests(unittest.TestCase):
 
     def test_hash_mismatch_from_resolver_raises_typed_error(self) -> None:
         wrong_hash = "0" * 64
-        gold = {"p1": (EvidenceSpan("left", 0, 10, wrong_hash),)}
-        predicted = {"p1": (EvidenceSpan("left", 0, 10),)}
+        left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, 10, wrong_hash, "l1"),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"),)}
         with self.assertRaises(EvaluationError) as context:
             ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
                 self.examples, self.metadata
@@ -361,8 +563,8 @@ class EvidenceTests(unittest.TestCase):
         data = b"\xff\xfe invalid utf8"
         self.content["l1"] = data
         span_hash = hashlib.sha256(data).hexdigest()
-        gold = {"p1": (EvidenceSpan("left", 0, len(data), span_hash),)}
-        predicted = {"p1": (EvidenceSpan("left", 0, len(data)),)}
+        gold = {"p1": (EvidenceSpan("left", 0, len(data), span_hash, "l1"),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, len(data), span_hash, "l1"),)}
         with self.assertRaises(EvaluationError) as context:
             ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
                 self.examples, self.metadata
@@ -412,6 +614,38 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report.evidence["offset_hash_validity"], 1.0)
         self.assertTrue(any(item[2] == "file-left" for item in seen))
 
+    def test_utf8_scalar_boundaries_are_enforced_before_iou(self) -> None:
+        data = "café".encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, len(data), digest, "café.txt"),)}
+        invalid = {"p1": (EvidenceSpan("left", 4, len(data), digest, "café.txt"),)}
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans=gold,
+            predicted_spans=invalid,
+            file_content_resolver=lambda _reference: data,
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertEqual(report.evidence["status"], "failed")
+        self.assertLess(report.evidence["offset_validity"], 1.0)
+        self.assertEqual(report.evidence["matched_spans"], 0)
+
+        valid = ModelEvaluator(
+            context=EvaluationContext(
+                raw_scores=SCORES,
+                strata=STRATA,
+                gold_spans=gold,
+                predicted_spans=gold,
+                file_content_resolver=lambda _reference: data,
+            ),
+            config=config(),
+        ).evaluate(self.examples, self.metadata)
+        self.assertEqual(valid.evidence["status"], "ok")
+        self.assertEqual(valid.evidence["offset_hash_validity"], 1.0)
+
     def test_file_aware_evidence_rejects_fileless_or_hashless_spans(self) -> None:
         data = b"alpha beta gamma"
         digest = hashlib.sha256(data).hexdigest()
@@ -435,15 +669,185 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(EvaluationError) as error2:
             ModelEvaluator(context=context2, config=config()).evaluate(self.examples, self.metadata)
         self.assertEqual(error2.exception.code, "missing_file_id")
+        scoped = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans={"p1": (EvidenceSpan("left", 0, 10, digest),)},
+            predicted_spans={"p1": (EvidenceSpan("left", 0, 10, digest),)},
+            file_content_resolver=lambda ref: data,
+            pair_joins={"p1": PairJoin("assignment-a", "pair-1")},
+        )
+        with self.assertRaises(EvaluationError) as error3:
+            ModelEvaluator(context=scoped, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(error3.exception.code, "missing_file_id")
+        scoped_hashless = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans={"p1": (EvidenceSpan("left", 0, 10, None, "notes.txt"),)},
+            predicted_spans={"p1": (EvidenceSpan("left", 0, 10, digest, "notes.txt"),)},
+            file_content_resolver=lambda ref: data,
+            pair_joins={"p1": PairJoin("assignment-a", "pair-1")},
+        )
+        with self.assertRaises(EvaluationError) as error4:
+            ModelEvaluator(context=scoped_hashless, config=config()).evaluate(
+                self.examples, self.metadata
+            )
+        self.assertEqual(error4.exception.code, "missing_content_hash")
+
+    def test_swapped_join_file_resolver_uses_original_exchange_submission(self) -> None:
+        example = DatasetExample(
+            "s1", "z-left", "a-right", Label.COPYING_POSITIVE, Split.TEST, "g1"
+        )
+        metadata = {"s1": CompanionMetadata(None, False, "adj-s1", "component-s1")}
+        submissions = {"z-left": b"alpha beta gamma", "a-right": b"delta epsilon zeta"}
+        left_hash = hashlib.sha256(submissions["z-left"]).hexdigest()
+        right_hash = hashlib.sha256(submissions["a-right"]).hexdigest()
+        gold = {
+            "s1": (
+                EvidenceSpan("left", 0, 16, left_hash, "notes.txt"),
+                EvidenceSpan("right", 0, 16, right_hash, "notes.txt"),
+            )
+        }
+        predicted = gold
+        seen: list[tuple[str, str]] = []
+
+        def resolve(ref: FileContentReference) -> bytes:
+            seen.append((ref.example_id, ref.side))
+            submission_id = example.left_id if ref.side == "left" else example.right_id
+            return submissions[submission_id]
+
+        context = EvaluationContext(
+            raw_scores={"s1": 0.9},
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=resolve,
+            pair_joins={"s1": PairJoin("assignment-s", "pair-s", "swapped")},
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate([example], metadata)
+        self.assertEqual(report.evidence["status"], "ok")
+        self.assertEqual(report.evidence["hash_validity"], 1.0)
+        self.assertEqual(report.evidence["span_precision"], 1.0)
+        self.assertEqual(report.evidence["span_recall"], 1.0)
+        self.assertEqual(
+            sorted(set(seen)),
+            [("s1", "left"), ("s1", "right")],
+        )
+
+    def test_swapped_join_resolves_exchange_oriented_distinct_files(self) -> None:
+        example = DatasetExample(
+            "s1", "submission-b", "submission-a", Label.COPYING_POSITIVE, Split.TEST, "g1"
+        )
+        metadata = {"s1": CompanionMetadata(None, False, "adj-s1", "component-s1")}
+        left_data = b"alpha beta gamma"
+        right_data = b"delta epsilon zeta"
+        left_hash = hashlib.sha256(left_data).hexdigest()
+        right_hash = hashlib.sha256(right_data).hexdigest()
+        gold = {
+            "s1": (
+                EvidenceSpan("left", 0, len(left_data), left_hash, "notes.txt"),
+                EvidenceSpan("right", 0, len(right_data), right_hash, "notes.txt"),
+            )
+        }
+        predicted = {
+            "s1": (
+                EvidenceSpan("left", 0, len(left_data), left_hash, "notes.txt"),
+                EvidenceSpan("right", 0, len(right_data), right_hash, "notes.txt"),
+            )
+        }
+        seen: list[tuple[str, str, str, str]] = []
+
+        def resolve(ref: FileContentReference) -> bytes:
+            seen.append((ref.example_id, ref.side, ref.file_id, ref.content_sha256))
+            return left_data if ref.side == "left" else right_data
+
+        context = EvaluationContext(
+            raw_scores={"s1": 0.9},
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=resolve,
+            pair_joins={"s1": PairJoin("assignment-s", "pair-s", "swapped")},
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate([example], metadata)
+        self.assertEqual(report.evidence["status"], "ok")
+        self.assertEqual(report.evidence["span_precision"], 1.0)
+        self.assertEqual(report.evidence["span_recall"], 1.0)
+        self.assertEqual(report.evidence["mean_iou"], 1.0)
+        self.assertEqual(
+            sorted(set(seen)),
+            [
+                ("s1", "left", "notes.txt", left_hash),
+                ("s1", "right", "notes.txt", right_hash),
+            ],
+        )
+
+    def test_file_aware_evidence_requires_matching_verified_content_hash(self) -> None:
+        example = DatasetExample(
+            "s1", "submission-b", "submission-a", Label.COPYING_POSITIVE, Split.TEST, "g1"
+        )
+        metadata = {"s1": CompanionMetadata(None, False, "adj-s1", "component-s1")}
+        left_data = b"alpha beta gamma"
+        other_data = b"alpha beta delta"
+        left_hash = hashlib.sha256(left_data).hexdigest()
+        other_hash = hashlib.sha256(other_data).hexdigest()
+        gold = {"s1": (EvidenceSpan("left", 0, len(left_data), left_hash, "notes.txt"),)}
+        predicted = {"s1": (EvidenceSpan("left", 0, len(left_data), other_hash, "notes.txt"),)}
+        contents = {left_hash: left_data, other_hash: other_data}
+        context = EvaluationContext(
+            raw_scores={"s1": 0.9},
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=lambda ref: contents[ref.content_sha256],
+            pair_joins={"s1": PairJoin("assignment-s", "pair-s", "swapped")},
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate([example], metadata)
+        self.assertEqual(report.evidence["status"], "ok")
+        self.assertEqual(report.evidence["matched_spans"], 0)
+        self.assertEqual(report.evidence["span_precision"], 0.0)
+        self.assertEqual(report.evidence["span_recall"], 0.0)
+
+    def test_swapped_join_asymmetric_evidence_keeps_direction_and_exact_iou(self) -> None:
+        example = DatasetExample(
+            "s1", "submission-b", "submission-a", Label.COPYING_POSITIVE, Split.TEST, "g1"
+        )
+        metadata = {"s1": CompanionMetadata(None, False, "adj-s1", "component-s1")}
+        left_data = b"alpha beta gamma"
+        right_data = b"alpha beta delta"
+        left_hash = hashlib.sha256(left_data).hexdigest()
+        right_hash = hashlib.sha256(right_data).hexdigest()
+        gold = {
+            "s1": (
+                EvidenceSpan("left", 0, 10, left_hash, "notes.txt"),
+                EvidenceSpan("right", 0, 10, right_hash, "notes.txt"),
+            )
+        }
+        predicted = {"s1": (EvidenceSpan("left", 2, 10, left_hash, "notes.txt"),)}
+
+        def resolve(ref: FileContentReference) -> bytes:
+            return left_data if ref.side == "left" else right_data
+
+        context = EvaluationContext(
+            raw_scores={"s1": 0.9},
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=resolve,
+            pair_joins={"s1": PairJoin("assignment-s", "pair-s", "swapped")},
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate([example], metadata)
+        evidence = report.evidence
+        self.assertEqual(evidence["status"], "ok")
+        self.assertEqual(evidence["matched_spans"], 1)
+        self.assertEqual(evidence["predicted_spans"], 1)
+        self.assertEqual(evidence["gold_spans"], 2)
+        self.assertEqual(evidence["span_precision"], 1.0)
+        self.assertAlmostEqual(evidence["span_recall"], 0.5)
+        self.assertAlmostEqual(evidence["mean_iou"], 0.8)
+        self.assertEqual(evidence["top_evidence_contains_copied_passage_rate"], 0.5)
 
     def test_swapped_orientation_remaps_evidence_sides(self) -> None:
         data = b"alpha beta gamma"
         digest = hashlib.sha256(data).hexdigest()
         gold = {"p1": (EvidenceSpan("left", 0, 10, digest, "file-left"),)}
         predicted = {"p1": (EvidenceSpan("left", 0, 10, digest, "file-left"),)}
-        contexts = []
-        for side in ("left", "right"):
-            pass
         context = EvaluationContext(
             raw_scores=SCORES,
             strata=STRATA,

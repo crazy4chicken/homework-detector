@@ -16,7 +16,7 @@ use pyo3::types::{PyDict, PyList};
 const ENCODER_ID: &str = "homework-model-hashed-ngram-shared-encoder@1.0.0";
 const ENCODER_SHA: &str = "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2";
 const SCORER_ID: &str = "homework-model-logistic-scorer@1.1.0";
-const SCORER_SHA: &str = "fcd97f428beaef9bfc432095c41fd9940c0289a7859b617c62442ecc2a57a50e";
+const SCORER_SHA: &str = "a0a335042780925a4e61ff2d9866f56d78815bad7729ce21a333a354f39fda7b";
 const ATOL: f64 = 1e-6;
 const RTOL: f64 = 1e-5;
 
@@ -26,7 +26,7 @@ const S06: &str = "The quick brown fox jumps over the lazy dog near the quiet ri
 const S07: &str = "The quick brown fox jumps over the lazy dog near the quiet river while the sun slowly sets behind the green hills.";
 const EXPECTED_COSINE_S01_S02: f64 = 0.7489371879100915;
 const EXPECTED_COSINE_S06_S07: f64 = 0.9015831709852983;
-const EXPECTED_RAW_SCORE_T01: f64 = 2.4167691647584286;
+const EXPECTED_RAW_SCORE_T01: f64 = 1.5037412804004822;
 
 fn model_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
