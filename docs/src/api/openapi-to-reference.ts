@@ -1,6 +1,5 @@
 import type {
   ApiReferenceModel,
-  Availability,
   HeaderView,
   MediaSchema,
   OperationView,
@@ -29,14 +28,14 @@ const HTTP_METHODS: Record<string, true> = {
 }
 
 const EXPECTED_OPERATIONS = [
-  ['getHealth', 'GET', '/api/v1/health', 'live'],
-  ['getOpenApiDocument', 'GET', '/api/v1/openapi.json', 'live'],
-  ['createRun', 'POST', '/api/v1/runs', 'contract-only'],
-  ['getRun', 'GET', '/api/v1/runs/{run_id}', 'contract-only'],
-  ['getRunCoverage', 'GET', '/api/v1/runs/{run_id}/coverage', 'contract-only'],
-  ['listRunPairs', 'GET', '/api/v1/runs/{run_id}/pairs', 'contract-only'],
-  ['getRunPair', 'GET', '/api/v1/runs/{run_id}/pairs/{pair_id}', 'contract-only'],
-  ['createPairReview', 'POST', '/api/v1/runs/{run_id}/pairs/{pair_id}/reviews', 'contract-only'],
+  ['getHealth', 'GET', '/api/v1/health'],
+  ['getOpenApiDocument', 'GET', '/api/v1/openapi.json'],
+  ['createRun', 'POST', '/api/v1/runs'],
+  ['getRun', 'GET', '/api/v1/runs/{run_id}'],
+  ['getRunCoverage', 'GET', '/api/v1/runs/{run_id}/coverage'],
+  ['listRunPairs', 'GET', '/api/v1/runs/{run_id}/pairs'],
+  ['getRunPair', 'GET', '/api/v1/runs/{run_id}/pairs/{pair_id}'],
+  ['createPairReview', 'POST', '/api/v1/runs/{run_id}/pairs/{pair_id}/reviews'],
 ] as const
 
 const CONSTRAINT_KEYS = [
@@ -419,13 +418,11 @@ function buildOperation(
       `Invalid OpenAPI 3.1 document: operation "${operationId}" must declare x-availability as "live" or "contract-only"`,
     )
   }
-  const availability: Availability = availabilityValue
   const requestBody = buildRequestBody(document, operation.requestBody)
   const view: OperationView = {
     operationId,
     method: methodKey.toUpperCase(),
     path: pathKey,
-    availability,
     tags: Array.isArray(operation.tags)
       ? operation.tags.filter((tag): tag is string => typeof tag === 'string')
       : [],
@@ -492,9 +489,7 @@ export function buildReferenceModel(openapiJson: string): ApiReferenceModel {
     throw new Error('Invalid OpenAPI 3.1 document: paths must not be empty')
   }
 
-  const liveOperations: OperationView[] = []
-  const contractOnlyOperations: OperationView[] = []
-  const seenOperationIds = new Set<string>()
+  const operationsById = new Map<string, OperationView>()
 
   for (const [pathKey, rawPathItem] of pathEntries) {
     const pathItem = expectObject(rawPathItem, `path item "${pathKey}"`)
@@ -502,51 +497,29 @@ export function buildReferenceModel(openapiJson: string): ApiReferenceModel {
     for (const [methodKey, rawOperation] of Object.entries(pathItem)) {
       if (!Object.hasOwn(HTTP_METHODS, methodKey)) continue
       const operation = buildOperation(document, pathKey, methodKey, rawOperation, pathParameters)
-      if (seenOperationIds.has(operation.operationId)) {
+      if (operationsById.has(operation.operationId)) {
         throw new Error(
           `Invalid OpenAPI 3.1 document: duplicate operationId "${operation.operationId}"`,
         )
       }
-      seenOperationIds.add(operation.operationId)
-      if (operation.availability === 'live') {
-        liveOperations.push(operation)
-      } else {
-        contractOnlyOperations.push(operation)
-      }
+      operationsById.set(operation.operationId, operation)
     }
   }
 
-  if (liveOperations.length !== 2) {
-    throw new Error(
-      `Invalid OpenAPI 3.1 document: expected exactly 2 live operations, found ${liveOperations.length}`,
-    )
-  }
-  if (contractOnlyOperations.length !== 6) {
-    throw new Error(
-      `Invalid OpenAPI 3.1 document: expected exactly 6 contract-only operations, found ${contractOnlyOperations.length}`,
-    )
-  }
-
-  const operationsById = new Map<string, OperationView>()
-  for (const operation of [...liveOperations, ...contractOnlyOperations]) {
-    operationsById.set(operation.operationId, operation)
-  }
-  for (const [operationId, method, path, availability] of EXPECTED_OPERATIONS) {
+  const operations: OperationView[] = []
+  for (const [operationId, method, path] of EXPECTED_OPERATIONS) {
     const operation = operationsById.get(operationId)
     if (!operation) {
       throw new Error(
         `Invalid OpenAPI 3.1 document: missing operation "${operationId}" (${method} ${path})`,
       )
     }
-    if (
-      operation.method !== method ||
-      operation.path !== path ||
-      operation.availability !== availability
-    ) {
+    if (operation.method !== method || operation.path !== path) {
       throw new Error(
-        `Invalid OpenAPI 3.1 document: operation "${operationId}" must be ${method} ${path} with x-availability "${availability}"`,
+        `Invalid OpenAPI 3.1 document: operation "${operationId}" must be ${method} ${path}`,
       )
     }
+    operations.push(operation)
   }
   if (operationsById.size !== EXPECTED_OPERATIONS.length) {
     throw new Error('Invalid OpenAPI 3.1 document: unexpected extra operations declared')
@@ -576,8 +549,7 @@ export function buildReferenceModel(openapiJson: string): ApiReferenceModel {
   return {
     info: infoView,
     openapiVersion,
-    liveOperations,
-    contractOnlyOperations,
+    operations,
     schemas,
     securitySchemes: buildSecuritySchemes(components),
   }

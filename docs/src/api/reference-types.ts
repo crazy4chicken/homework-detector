@@ -1,5 +1,3 @@
-export type Availability = 'live' | 'contract-only'
-
 export interface SchemaNode {
   ref?: string
   recursive?: boolean
@@ -73,7 +71,6 @@ export interface OperationView {
   operationId: string
   method: string
   path: string
-  availability: Availability
   summary?: string
   description?: string
   tags: string[]
@@ -103,8 +100,7 @@ export interface ApiReferenceModel {
     description?: string
   }
   openapiVersion: string
-  liveOperations: OperationView[]
-  contractOnlyOperations: OperationView[]
+  operations: OperationView[]
   schemas: SchemaDefinitionView[]
   securitySchemes: SecuritySchemeView[]
 }

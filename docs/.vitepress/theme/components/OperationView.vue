@@ -8,18 +8,11 @@ defineProps<{
 </script>
 
 <template>
-  <article class="operation" :class="`operation-${operation.availability}`">
+  <article class="operation">
     <header class="operation-header">
       <h3 :id="`operation-${operation.operationId}`" class="operation-heading" tabindex="-1">
         <span class="operation-method">{{ operation.method }}</span>{{ ' ' }}<code class="operation-path">{{ operation.path }}</code>
       </h3>
-      <span class="operation-availability" :class="`availability-${operation.availability}`">
-        {{
-          operation.availability === 'live'
-            ? '实时（live）'
-            : '仅契约声明（contract-only）· 非实时，不可调用'
-        }}
-      </span>
     </header>
 
     <p class="operation-id">
@@ -142,14 +135,6 @@ defineProps<{
   background: var(--vp-c-bg-soft);
 }
 
-.operation-contract-only {
-  border-left: 4px solid var(--vp-c-warning-1);
-}
-
-.operation-live {
-  border-left: 4px solid var(--vp-c-green-1);
-}
-
 .operation-header {
   display: flex;
   flex-wrap: wrap;
@@ -197,23 +182,6 @@ defineProps<{
   font-weight: 600;
   word-break: break-word;
   overflow-wrap: anywhere;
-}
-
-.operation-availability {
-  font-size: 0.78rem;
-  font-weight: 600;
-  padding: 0.1rem 0.45rem;
-  border-radius: 999px;
-}
-
-.availability-live {
-  background: var(--vp-c-green-soft);
-  color: var(--vp-c-green-1);
-}
-
-.availability-contract-only {
-  background: var(--vp-c-warning-soft);
-  color: var(--vp-c-warning-1);
 }
 
 .operation-id,

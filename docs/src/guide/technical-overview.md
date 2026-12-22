@@ -37,7 +37,7 @@ flowchart TD
 
 ### 4. 服务契约
 
-- 服务端通过 `GET /api/v1/health` 提供健康检查，通过 `GET /api/v1/openapi.json` 按请求输出 OpenAPI 3.1 契约
+- 服务端生成的 OpenAPI 3.1 契约定义了 `GET /api/v1/health` 与 `GET /api/v1/openapi.json` 等接口操作
 - 公开 API 参考按服务端生成的 OpenAPI 输出呈现，不单独存储文档
 - 可选类型生成仅消费服务器端生成的 OpenAPI 3.1 输出
 

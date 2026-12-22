@@ -171,26 +171,24 @@ describe('real server contract', () => {
     () => {
       const model = buildReferenceModel(baseJson)
       assert.equal(model.openapiVersion, baseDocument.openapi)
-      assert.equal(model.liveOperations.length, 2)
-      assert.equal(model.contractOnlyOperations.length, 6)
-
-      const actual = [...model.liveOperations, ...model.contractOnlyOperations]
-        .map(
-          (operation) =>
-            `${operation.operationId} ${operation.method} ${operation.path} ${operation.availability}`,
-        )
-        .sort()
-      const expected = [
-        'createPairReview POST /api/v1/runs/{run_id}/pairs/{pair_id}/reviews contract-only',
-        'createRun POST /api/v1/runs contract-only',
-        'getHealth GET /api/v1/health live',
-        'getOpenApiDocument GET /api/v1/openapi.json live',
-        'getRun GET /api/v1/runs/{run_id} contract-only',
-        'getRunCoverage GET /api/v1/runs/{run_id}/coverage contract-only',
-        'getRunPair GET /api/v1/runs/{run_id}/pairs/{pair_id} contract-only',
-        'listRunPairs GET /api/v1/runs/{run_id}/pairs contract-only',
-      ].sort()
-      assert.deepEqual(actual, expected)
+      assert.deepEqual(
+        model.operations.map(
+          (operation) => `${operation.operationId} ${operation.method} ${operation.path}`,
+        ),
+        [
+          'getHealth GET /api/v1/health',
+          'getOpenApiDocument GET /api/v1/openapi.json',
+          'createRun POST /api/v1/runs',
+          'getRun GET /api/v1/runs/{run_id}',
+          'getRunCoverage GET /api/v1/runs/{run_id}/coverage',
+          'listRunPairs GET /api/v1/runs/{run_id}/pairs',
+          'getRunPair GET /api/v1/runs/{run_id}/pairs/{pair_id}',
+          'createPairReview POST /api/v1/runs/{run_id}/pairs/{pair_id}/reviews',
+        ],
+      )
+      for (const operation of model.operations) {
+        assert.equal(Object.hasOwn(operation, 'availability'), false)
+      }
     },
   )
 
@@ -225,19 +223,34 @@ describe('real server contract', () => {
     expectInvalid((document) => {
       delete getOperation(document, '/api/v1/health')['x-availability']
     }, /operation "getHealth" must declare x-availability as "live" or "contract-only"/)
-    expectInvalid((document) => {
-      getOperation(document, '/api/v1/health')['x-availability'] = 'beta'
-    }, /operation "getHealth" must declare x-availability as "live" or "contract-only"/)
+    for (const value of [null, '', 'beta', 1, true, ['live']]) {
+      expectInvalid((document) => {
+        getOperation(document, '/api/v1/health')['x-availability'] = value
+      }, /operation "getHealth" must declare x-availability as "live" or "contract-only"/)
+    }
   })
 
-  test('rejects availability mismatches against the current scaffold', () => {
-    expectInvalid((document) => {
-      getOperation(document, '/api/v1/health')['x-availability'] = 'contract-only'
-      getOperation(document, '/api/v1/runs', 'post')['x-availability'] = 'live'
-    }, /operation "getHealth" must be GET \/api\/v1\/health with x-availability "live"/)
-    expectInvalid((document) => {
-      delete document.paths['/api/v1/runs'].post
-    }, /expected exactly 6 contract-only operations, found 5/)
+  test('produces an identical model for mixed, all-live, and all-contract-only metadata', () => {
+    function withAvailability(value) {
+      return mutateBase((document) => {
+        for (const pathItem of Object.values(document.paths)) {
+          for (const operation of Object.values(pathItem)) {
+            if (operation && typeof operation === 'object' && 'x-availability' in operation) {
+              operation['x-availability'] = value
+            }
+          }
+        }
+      })
+    }
+
+    const mixed = buildReferenceModel(baseJson)
+    assert.deepEqual(buildReferenceModel(withAvailability('live')), mixed)
+    assert.deepEqual(buildReferenceModel(withAvailability('contract-only')), mixed)
+
+    const reordered = mutateBase((document) => {
+      document.paths = Object.fromEntries(Object.entries(document.paths).reverse())
+    })
+    assert.deepEqual(buildReferenceModel(reordered), mixed)
   })
 
   test('rejects missing, extra, duplicate, or mismatched operations', () => {
@@ -245,14 +258,17 @@ describe('real server contract', () => {
       getOperation(document, '/api/v1/health').operationId = 'renamedHealth'
     }, /missing operation "getHealth"/)
     expectInvalid((document) => {
+      delete document.paths['/api/v1/runs'].post
+    }, /missing operation "createRun"/)
+    expectInvalid((document) => {
       const pathItem = document.paths['/api/v1/health']
       pathItem.post = pathItem.get
       delete pathItem.get
-    }, /operation "getHealth" must be GET \/api\/v1\/health with x-availability "live"/)
+    }, /operation "getHealth" must be GET \/api\/v1\/health/)
     expectInvalid((document) => {
       document.paths['/api/v1/healthz'] = document.paths['/api/v1/health']
       delete document.paths['/api/v1/health']
-    }, /operation "getHealth" must be GET \/api\/v1\/health with x-availability "live"/)
+    }, /operation "getHealth" must be GET \/api\/v1\/health/)
     expectInvalid((document) => {
       getOperation(document, '/api/v1/openapi.json').operationId = 'getHealth'
     }, /duplicate operationId "getHealth"/)
@@ -260,7 +276,7 @@ describe('real server contract', () => {
       const extra = structuredClone(getOperation(document, '/api/v1/health'))
       extra.operationId = 'extraLive'
       document.paths['/api/v1/extra'] = { get: extra }
-    }, /expected exactly 2 live operations, found 3/)
+    }, /unexpected extra operations declared/)
   })
 
   test('rejects unresolved or unsupported schema references', () => {

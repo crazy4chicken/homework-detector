@@ -22,29 +22,14 @@ defineProps<{
         {{ reference.info.description }}
       </p>
       <p class="api-note">
-        本页内容由服务端 OpenAPI 契约自动生成，仅用于查阅，不会发起实时 API 请求。
+        本页内容由服务端 OpenAPI 契约自动生成，仅用于查阅，本站不会发起 API 请求。
       </p>
     </section>
 
     <section class="api-section">
-      <h2 id="live-operations">实时（live）公开操作（{{ reference.liveOperations.length }}）</h2>
-      <p>以下操作是服务端唯一实时提供的操作，均无需认证，并使用同源相对路径。</p>
+      <h2 id="operations">接口操作</h2>
       <OperationView
-        v-for="operation in reference.liveOperations"
-        :key="operation.operationId"
-        :operation="operation"
-      />
-    </section>
-
-    <section class="api-section">
-      <h2 id="contract-only-operations">
-        仅契约声明（contract-only）异步操作（{{ reference.contractOnlyOperations.length }}）
-      </h2>
-      <p>
-        这些异步操作仅作为契约声明，属于非实时操作，不提供服务、不模拟、不可调用；此处仅用于展示契约内容。
-      </p>
-      <OperationView
-        v-for="operation in reference.contractOnlyOperations"
+        v-for="operation in reference.operations"
         :key="operation.operationId"
         :operation="operation"
       />
