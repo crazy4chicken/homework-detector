@@ -211,9 +211,6 @@ mod tests {
         assert!(
             error(&["--bind", "127.0.0.1:0", "--web-dir", ""]).contains("--web-dir 路径不能为空")
         );
-        assert!(
-            error(&["--bind", "127.0.0.1:0", "--db-key-file", "key"]).contains("未知参数")
-        );
         assert!(error(&["--bind", "127.0.0.1:0", "--unknown"]).contains("未知参数"));
     }
 

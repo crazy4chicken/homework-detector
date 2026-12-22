@@ -1113,7 +1113,7 @@ fn assert_no_properties_in_reachable(
         for field in forbidden_fields {
             assert!(
                 !contains_property_key(schema(doc, name), field),
-                "schema {root} reaches {name}.{field}, which violates response privacy"
+                "schema {root} reaches {name}.{field}, which violates the response boundary"
             );
         }
     }
@@ -2161,7 +2161,7 @@ fn coverage_schemas_enforce_ledger_constraints() {
 }
 
 #[test]
-fn evidence_and_response_privacy_constraints() {
+fn evidence_and_response_boundary_constraints() {
     let doc = document();
 
     let evidence_span_required = [

@@ -94,7 +94,7 @@ pub struct SubmissionFile {
 pub struct SubmissionInput {
     /// 提交标识符。
     pub submission_id: Id,
-    /// 匿名化的作者分组键，仅用于分组、划分与审计。
+    /// 不透明的作者分组键，仅用于分组、划分与审计。
     #[serde(
         default,
         deserialize_with = "deserialize_optional_non_null",
@@ -307,11 +307,11 @@ pub struct ExclusionEntry {
     pub path: Option<SafePath>,
     /// 排除原因。
     pub reason: ExclusionReason,
-    /// 已脱敏的机器可读细节代码。
+    /// 机器可读细节代码。
     pub code: Code,
 }
 
-/// 已脱敏的文件排除账本。
+/// 文件排除账本。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExclusionLedger {

@@ -185,7 +185,7 @@ pub struct RunDetail {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub coverage: Option<CoverageLedger>,
-    /// 已脱敏的文件排除账本。
+    /// 文件排除账本。
     pub exclusions: ExclusionLedger,
     /// 版本清单。
     pub versions: VersionManifest,
