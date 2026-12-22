@@ -1,728 +1,1049 @@
 # 真实数据与模型训练
 
-本文解释系统如何从人工裁决的成对样本中学习打分器，以及哪些部分由人固定、哪些部分由数据拟合。它面向希望了解项目内部结构的读者。贯穿全文的前提是：**相似度不能证明抄袭**；模型输出只是供人工审查的证据。
+本文是一份面向数据准备、人工标注、模型开发和独立评估参与者的操作手册，说明真实学生作业数据如何被授权取得、标注、封装、切分、交给模型和评估，以及当前仓库中哪些命令已经存在、哪些步骤仍只有规范或部分代码。
 
-## 一个贯穿全文的虚构例子
+贯穿全文的边界是：**相似度不能证明抄袭**。模型给出的原始分数、校准概率、证据片段和审查队列都只是授权人工审查者的证据支持；任何标签只能来自有记录的人工裁决，任何后果由人工决定。
 
-同一作业、同一 cohort 中有两份提交 S1 与 S2，各自包含 `report.md` 与 `analysis.py`。两份提交都保留了课程 starter 模板和一段公共工具函数；同时，`analysis.py` 中有一段带特定常量与处理顺序的代码，S2 只改了变量名和空白。
+::: warning 当前证据状态
 
-这个例子会依次经过标注、哈希与字节区间定位、标签落表、切分、特征、训练、校准和评估。先看五种标签在例子中的含义：
+仓库目前**没有真实同作业/cohort 数据包、没有真实人工裁决、没有锁定测试集、没有真实校准支持、也没有正式评估结果**。
 
-- 如果两份提交只有模板和公共代码重叠，且不存在其他复制证据，标为 `shared_source_negative`，并记录对应的负例类别，例如 `StarterFileOrTemplate` 或 `CommonLibraryOrBoilerplate`。
-- 如果 `analysis.py` 中存在可辨识的复制段落，且独立人工裁决确认它无法用模板、公共库、引用许可、允许协作、往年授权复用或生成代码解释，标为 `copying_positive`，并附上可定位到原始字节的证据区间。
-- 如果课程政策允许两人共同完成该题，相似实现标为 `permitted_collaboration_negative`。
-- 如果两份提交独立完成、没有共享来源或明显相似，标为 `unrelated_negative`。
-- 如果证据不足或裁决仍有分歧，标为 `uncertain`。
+- `datasets/fixtures/m1-synthetic-v1/` 与 `datasets/fixtures/m1-synthetic-v2/` 是已提交的合成开发夹具；它们使用历史夹具布局，不是正式数据包 schema 的证据，也不是 pilot 或模型效果证据。
+- `model/fixtures/development.json` 是另一套仅用于模型离线 `debug`/`freeze`/`report` 的合成调试夹具；`model/artifacts/` 中的冻结产物只是合成 parity 产物。
+- 真实数据的导入、人工标注、完整包 writer/reader、独立 validator、近重复检测、`component_id`、正式 split proof、真实训练与独立评估都还没有可执行的完整 CLI。不要为这些步骤编造命令、参数或输出。
 
-一个 cohort 有 40 份提交时，有 `40 × 39 / 2 = 780` 个无序候选配对；只有经过人工裁决的配对才会成为训练或评估样本。交换左右两侧不会产生第二个配对。
+:::
 
-## 什么由人固定，什么由数据学习
+## 1. 当前状态与实际边界
 
-训练过程刻意把两类量分开。
+| 层面 | 仓库中现在有什么 | 不能当作什么 |
+| --- | --- | --- |
+| 真实数据 | 无。数据应由数据负责人在被授权的 `DatasetScope` 内提供，仓库没有指定可下载的真实数据源。 | 不能把合成夹具当作 pilot、真实学生数据或锁定测试集。 |
+| 公开夹具 | `datasets/fixtures/m1-synthetic-v1/`、`datasets/fixtures/m1-synthetic-v2/`；全部内容为生成内容，全部为 `train`，标注者是生成器。 | 不是正式包，不是人工裁决，不能用于校准、测试或效果声明。 |
+| 模型调试夹具 | `model/fixtures/development.json`；`schema` 为 `homework-model.debug-fixture/1`，`synthetic` 为 `true`。 | 不是 `exchange.json` 数据包，不能直接用作数据集包输入。 |
+| 模型产物 | `model/artifacts/encoder.json`、`scorer.json`、`calibrator.json`、`manifest.json`；离线合成 debug/freeze 使用的冻结产物。 | 当前 `scorer.json` 只供 parity 夹具使用，与已批准 v1 特征契约不兼容，不能作为真实评分器。 |
+| 正式包 schema | 规范完整定义了七个根文件、原始 UTF-8 文件、canonical JSON、摘要、`development_subset` 和 split proof 字段。 | `datasets/src/package.rs` 只有部分校验类型；仓库没有完整 writer/reader/独立 validator CLI，且代码中仍有待清理的旧式 authorization/retention 字段。 |
+| 真实训练/评估 | 无真实训练、真实校准、真实测试报告、M3 真实冻结或 M4/M5/M6 证据。 | 合成 `debug`/`report` 的数值和“ok”输出不是效果指标。 |
 
-**固定量**不通过拟合得到，而是作为版本化协议或 artifact 固定下来：
+对读者而言，最重要的分界是：
 
-- 标签定义与人工裁决结论；
-- 内容归一化视图、按 Unicode scalar 的 256/64 分块规则；
-- 共享编码器的权重、tokenizer、预处理与 pooling，以及任何已纳入版本的可选 adapter；
-- 五个特征的名称与计算方式；
-- 数据划分策略、随机种子，以及证据区间到原始字节的引用方式；
-- 校准的适用域规则、支持度门槛与评估协议。
+1. **规范要求**：正式包必须满足什么、人工裁决必须记录什么、切分必须怎样避免泄漏、独立评估必须怎样冻结和报告。
+2. **当前实现**：`model/` 中的合成调试入口、部分 Rust 类型与校验、少量 Python API。
+3. **尚未实现**：真实数据导入/标注/包构建/独立验证/近重复检测/真实训练/真实评估的完整工具链。
 
-**拟合量**由各自允许的数据划分估计：
+## 2. 数据来源政策与存储边界
 
-- 线性打分器的五个权重 `w1` 到 `w5` 与偏置 `b`，只由 `train` 划分估计；
-- 校准阶段的 Platt 参数 `slope` 与 `intercept`，只由 `calibration` 的 `fit` 分区估计；
-- 如果某个编码器实验使用 LoRA，该 adapter 只作为隔离实验在训练/开发数据上训练，并记录数据版本、adapter 版本与超参数；它一旦被采用，就必须成为共享编码器版本的一部分，对所有内容使用同一套参数。
+### 2.1 来源、范围与隐私
 
-为什么不能只靠相似度？因为共享 starter 模板、公共库、获准协作和独立实现都可能产生很高的词面或向量相似度。只看相似度会把“共同来源”误当成“复制”。模型的任务不是判断“像不像”，而是学习如何组合多种内容证据，在高相似度的正例与高相似度的负例之间做出排序，并把不确定性和适用边界明确暴露出来。
+真实数据必须来自被授权的同一作业、同一 cohort 范围。范围由 `DatasetScope` 表达，字段为：
 
-## 标注代码：逐行区分模板、公共代码与复制
+- `scope_id`
+- `assignment_id`
+- `cohort_ids`
+- `cross_cohort_authorized`
 
-下面继续使用虚构的 `analysis.py`。两个代码块展示原始文件的完整 UTF-8 文本；行号只用于正文说明，不属于文件内容。**标注、注释和解释必须放在原始字节之外**：如果为了说明而在源文件里插入 `# 这里是复制` 之类的注释，原始字节、字节偏移和文件哈希都会改变，证据就不再指向原文件。
+约束如下：
 
-### S1 的 `analysis.py`
+- 所有提交和样例的 cohort 都必须被 `cohort_ids` 覆盖，assignment 必须等于 `assignment_id`。
+- 跨 cohort 的配对只有在 `cross_cohort_authorized` 为 `true` 且相关 cohort 均被覆盖时才可处理；否则必须拒绝，返回不含原始内容的类型化错误。
+- 只使用不透明 `submission_id`、`file_id`、`example_id`、`adjudication_id` 和可选的化名 `author_key`。不得把真实姓名、学号、邮箱、凭据、受保护属性或真实审查者身份写入包、断言、错误信息或日志。
+- 身份映射、访问记录、原始日志、工作副本、归一化视图、缓存和派生特征都属于私有本地数据；它们继承原始内容的访问限制，不能提交到 Git。
+- 不向第三方服务发送提交内容、摘录、偏移、嵌入或派生特征；不加遥测；离线运行。
+- 错误只带静态或脱敏的 reason code，不携带原始内容、个人标识或可用于重建内容的片段。
 
-```python
-# 课程作业模板 v3：数据分析
-from statistics import mean
+仓库没有指定真实数据下载地址，也没有规定必须使用某个外部系统。真实数据由有权提供数据的一方在明确的作业/cohort 范围内交付；本页不提供任何“获取真实学生作业”的公开链接或抓取方式。
 
-def common_normalize(values):
-    """公共工具函数：去掉负值并保持顺序。"""
-    return [item for item in values if item >= 0]
+### 2.2 实际存储根与公开夹具
 
-def score_sequence(values):
-    cleaned = common_normalize(values)
-    total = 0.0
-    for index, item in enumerate(cleaned):
-        weight = 2.0 if item > 10 else 1.0
-        total += weight * item
-    return total / max(len(cleaned), 1)
+仓库根 `.gitignore` 已经将下列本地数据路径排除在版本控制之外：
+
+- `datasets/raw/`
+- `datasets/private/`
+
+它们只是本地的 git-ignore 路径，**不是加密或访问控制机制**。必须另行使用操作系统权限、磁盘/备份保护和访问记录；不要读取、提交或复制不属于当前授权范围的内容。当前仓库没有已交付的真实数据，因此这些目录即使不存在也是正常的。
+
+与私有工作根相对，以下路径是**已提交的公开夹具和模型调试输入**：
+
+- `datasets/fixtures/m1-synthetic-v1/`：19 对、38 个生成文件的历史合成夹具。
+- `datasets/fixtures/m1-synthetic-v2/`：22 对、44 个生成文件的历史合成夹具；内容包含文本、代码、混合 Markdown、多语言和边界样例，全部 `synthetic = true`、全部 `split = train`。
+- `datasets/fixtures/m1-synthetic-v2/README.md`：夹具布局说明；其中 `adjudications.json` 是历史夹具名称，不是正式包要求的 `annotations.json`。
+- `model/fixtures/development.json`：模型调试夹具，当前版本含 38 份合成提交和 32 条合成示例，覆盖 `train`、`calibration`、`test`，供 `debug`/`freeze`/`report` 使用；它不是正式数据包。
+- `model/artifacts/`：由合成调试夹具生成的冻结产物目录，包含 `encoder.json`、`scorer.json`、`calibrator.json`、`manifest.json`。
+
+`model/data/`、`model/private-data/` 和 `model/reports/` 也在 `model/.gitignore` 中被忽略，但它们不是数据集权威位置。真实数据准备和包管理应在 `datasets/` 的私有工作根或授权方指定的安全位置进行，避免把真实内容混入模型调试目录。
+
+### 2.3 推荐受控工作区布局
+
+下面的目录树是**推荐约定**，不是现有 CLI 会创建的固定路径，也不是正式包的强制结构。规范强制的是“正式包内部必须是什么样”，而不是本地工作区如何命名。
+
+```text
+datasets/
+  raw/
+    <batch-id>/
+      source/                    # 原始 UTF-8 文件字节，保持不可变
+  private/
+    <batch-id>/
+      identity/                  # 身份映射、所有权说明、访问记录；永不打进包或提交
+      work/                      # 标注草稿、span 检查记录、分诊和冲突笔记、复审记录
+      packages/
+        <package-id>/<package-version>/   # full 正式包（含 test，限制访问）
+      handoffs/
+        <package-id>/<package-version>/   # development_subset（仅 train/calibration）
+      eval/
+        <run-or-report-id>/      # 独立评估运行记录、草稿/最终报告与复现材料
 ```
 
-### S2 的 `analysis.py`
+推荐原则：
 
-```python
-# 课程作业模板 v3：数据分析
-from statistics import mean
+- `datasets/raw/<batch-id>/source/` 保存从来源取得的精确原始字节；导入后只读。任何换行、BOM、空白或编码变化都会改变哈希。
+- `datasets/private/<batch-id>/identity/` 保存真实身份与化名/不透明 ID 的映射；该目录的内容永远不能进入 `manifest.json`、`annotations.json`、数据包或公开文档。
+- `datasets/private/.../work/` 保存标注过程笔记、冲突历史、人工日期与复核记录；正式包只保留 schema 允许的字段，工作笔记不能塞进 `exchange.json`。
+- `packages/<package-id>/<package-version>/` 必须是下一节所述的严格包结构：根目录只允许七个根文件和 manifest 声明的原始内容文件，不能把工作笔记、日志或 symlink 放进去。
+- `handoffs/` 只包含 `development_subset` 的再封存结果；`test` 行、标签、gold spans、内容引用、unit 分配和 resolver 访问都不得出现在交给模型开发的子集里。
+- 所有目录的权限、备份、访问记录和清理策略由数据保管方执行；`.gitignore` 不能替代访问控制。
 
-def common_normalize(values):
-    """公共工具函数：去掉负值并保持顺序。"""
-    return [item for item in values if item >= 0]
+### 2.4 谁可以看到什么
 
-def score_sequence(nums):
-    filtered = common_normalize(nums)
-    acc = 0.0
-    for pos, val in enumerate(filtered):
-        factor = 2.0 if val > 10 else 1.0
-        acc += factor*val
-    return acc / max(len(filtered), 1)
+| 角色/用途 | 可见内容 | 不可见或禁止的内容 |
+| --- | --- | --- |
+| 数据保管方与独立评估方（B） | 在授权范围内访问原始内容、`datasets/raw/` 与 `datasets/private/`、完整 `full` 包、test 划分、人工裁决与 gold spans；执行独立验证和冻结后测试评估。 | 不能把真实原文或身份映射提交到仓库；测试结果不得回写成模型开发输入；不能将逐例 test 数据交给模型方。 |
+| 模型开发方（A）与开发交接 | `development_subset`：仅 `train` 与 `calibration` 行、对应 companion metadata、裁决/gold spans、strata、内容引用和允许的 resolver 访问；冻结后在 M5 只接收聚合报告用于核对 provenance。 | test 行、test 标签、test gold spans、test 内容引用、test unit 分配和 test resolver 访问；真实身份映射；私有工作日志。 |
+| Lead 与运行时集成 | 经授权和冻结的流水线/证据/覆盖/穷尽参考输入，以及开发交接所需的版本化输入；按已冻结 manifest、artifact 和 split proof 核对。 | test 内容不得经开发交接进入模型侧；不得在未冻结或未授权时读取原始内容。 |
+| 授权人工审查者 | 经授权工作流提供的证据片段、原始偏移、哈希校验结果、替代解释和限制；审查决定由人工记录并保留。 | 不通过训练页面直接读取训练原始数据；不见无授权内容；不把相似度当作抄袭结论。 |
+| 公开文档/仓库读者 | 已提交的公开合成夹具、公开样例和聚合说明。 | 真实操作数据、直接身份、凭据、私有 scope 记录和工作日志。 |
+
+## 3. 正式数据包：必需文件、字段与版本
+
+### 3.1 包根布局（规范强制）
+
+正式 `full` 或 `development_subset` 包的根目录只允许以下七个 JSON 文件，以及 `manifest.json` 声明的原始 UTF-8 内容文件：
+
+```text
+<package-root>/
+  manifest.json
+  annotations.json
+  companion_metadata.json
+  content_manifest.json
+  exchange.json
+  split_proof.json
+  digests.json
+  <manifest 声明的原始 UTF-8 内容文件，通常位于 content/ 下>
 ```
 
-### 逐行标注表
+规则：
 
-| 行号（S1 / S2） | 内容 | 归类 | 人工裁决理由 |
-|---|---|---|---|
-| 1–2 | `# 课程作业模板 v3：数据分析` 与 `from statistics import mean` | 课程 starter 模板，共享来源 | 两侧字节完全相同，属于课程发放的起始模板；即使保留了未使用的 import，也不能作为复制证据。 |
-| 3、7 | 空行 | 格式 | 空行不构成语义证据；是否纳入 span 取决于记录约定。 |
-| 4–6 | `common_normalize` 函数及 docstring | 公共工具函数，共享来源 | 函数名、实现和中文 docstring 在两侧逐字相同，属于公共代码；标为 `CommonLibraryOrBoilerplate`。 |
-| 8 | `def score_sequence(...)` 函数声明 | 复制段落的一部分 | S2 把参数 `values` 改名为 `nums`，但函数职责、参数位置与整体结构仍对应；gold span 从这里开始，覆盖整个函数。 |
-| 9 | 调用 `common_normalize` 并赋值 | 复制段落的一部分 | S2 把 `cleaned` 改为 `filtered`，调用顺序与数据流相同。 |
-| 10 | 累加器初始化为 `0.0` | 复制段落的一部分 | 两侧同样初始化浮点累加器，仅变量名不同。 |
-| 11 | 用 `enumerate` 遍历过滤结果 | 复制段落的一部分 | S2 改为 `pos`、`val`，循环结构与遍历顺序一致。 |
-| 12 | 按 `item > 10` 选择 `2.0` 或 `1.0` 权重 | 复制段落的一部分 | 阈值 `10`、系数 `2.0` 与 `1.0` 以及分支方向完全相同；单纯改名和调整空白无法解释这一串特定常量与顺序的对应。 |
-| 13 | `total += weight * item` 与 `acc += factor*val` | 复制段落的一部分 | 运算顺序一致，但空白不同：S2 去掉了 `*` 两侧空格。NFKC、casefold 与空白折叠不会移除运算符两侧空格，编码器比较视图不会保证两者相同；字符 5-gram 计算会另外去除空白。结构对应仍由人工确认。 |
-| 14 | 返回除以 `max(len(...), 1)` 的结果 | 复制段落的一部分 | 除以长度且用 `max(..., 1)` 防止除零的写法相同。 |
+- 不能有额外文件、缺失文件、重复文件或符号链接；内容路径不能与七个保留的根文件名冲突。
+- 内容文件必须是包相对的 canonical 路径，不能是绝对路径、不能含 `..` 遍历、不能通过 symlink 逃出包根。
+- 原文必须保持字节精确：不得重新编码、不得截断、不得为了格式统一而改写换行或空白。
+- 每个文件必须是合法 UTF-8，字节长度等于 manifest 的 `byte_length`，SHA-256 等于 `content_sha256`。
+- 限制在接收前强制检查：最多 `500` 个 submissions，每个解码后文件最多 `1 MiB`，包括共享来源在内的总解码字节最多 `32 MiB`。单文件超限以脱敏原因隔离；总量超限在验收前拒绝整个包；限制绝不通过截断实现。
+- 所有 JSON 使用 `homework-datasets/canonical-json/v1` 序列化；所有摘要都是对**确切文件字节**的 lowercase hex SHA-256。
 
-本文示例假设裁决者已经完成独立来源调查，核实并排除共同来源、允许协作、引用许可、往年授权复用和生成代码，再给出 `copying_positive` 的虚构结论；仅凭代码结构和相同常量本身不足以证明实际复制。在该假设下，人工裁决依据是第 8–14 行：控制流、常量、运算顺序和边界处理在重命名与空白调整后仍逐项对应，而第 1–6 行已经被共享模板与公共工具解释。gold span 只覆盖第 8–14 行，不把模板和公共函数混入复制证据。裁决记录还需要写明：第 1–2 行为 `StarterFileOrTemplate`，第 4–6 行为 `CommonLibraryOrBoilerplate`，这些共同来源不能用来支持正例。
+### 3.2 `manifest.json`
 
-注意，S1 与 S2 的整份文件哈希不同，第 8–14 行的字节也不相同：S2 改了变量名和空白。复制证据不是“两份文件字节相等”，而是人工确认的语义与结构对应；证据 span 在左右两侧分别指向各自原文件里的实际字节。当前五个特征并不直接接收人工局部复制证据或共同来源标签；它们只从内容计算，标签仅在监督阶段作为目标 `y`。
+成员顺序固定为：
 
-## 手工定位字节区间与计算哈希
+`schema_version`, `package_id`, `package_version`, `package_kind`, `ontology_version`, `scope`, `submissions`
 
-`annotations.json` 里的 span 使用 `side`、`file_id`、`content_sha256` 和原始字节的零基半开区间 `[start_byte, end_byte)`。这里的偏移是 **UTF-8 字节偏移**，不是 Python 字符串的字符下标，也不是归一化文本的偏移；`content_sha256` 是整份原始文件的 SHA-256，不是片段哈希。
+其中：
 
-手工定位的步骤是：
+- `schema_version`：`"1"`。
+- `package_id`、`package_version`：非空、不可变 token；任何字节变化都必须产生新的 `package_version`。
+- `package_kind`：`"full"` 或 `"development_subset"`。
+- `ontology_version`：非空版本 token；当前为 `"homework-ontology/1"`。
+- `scope`：`scope_id`, `assignment_id`, `cohort_ids`（按 UTF-8 字节升序）, `cross_cohort_authorized`。
+- `submissions`：按 `submission_id` 升序；每项含 `submission_id`、可选 `author_key`（缺失时省略，存在时紧接 `submission_id`）、`cohort_id`、`assignment_id`、`files`。`files` 按 `path` 升序。
+- 每个 file reference 的字段为：`file_id`, `path`, `media_type`, `encoding`, `byte_length`, `content_sha256`。`media_type` 为 `text`、`code` 或 `mixed`；`encoding` 声明 UTF-8。
+- 所有 submission 的 cohort 必须被 `scope.cohort_ids` 覆盖，assignment 必须等于 `scope.assignment_id`。
+- 包中不得出现直接身份、凭据、受保护属性，或超出可选化名 `author_key` 的作者—提交映射。
 
-1. 保持原始 UTF-8 文件不变，不要改写换行、空白、BOM 或中文标点；记录文件的实际换行约定（下面的代码使用 `\n` 并在最后一行后保留一个换行）。
-2. 把原始文本编码为 UTF-8 字节，例如中文“数”在 UTF-8 中占 3 个字节，而 Python 字符串下标只前进 1。
-3. 对完整字节计算 SHA-256，作为该文件的 `content_sha256`。
-4. 用行号确定片段：每行起始字节偏移等于它之前所有行的字节长度之和；半开区间的结束偏移等于最后一行结束处（若采用“包含行尾换行”的约定，就包含该行 `\n` 的字节）。
-5. 校验 `0 <= start_byte < end_byte <= len(data)`，并用 `data[start_byte:end_byte]` 确认截取的正是预期文本。
-6. 把区间写入 span，并在读取或评估时重新核对文件哈希与区间切片；任一项不符就拒绝该 span，而不是截断或近似匹配。
+### 3.3 `annotations.json`
 
-下面的代码只使用 Python 标准库，完整复现上述两个虚构文件，计算文件哈希、公共来源区间与复制区间，并打印结果。它演示标注和字节定位，不是训练器或特征提取实现。
+成员顺序固定为：
 
-```python
+`schema_version`, `ontology_version`, `annotations`, `conflict_resolutions`
+
+- `schema_version` 为 `"1"`；`ontology_version` 与 manifest 一致。
+- `annotations` 是按键 `adjudication_id` 排序的 map；每条 annotation 的成员顺序为：
+  - `adjudication_id`
+  - `left_id`
+  - `right_id`
+  - `group_id`（字符串或 `null`）
+  - `label`（五个规范标签之一）
+  - `hard_negative_class`（六个硬负类之一或 `null`）
+  - `adjudicator`
+  - `adjudicated_on`（ISO `YYYY-MM-DD`）
+  - `definition_version`（必须等于包的 `ontology_version`）
+  - `rationale`
+  - `supporting_spans`
+- `supporting_spans` 按 `(side, file_id, start_byte, end_byte)` 排序；每个 span 含：
+  - `side`：`left` 或 `right`
+  - `file_id`
+  - `content_sha256`：整份原始文件的 SHA-256
+  - `start_byte`、`end_byte`：零基半开原始字节区间 `[start_byte, end_byte)`，必须满足 `start_byte < end_byte`
+- 每个被接受样例必须有非空、可解析到原始字节的 supporting spans；`uncertain` 留在独立类别中，不转为正例或负例。
+- `conflict_resolutions` 按 `conflict_key` 排序；每条含：
+  - `conflict_key`
+  - `prior_adjudication_ids`（升序、无重复、至少两个）
+  - `resolved_adjudication_id`（不能出现在 prior 中）
+  - `resolved_label`
+  - `resolving_adjudicator`
+  - `resolved_on`
+  - `definition_version`
+  - `rationale`
+- 解决记录的 provenance 必须与对应 resolving annotation 的 adjudicator、日期、版本和 rationale 一致；旧冲突记录保留在版本历史中，不原地改写。
+
+历史夹具 `m1-synthetic-v2/adjudications.json` 不是这个 schema：它没有每条 annotation 的 `label` 和 `hard_negative_class`，也没有 `schema_version`、`conflict_resolutions` 或正式包其他根文件。不要把历史夹具直接当成 `annotations.json`。
+
+### 3.4 `companion_metadata.json`
+
+顶层是按 `example_id` 升序的 map，每个 entry 独立于 exchange，字段顺序为：
+
+`hard_negative_class`, `synthetic`, `adjudication_id`, `component_id`, `stratum`, `calibration_part`, `generation_provenance`
+
+- `hard_negative_class`：六个精确类别之一或 `null`。
+- `synthetic`：布尔值。
+- `adjudication_id`：必须能解析到 `annotations.json` 中的 annotation。
+- `component_id`：由泄漏图连通分量计算的 `component-...` 标识（见第 7.2 节）；用于独立验证、校准支持组计数和评估 bootstrap，**不是模型特征，也不进入六字段 exchange**。
+- `stratum`：对象，字段为 `modality`, `language`, `length_regime`, `cohort_size_regime`, `group_size_regime`, `assignment_family`；每个值为字符串或 `null`，缺失标签作为 unsupported slice 报告。
+- `calibration_part`：`"fit"`、`"check"` 或 `null`；仅当对应 exchange 行 `split` 为 `calibration` 时必须非空，其他 split 必须为 `null`。
+- `generation_provenance`：仅当 `synthetic` 为 `true` 时非空；字段为 `generator_name`, `generator_source`, `generator_source_sha256`, `command`, `deterministic`, `seed`, `generated_on`, `method`。
+
+模型开发交接中必须隐去 test 行的 companion metadata。
+
+### 3.5 `content_manifest.json`
+
+只有一个成员 `entries`，按 `(example_id, side, file_id)` 排序；每项含：
+
+`example_id`, `side`, `file_id`, `cohort_id`, `content_sha256`, `byte_length`
+
+它只记录内容引用和完整性信息，绝不嵌入原始内容。
+
+### 3.6 `exchange.json`
+
+只有一个成员 `examples`，按 `example_id` 升序；每行严格保持六个字段且顺序固定：
+
+`example_id`, `left_id`, `right_id`, `label`, `split`, `source_group_id`
+
+`label` 只能是五个规范标签；`split` 只能是 `train`、`calibration`、`test`。不能向 exchange 行加入 companion metadata、strata、裁决、proof、component 或其他字段。左右交换不产生第二个配对。
+
+### 3.7 `split_proof.json`
+
+成员顺序固定为：
+
+1. `policy_version`
+2. `seed`
+3. `ontology_version`
+4. `near_duplicate_version`
+5. `counts_by_split`
+6. `unit_assignments`
+7. `target_group_counts`
+8. `actual_group_counts`
+9. `target_example_counts`
+10. `group_count_deviations`
+11. `forced_constraints`
+12. `hard_negative_class_counts`
+13. `calibration_fit_component_ids`
+14. `calibration_check_component_ids`
+15. `calibration_fit_group_count`
+16. `calibration_check_group_count`
+17. `calibration_fit_example_count`
+18. `calibration_check_example_count`
+19. `blocked_or_unsupported_strata`
+20. `zero_crossing_verified`
+21. `near_duplicate_edges_crossing_splits`
+22. `synthetic_train_only_verified`
+23. `held_out_unit_kind`
+24. `exchange_sha256`
+25. `metadata_sha256`
+26. `adjudication_sha256`
+27. `content_manifest_sha256`
+28. `immutable_version`
+29. `package_kind`
+30. `source_package_sha256`
+31. `source_split_proof_sha256`
+
+关键语义：
+
+- `policy_version` 为 `"grouped-split/1"`；`near_duplicate_version` 为 `"homework-datasets/near-duplicate/v1"`；`immutable_version` 为 `"split-proof/" + package_version`。
+- 每个 split map 的顺序为 `train`, `calibration`, `test`；`development_subset` 省略 `test` 键。`hard_negative_class_counts` 按六个硬负类顺序记录每个 split 的样例数。
+- `unit_assignments` 按 `(kind, id)` 排序；`calibration_fit_component_ids` 与 `calibration_check_component_ids` 使用 canonical component ID，并按第 7.3 节的 canonical eligible order 排列。
+- `near_duplicate_edges_crossing_splits` 必须为 `0`；`zero_crossing_verified` 和 `synthetic_train_only_verified` 只有在验证通过后才为 `true`。
+- 四个 artifact 摘要是 canonical JSON v1 字节的 SHA-256，分别对应 `exchange.json`、companion metadata、annotations 和 `content_manifest.json`。
+- proof 记录 test 行在拟合、校准和阈值选择之前已经分配；该记录不嵌入 exchange 行。
+- `full` 包的 `source_package_sha256` 与 `source_split_proof_sha256` 为 `null`；`development_subset` 使用完整包的 `package_sha256` 和完整 `split_proof.json` 的 SHA-256。
+
+### 3.8 `digests.json`
+
+成员顺序固定为：
+
+`package_id`, `package_version`, `package_sha256`, `entries`
+
+- `entries` 是按包相对路径排序的 map，覆盖：
+  - `manifest.json`
+  - `annotations.json`
+  - `companion_metadata.json`
+  - `content_manifest.json`
+  - `exchange.json`
+  - `split_proof.json`
+  - 每个原始内容文件恰好一次
+- `entries` **不包含 `digests.json` 自身**，不使用自引用。
+- `package_sha256` 是以下字节的 lowercase SHA-256：
+  - UTF-8 前缀 `homework-datasets/package-digest/v1\n`
+  - 紧接着是 canonical JSON v1 字节的 `{"package_id": <id>, "package_version": <version>, "entries": <entries>}`（即去掉 `package_sha256` 后的同一对象，成员顺序固定为 `package_id`, `package_version`, `entries`）。
+- 独立验证必须重算每个 entry digest、检查确切文件集（不允许多余、缺失或意外文件）、重算 `package_sha256`，并与 `manifest.json` 的 identity/version 对比；任何不匹配都必须 fail closed 并返回类型化原因。
+
+### 3.9 Canonical JSON 与版本规则
+
+`homework-datasets/canonical-json/v1` 的要求：
+
+- 紧凑 UTF-8 JSON，无无意义空白。
+- 字符串只转义 `"`、`\`、换行、回车、制表符和其他控制字符（控制字符写作 lowercase `\u00xx`）；非 ASCII scalar 直接以 UTF-8 原样输出。
+- 布尔和 `null` 使用小写。
+- 对象成员按每个记录规定的固定顺序输出；map key 按 UTF-8 字节升序，例外是显式排序的 per-split map（`train`, `calibration`, `test`）和 `hard_negative_class_counts`（六个硬负类顺序）。
+- 数组按各字段规定排序；所有摘要为 lowercase hex。
+- 版本标识：
+  - 包与 annotation 的 `schema_version` 为 `"1"`。
+  - `ontology_version` 当前为 `"homework-ontology/1"`。
+  - 切分策略为 `"grouped-split/1"`。
+  - 近重复检测为 `"homework-datasets/near-duplicate/v1"`。
+  - component ID 域为 `"homework-datasets/component-id/v1"`。
+  - 任何字节变化都必须产生新的 `package_version`；相同已接受输入与版本必须重建出字节完全一致的产物。
+  - 任何 encoder、normalization、chunking、candidate generation、scorer、calibration 或 threshold 变化都产生新版本，并使受影响的效果声明失效。
+
+### 3.10 `development_subset` 交付语义
+
+`package_kind: "development_subset"` 是只含 `train` 与 `calibration` 行的独立包：
+
+- `manifest.json` 只包含被包含行引用到的 submissions/files。
+- `exchange.json`、`annotations.json`、`companion_metadata.json`、`content_manifest.json` 和原始内容中不得出现任何 test 行、test 标签、test gold spans、test 内容引用、test unit 身份或 test resolver 访问。
+- 使用新的 `package_id`/`package_version`，所有 artifact 在子集上重新封存。
+- `split_proof.json` 的 per-split map 省略 `test`，复制完整 proof 的 `train`/`calibration` 目标/实际计数、强制约束、校准 fit/check 分区和 component ID；重新计算子集 artifact digest，并验证子集零跨 split 和 synthetic-train-only 约束。
+- `hard_negative_class_counts` 只保留每个类别的 `train`/`calibration` 键。
+- `package_kind` 为 `"development_subset"`；`source_package_sha256` 指向完整包的 `package_sha256`；`source_split_proof_sha256` 指向完整 `split_proof.json` 字节的 SHA-256；`immutable_version` 仍为 `"split-proof/" + package_version`。
+- 完整包的 test split 在评估时由 B 单独提供；结果绝不写回 development subset 输入。
+
+### 3.11 当前实现的缺口
+
+不要把规范字段当作已经可调用的功能：
+
+- `datasets/src/package.rs` 有 `PackageManifest`、`PackageDigestManifest`、annotation/companion 验证等部分类型与检查，但仍保留旧式 authorization/approval/retention 字段，且 digest 必需列表等与最新包 schema 尚需对齐（见 `datasets/datasets.task.md` 与 `datasets/decisions/M6.3-B-acceptance-evidence-index.md`）。
+- 没有完整的真实包 writer/reader、独立 canonical JSON/digest validator、近重复检测器、`component_id` 传播、正式 split proof 生成器或 development-subset 生成器 CLI。
+- `model/src/homework_model/pilot_package.py` 仍要求旧式 `--grants`、authorization 和 retention expiry 字段；这是当前实现限制，不是新规范要求。
+- 不要使用任何虚构的 `validate`、`annotate`、`import`、`train` 或 `evaluate` 命令。
+
+## 4. 人工标注：固定量、拟合量、标签与证据
+
+### 4.1 什么由人固定，什么由数据拟合
+
+| 类型 | 内容 | 来源/划分 |
+| --- | --- | --- |
+| 固定量 | 原始字节、文件 SHA-256、人工标签与裁决、定义版本、标签本体、normalization/chunking 视图、共享 encoder 的权重/tokenizer/预处理/pooling/adapter、特征名称与定义、split 策略/seed、component 单元、校准支持门槛与适用域规则、评估协议、冻结阈值策略 | 版本化协议或人工裁决；不通过训练估计 |
+| 拟合量 | 线性 scorer 的五个权重和偏置 `b` | 只由 `train` 划分估计 |
+| 拟合量 | Platt 校准参数 `slope` 和 `intercept` | 只由 `calibration` 的 `fit` 分区估计 |
+| 隔离实验 | 可选 LoRA adapter | 只可在开发/train 数据上训练并记录数据/适配器版本与超参数；一旦采用必须成为共享 encoder 版本的一部分，对全部内容使用同一套参数 |
+
+模型的任务不是简单判断“像不像”，而是在高相似度的 `copying_positive` 与高相似度的共同来源/获准协作硬负例之间学习如何组合内容证据。标签不能由相似度、原始分、校准概率或模型排名自动创建或升级。
+
+### 4.2 标签本体（精确值）
+
+| 精确标签 | 含义 | 约束 |
+| --- | --- | --- |
+| `copying_positive` | 人工裁决确认存在复制证据，且已按作业政策排除共同来源、许可、允许协作、往年授权复用和生成代码等解释。 | 必须有支持结论的原始字节 span；`hard_negative_class` 必须为 `null`。 |
+| `shared_source_negative` | 重叠可由共同来源解释，例如 starter 模板、公共库/样板、引用或许可材料、往年授权复用或生成代码。 | 不得与 `copying_positive` 合并；通常附相应 `hard_negative_class`。 |
+| `permitted_collaboration_negative` | 作业政策明确允许的结对/小组协作导致相似。 | 通常附 `PermittedGroupWork`；不得改成复制正例。 |
+| `unrelated_negative` | 经人工检查，未发现共享来源或具体复制证据的无关负例。 | 不得仅因“分数低”自动归入；应有支持判断的 span/理由。 |
+| `uncertain` | 证据不足、来源解释无法排除或裁决仍有分歧。 | 单独保留；不进入正负类拟合与指标分母；不得借 hard-negative 类别转成负例或正例。 |
+
+### 4.3 Hard-negative 类别（精确值）
+
+六个类别的精确字符串与顺序固定为：
+
+| 精确类别 | 典型含义 |
+| --- | --- |
+| `StarterFileOrTemplate` | 课程 starter、初始模板、脚手架文件或教师发放样例。 |
+| `CommonLibraryOrBoilerplate` | 公共库、常用工具函数、样板代码或广泛存在的实现。 |
+| `CitedOrLicensedMaterial` | 被引用、许可或被允许使用的材料。 |
+| `PermittedGroupWork` | 作业政策允许的小组/结对协作。 |
+| `PriorYearAuthorizedReuse` | 获授权的往年复用或共享参考实现。 |
+| `GeneratedCode` | 代码生成器、脚手架或统一生成流程产生的代码。 |
+
+一致性规则：
+
+- 非 `null` 的 `hard_negative_class` 只能附在负例上（`shared_source_negative`、`permitted_collaboration_negative` 或 `unrelated_negative`）；`copying_positive` 必须为 `null`；`uncertain` 不参与正负类，也不能带类别来“降级”为负例（当前 evaluator 会对 `copying_positive` 或 `uncertain` 携带非空类别返回 `conflicting_companion_metadata`）。
+- 六个类别必须保留，不得合并；评估中某类别缺失时记录为 documented gap，其 false-positive rate 报告为不可用，绝不报告为 `0.0`。
+- 是否标为共同来源负例、允许协作负例还是 `uncertain` 必须由人工根据来源和政策决定；类别本身不替代解释。
+
+### 4.4 其他精确标识
+
+| 标识 | 取值/含义 |
+| --- | --- |
+| `split` | `train`、`calibration`、`test` |
+| `calibration_part` | `fit`、`check`（仅 `calibration` 行非空） |
+| `package_kind` | `full`、`development_subset` |
+| `LeakageUnitKind` | `Author`、`CopyingCluster`、`NearDuplicateCluster`、`SharedSourceTemplate` |
+| `held_out_unit_kind` | `Time`、`Offering` |
+| `component_id` | `"component-"` + lowercase SHA-256（成员集合的确定性摘要），用于泄漏验证、校准支持组和评估 bootstrap |
+| `source_group_id` | exchange 中保留的源分组标签；一个 component 可以包含多个 `source_group_id` |
+| `adjudication_id` | 人工裁决记录 ID；与 `example_id`、`submission_id`、`file_id` 一样是不透明标识，不能作为模型特征 |
+| 校准状态 | `calibrated`、`uncalibrated`、`fully_explained` |
+| 不可评分原因 | 目标契约中的 `not_evaluated`（缺少非 anomaly 必需信号等）不得被静默补零或当作低风险 |
+
+### 4.5 可允许证据与理由
+
+允许作为裁决依据的内容：
+
+- 原始 UTF-8 文件的精确字节、两份文件在 `left`/`right` 两侧的对应片段及其原始字节区间；
+- 作业政策、starter/模板、公共库/样板、引用/许可材料、允许协作规则、往年授权复用和生成器说明；
+- 人工调查得到的来源、许可和协作事实，以及对应的 span 和解释。
+
+不允许：
+
+- 用模型分数、相似度阈值或排名直接决定标签；
+- 用归一化文本、分块偏移、行号或片段哈希代替原始字节 span；
+- 把文件名、提交时间、作者键、审查者身份、提交顺序当作复制证据或模型特征；
+- 为了标记 span 而向原始文件写入注释、修改换行/空白/BOM 或重新编码；
+- 在理由中写入真实姓名、学号、邮箱、凭据或未授权内容。
+
+每条裁决必须记录：
+
+- `adjudicator`：化名或角色 ID，不写真实身份；
+- `adjudicated_on`：实际人工裁决日期，ISO `YYYY-MM-DD`；
+- `definition_version`：当时使用的定义版本，必须与包的 `ontology_version` 一致；
+- `rationale`：具体说明哪些原文片段支持结论、为什么排除或纳入模板/公共库/许可/协作/复用/生成代码等解释；正例说明两侧对应关系，负例说明为什么不是复制，`uncertain` 说明缺失证据或分歧；
+- `left_id`、`right_id`、可选 `group_id` 和 `supporting_spans`：能定位到该样例的配对/组和原始字节证据。
+
+## 5. 完整人工标注流程
+
+### 5.1 确认范围与选择候选配对
+
+1. 先确认授权范围：`scope_id`、`assignment_id`、`cohort_ids` 和 `cross_cohort_authorized`。任何不在范围内或未授权的跨 cohort 请求都停止并记录拒绝，不读取或写入原始内容。
+2. 明确作业政策上下文：starter/模板、允许的公共库、引用/许可规则、是否允许结对/小组协作、往年授权复用规则、是否允许代码生成，以及作业所属的 assignment family、语言和模态。
+3. 选择候选配对：
+   - 配对是提交的无序对；同一对交换左右不产生第二条样本。`example_id` 唯一；同一无序对或同一 `group_id` 出现不同标签时，必须在入库前由人工解决冲突。
+   - 可以从穷尽配对或候选生成结果中选取待审查配对，但候选/排序结果只用于安排审查，不用于自动产生标签。若使用候选模式，必须记录覆盖范围和被跳过的配对，不能把未评估配对当作低风险。
+   - 除潜在正例外，应有意纳入所有硬负例类型（starter/template、common library/boilerplate、cited/licensed、permitted group work、prior-year reuse、generated code）以及无关负例和证据不足的 `uncertain`；缺少某类的数据时记录为覆盖缺口，而不是伪造类别。
+   - 不要只挑最高相似度的配对；低相似度但具有政策含义的负例、高相似度的共同来源样例和跨文件/多文件提交对同样重要。
+4. 记录上下文：每条样例最终关联到具体提交、文件、事件和作业/cohort 范围；记录两侧提交所属 cohort/assignment、`source_group_id`、可选 `group_id` 和适用的 `LeakageUnit`（`Author`、`CopyingCluster`、`NearDuplicateCluster`、`SharedSourceTemplate`）。这些关系只用于分组、切分、校准范围和审计，不得进入模型特征。外部或跨文件上下文放在私有工作记录中；正式包只保留 schema 字段和不透明 ID。
+
+### 5.2 固定原始字节、标识与不可变哈希
+
+1. 从授权来源复制原始文件到 `datasets/raw/<batch-id>/source/` 或授权的等价比对位置；复制后只读，不再编辑。
+2. 为提交和文件分配不透明 ID（例如 `submission_id`、`file_id`），不把学号/邮箱/姓名编码进 ID。真实身份映射只保存在 `datasets/private/.../identity/`。
+3. 对整份原文件字节计算 SHA-256 和字节长度：
+   - 哈希对象是文件的确切字节，不是解码文本、归一化文本、分块文本或片段拼接。
+   - 不改变换行（`\n` 与 `\r\n` 不同）、BOM、尾部换行、空白或标点；只要改一个字节，文件哈希和所有受影响偏移都会改变。
+   - `content_sha256` 在每个 span 中引用的是整份文件的哈希，不是片段哈希。
+4. 将原始文件复制到包的 canonical 路径时再次核对长度与 SHA-256；任何不一致都 fail closed，不截断、不近似匹配。
+5. 内容完全相同的两个不同提交可以保留不同 `submission_id`/`file_id`，但共享的 `content_sha256` 会在泄漏图中把相关样例连在一起；不得为了拆分而偷偷改写其中一份内容。
+
+### 5.3 判定标签与 hard-negative 类别
+
+1. 人工逐对阅读两侧原始内容和作业政策上下文，先检查常见解释（starter、公共库、许可、允许协作、往年代码、生成器），再判断是否存在可定位的复制证据。
+2. 如果存在复制证据且排除其他解释，可记录 `copying_positive`；必须能指出两侧的原始字节 span，并说明对应关系。没有 span 或只有“整体相似”不能支持正例。
+3. 如果重叠由共同来源或允许协作解释，分别记录 `shared_source_negative` 或 `permitted_collaboration_negative`，并附对应 hard-negative 类别；不要把共同来源合并为正例。
+4. 如果人工检查后未发现共享来源或具体复制证据，记录 `unrelated_negative`；如果无法确定来源解释或裁决存在分歧，记录 `uncertain`。不要用“分数很低”替代人工判断。
+5. 记录裁决人、实际日期、定义版本和具体理由。理由应让另一位审查者在不看模型分数的情况下复核。
+
+### 5.4 在左右两侧分别手工标记任意原始字节区间
+
+span 规范是：
+
+- 零基半开区间 `[start_byte, end_byte)`；
+- 偏移对象是**原始文件的 UTF-8 字节**，不是 Python 字符下标、不是行号、不是归一化文本偏移、不是 chunk 边界；
+- 每个 span 独立记录 `side`、`file_id`、`content_sha256`、`start_byte`、`end_byte`；
+- `0 <= start_byte < end_byte <= byte_length`；建议端点落在 UTF-8 scalar 边界，避免截断多字节字符（规范强制有效字节区间，人工证据应保证片段可读）；
+- 两侧文件长度和位置通常不同，因此左、右 span 必须**分别**定位；即使两份文件完全相同，也要分别记录两个 span；
+- 一个样例可以包含多个 span，按 `(side, file_id, start_byte, end_byte)` 排序；不要用片段哈希替代整文件 `content_sha256`，但可在私有工作记录中额外保存片段哈希用于自检。
+
+人工定位步骤：
+
+1. 用字节模式或只读脚本打开原文件，打印每行/每个锚点的**字节起始和结束偏移**。不要用会改写换行或编码的编辑器打开后保存。
+2. 确定要标记的文本在左侧文件和右侧文件中的实际起点和终点；记录开始字节和结束字节。区间是否包含行尾换行由人工决定并保持记录一致；不要猜。
+3. 处理重复文本：同一字符串可能在文件中出现多次。必须枚举所有出现位置，结合上下文、行号和前后文选择正确的一次，不能直接取第一次 `.find()` 的结果。
+4. 处理非 ASCII：中文字符、重音字符、弯引号、破折号和 emoji 都占多个 UTF-8 字节。字符下标与字节偏移不同；使用 `len(ch.encode("utf-8"))` 累计字节，不要用字符串索引当作 `start_byte`。
+5. 分别对左右两侧执行以上步骤；对复制正例，span 应覆盖支持对应关系的实际片段；对共同来源/允许协作/无关负例，span 应覆盖支持该裁决的被检查片段；`uncertain` 也应有支持“证据不足/需复审”的实际片段。不要虚构不存在的对应片段。
+6. 对每个 span 做四项检查：整文件哈希与长度、`start_byte < end_byte <= len(raw)`、切片能按 UTF-8 解码、切片内容与记录的理由相符。任何一项失败都停止修正，不要记录“近似”偏移。
+7. 若原始文件因任何原因发生变化，旧 span 和旧哈希失效；停止使用旧记录，生成新版本并重新审查，不原地修改旧版本。
+
+### 5.5 在合成夹具上离线检查偏移、重复文本与非 ASCII
+
+以下片段只使用 Python 标准库，通过 `model/` 目录下的 `uv` 环境运行，不联网、不改写文件；它读取仓库中实际存在的合成夹具并完成一次完整校验，同时演示重复匹配和非 ASCII 字符的字符索引与原始字节偏移差异。运行前需要 `model/.venv` 已按锁文件准备好；`--no-sync` 避免本次执行改动环境。
+
+从仓库根目录执行：
+
+```sh
+cd model
+uv run --locked --no-sync python - <<'PY'
 import hashlib
+import json
+from pathlib import Path
 
-S1 = '''# 课程作业模板 v3：数据分析
-from statistics import mean
+ROOT = Path("../datasets/fixtures/m1-synthetic-v2")
 
-def common_normalize(values):
-    """公共工具函数：去掉负值并保持顺序。"""
-    return [item for item in values if item >= 0]
-
-def score_sequence(values):
-    cleaned = common_normalize(values)
-    total = 0.0
-    for index, item in enumerate(cleaned):
-        weight = 2.0 if item > 10 else 1.0
-        total += weight * item
-    return total / max(len(cleaned), 1)
-'''
-
-S2 = '''# 课程作业模板 v3：数据分析
-from statistics import mean
-
-def common_normalize(values):
-    """公共工具函数：去掉负值并保持顺序。"""
-    return [item for item in values if item >= 0]
-
-def score_sequence(nums):
-    filtered = common_normalize(nums)
-    acc = 0.0
-    for pos, val in enumerate(filtered):
-        factor = 2.0 if val > 10 else 1.0
-        acc += factor*val
-    return acc / max(len(filtered), 1)
-'''
-
-def sha256_hex(data: bytes) -> str:
+def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
-def line_span(data: bytes, first_line: int, last_line: int) -> tuple[int, int]:
-    lines = data.splitlines(keepends=True)
-    start = sum(len(line) for line in lines[: first_line - 1])
-    end = sum(len(line) for line in lines[:last_line])
-    return start, end
+def load(name: str):
+    return json.loads((ROOT / name).read_text(encoding="utf-8"))
 
-for name, text in (("S1", S1), ("S2", S2)):
-    data = text.encode("utf-8")
-    header_start, header_end = line_span(data, 1, 2)
-    common_start, common_end = line_span(data, 4, 6)
-    copied_start, copied_end = line_span(data, 8, 14)
-    assert data[header_start:header_end].startswith(b"# ")
-    assert b"common_normalize" in data[common_start:common_end]
-    assert b"score_sequence" in data[copied_start:copied_end]
-    print(name, "bytes=", len(data), "sha256=", sha256_hex(data))
-    print("  header[1-2]=", (header_start, header_end), "sha256=", sha256_hex(data[header_start:header_end]))
-    print("  common[4-6]=", (common_start, common_end), "sha256=", sha256_hex(data[common_start:common_end]))
-    print("  copied[8-14]=", (copied_start, copied_end), "sha256=", sha256_hex(data[copied_start:copied_end]))
+def find_all(raw: bytes, needle: bytes) -> list[int]:
+    hits, start = [], 0
+    while True:
+        pos = raw.find(needle, start)
+        if pos < 0:
+            return hits
+        hits.append(pos)
+        start = pos + 1
 
-s2_bytes = S2.encode("utf-8")
-anchor = "factor = 2.0 if val > 10 else 1.0".encode("utf-8")
-anchor_at = s2_bytes.find(anchor)
-assert anchor_at >= 0
-print("S2 anchor_start=", anchor_at, "anchor_end=", anchor_at + len(anchor))
-print("中文 '数' UTF-8 字节数=", len("数".encode("utf-8")))
+def check_range(raw: bytes, start: int, end: int, label: str) -> bytes:
+    assert 0 <= start < end <= len(raw), "range must satisfy 0 <= start < end <= len(raw)"
+    piece = raw[start:end]
+    try:
+        text = piece.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"{label}: range splits a UTF-8 scalar at byte {start + exc.start}") from exc
+    print(f"{label}: [{start}, {end}) bytes={len(piece)} sha256={sha256(piece)}")
+    print("  slice:", repr(text[:120]))
+    return piece
+
+exchange = load("exchange.json")["examples"]
+row = next(item for item in exchange if item["example_id"] == "syn2-ex-001")
+meta = load("companion_metadata.json")[row["example_id"]]
+adj = load("adjudications.json")[meta["adjudication_id"]]
+manifest = load("content_manifest.json")
+files = {item["file_id"]: item for item in manifest["files"]}
+by_side = {"left": row["left_id"], "right": row["right_id"]}
+
+print("record:", row)
+print("meta:", meta)
+print("annotation:", {k: adj[k] for k in ("adjudication_id", "adjudicator", "adjudicated_on", "definition_version")})
+
+raw_by_side = {}
+for span in adj["supporting_spans"]:
+    file_ref = files[span["file_id"]]
+    assert file_ref["submission_id"] == by_side[span["side"]]
+    raw = (ROOT / file_ref["path"]).read_bytes()
+    raw_by_side[span["side"]] = raw
+    assert sha256(raw) == file_ref["content_sha256"] == span["content_sha256"]
+    assert len(raw) == file_ref["byte_length"]
+    raw.decode("utf-8")
+    print(f"\n{span['side']}: {file_ref['path']} bytes={len(raw)} sha256={sha256(raw)}")
+    offset = 0
+    for number, line in enumerate(raw.splitlines(keepends=True), 1):
+        if offset <= span["start_byte"] < offset + len(line):
+            print(f"  start line {number}: line bytes [{offset}, {offset + len(line)})")
+        offset += len(line)
+    check_range(raw, span["start_byte"], span["end_byte"], f"{span['side']} gold span")
+
+left = raw_by_side["left"]
+left_span = next(s for s in adj["supporting_spans"] if s["side"] == "left")
+right_span = next(s for s in adj["supporting_spans"] if s["side"] == "right")
+print("\nboth slices equal:", left[left_span["start_byte"]:left_span["end_byte"]] == raw_by_side["right"][right_span["start_byte"]:right_span["end_byte"]])
+
+# 重复文本：枚举所有出现位置，再按上下文或 occurrence 选择。
+needle = "survey".encode("utf-8")
+hits = find_all(left, needle)
+print("\n'survey' occurrences in left file:", [(p, p + len(needle)) for p in hits])
+chosen = 1  # 不盲目取第一次出现
+start = hits[chosen]
+check_range(left, start, start + len(needle), f"occurrence[{chosen}] of 'survey'")
+
+# 非 ASCII：字符下标不是原始 UTF-8 字节偏移。
+non_ascii_ref = files["syn2-file-041"]
+non_ascii = (ROOT / non_ascii_ref["path"]).read_bytes()
+assert sha256(non_ascii) == non_ascii_ref["content_sha256"]
+text = non_ascii.decode("utf-8")
+anchor = "🧭"
+char_at = text.index(anchor)
+byte_at = len(text[:char_at].encode("utf-8"))
+print(f"\nnon-ASCII file: {non_ascii_ref['path']}")
+print(f"{anchor!r}: char index={char_at}, raw byte offset={byte_at}, utf8 bytes={len(anchor.encode('utf-8'))}")
+for i, ch in enumerate("café"):
+    print(f"  char[{i}]={ch!r} utf8_bytes={len(ch.encode('utf-8'))}")
+print("emoji byte length:", len("🧭".encode("utf-8")))
+PY
 ```
 
-这段代码在保留末尾换行的确切文本上输出：
+该片段只用于只读审计仓库中的合成夹具，不能用于真实人工标注，也不能通过“把 `ROOT` 替换成工作区路径”改造成真实标注流程：它依赖历史夹具 JSON，并会打印切片文本，不满足真实工作的参数化与隐私要求。真实数据的显式双侧区间检查片段见下一节。
+
+### 5.6 真实人工标注：显式双侧区间检查与 `supporting_spans` 生成
+
+真实人工标注不读取历史夹具 JSON 或训练输入。下面只有一个可从仓库根目录运行的 shell 代码块，通过 `model/` 的 `uv` 环境和标准库 heredoc 执行；不写文件、不创建临时目录、不保留请求/结果 schema，也不打印任何原文。脚本从两个显式元组读取 `(side, file_id, path, content_sha256, byte_length, start_byte, end_byte)`，校验每个文件的原始字节长度、SHA-256 和严格 UTF-8，报告原始行结束符计数（`\r\n`、单独 `\n`、单独 `\r`），拒绝落在 CRLF 中间或 UTF-8 scalar 中间的区间，并以字节偏移列出所选切片的重复出现位置；这些诊断只写到 stderr，不含原文。
+
+stdout 只输出可直接复制到 `annotations.json` annotation 的 `supporting_spans` JSON 数组，字段严格为 `side`、`file_id`、`content_sha256`、`start_byte`、`end_byte`，按 `(side, file_id, start_byte, end_byte)` 排序。对重复文本，`repeat_offsets` 会列出同一原始片段在文件中的所有出现位置；正式 span 仍由元组中的显式 `start_byte`/`end_byte` 选定，不依赖隐式文本查找。若真实文件使用 CRLF，原始字节偏移必须按包含 `\r\n` 的完整字节计算，不能把行结束符拆开；坐标由文件字节直接指定，不能用编辑器重存或替换换行符。
+
+以下元组使用仓库中 `syn2-ex-001` 夹具的实际源文件：左侧文件长 1162 字节，第 7 行共享段落正文为 280 个 ASCII 字符，原始字节区间 `[662, 942)`；右侧文件长 1086 字节，第 7 行相同正文为 280 个 ASCII 字符，原始字节区间 `[572, 852)`；两处均不包含行尾 LF。两个元组中的预期 SHA-256 与 `content_manifest.json` 一致：
+
+```sh
+cd model || exit 1
+uv run --locked --no-sync python - <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+ROOT = Path.cwd().parent
+CASES = [
+    ("left", "syn2-file-001",
+     "datasets/fixtures/m1-synthetic-v2/content/syn2-sub-001/syn2-file-001.txt",
+     "0d2127f64e9c9f990290629b69a115c513f2065674be4acd9468af9f639c98d5", 1162, 662, 942),
+    ("right", "syn2-file-002",
+     "datasets/fixtures/m1-synthetic-v2/content/syn2-sub-002/syn2-file-002.txt",
+     "156b14ed0db56bbf4b6deeec8ba90b3f7883ca3bbd6e9f3fc2d38b78a4c1e648", 1086, 572, 852),
+]
+
+def fail(message):
+    raise SystemExit(message)
+
+def occurrences(data, needle):
+    found, pos = [], 0
+    while True:
+        at = data.find(needle, pos)
+        if at < 0:
+            return found
+        found.append(at)
+        pos = at + 1
+
+def splits_crlf(data, offset):
+    return 0 < offset < len(data) and data[offset-1:offset] == b"\r" and data[offset:offset+1] == b"\n"
+
+if len(CASES) != 2 or {c[0] for c in CASES} != {"left", "right"}:
+    fail("CASES must contain exactly one left and one right tuple")
+
+spans, root = [], ROOT.resolve()
+for side, file_id, rel_path, expected_sha, expected_len, start_byte, end_byte in CASES:
+    candidate = ROOT / rel_path
+    if candidate.is_symlink():
+        fail(f"{side} {file_id}: path must not be a symlink")
+    try:
+        path = candidate.resolve(strict=True)
+    except OSError:
+        fail(f"{side} {file_id}: path is not readable")
+    try:
+        path.relative_to(root)
+    except ValueError:
+        fail(f"{side} {file_id}: path escapes repository root")
+    if not path.is_file():
+        fail(f"{side} {file_id}: not a regular file")
+    raw = path.read_bytes()
+    if len(raw) != expected_len:
+        fail(f"{side} {file_id}: byte_length mismatch")
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected_sha:
+        fail(f"{side} {file_id}: content_sha256 mismatch")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        fail(f"{side} {file_id}: invalid UTF-8 at byte {exc.start}")
+    if not (0 <= start_byte < end_byte <= len(raw)):
+        fail(f"{side} {file_id}: invalid half-open byte range")
+    if splits_crlf(raw, start_byte) or splits_crlf(raw, end_byte):
+        fail(f"{side} {file_id}: range splits CRLF")
+    piece = raw[start_byte:end_byte]
+    try:
+        piece.decode("utf-8")
+    except UnicodeDecodeError:
+        fail(f"{side} {file_id}: range splits a UTF-8 scalar")
+    crlf = raw.count(b"\r\n")
+    lf_only = raw.count(b"\n") - crlf
+    cr_only = raw.count(b"\r") - crlf
+    print(
+        f"{side} {file_id}: bytes={len(raw)} content_sha256={digest} utf8=ok "
+        f"crlf={crlf} lf={lf_only} cr={cr_only} range=[{start_byte},{end_byte}) "
+        f"slice_bytes={len(piece)} slice_sha256={hashlib.sha256(piece).hexdigest()} "
+        f"repeat_offsets={occurrences(raw, piece)}",
+        file=sys.stderr,
+    )
+    spans.append({
+        "side": side, "file_id": file_id, "content_sha256": digest,
+        "start_byte": start_byte, "end_byte": end_byte,
+    })
+
+spans.sort(key=lambda s: (s["side"], s["file_id"], s["start_byte"], s["end_byte"]))
+print(json.dumps(spans, ensure_ascii=False, indent=2))
+PY
+```
+
+运行说明：代码块从仓库根目录开始；第一行进入 `model/`，Python 中 `ROOT = Path.cwd().parent` 指回仓库根。stderr 仅用于核对（长度、哈希、UTF-8、CRLF/LF/CR 计数、切片哈希和重复偏移），stdout 是纯 JSON 的 `supporting_spans` 数组，可直接复制为 annotation 的 `supporting_spans` 值；若文件哈希、长度、UTF-8、字节边界或 CRLF 边界不满足，脚本以非零状态退出，不输出伪造 span。该检查只生成 span 元数据，不生成标签、日期、理由或完整 annotation，也不替代人工裁决。
+
+### 5.7 分诊、`uncertain`、冲突与修订
+
+**分诊。** 分诊只决定哪些配对需要优先人工查看，不能替代裁决。模型分数、相似度、队列排名和高风险标记都不能自动生成标签。分诊记录可以保留内部优先级，但正式标签仍必须有人工 `adjudicator`、日期、定义版本和理由。
+
+**`uncertain`。** 当证据不足、来源解释无法排除或审查者之间仍存在分歧时，记录 `uncertain`。`uncertain` 保持独立，不进入训练拟合、不进入正负指标分母或校准，不与任何正负类合并；它仍需要可解析的 supporting spans 和理由，便于后续补充证据和复审。模型分数不能用于消除冲突标签。
+
+**冲突。** 同一无序对（`left_id`/`right_id` 交换仍视为同一对）或同一 `group_id` 出现不同标签时，入库/验收必须拒绝冲突（现有校验的 reason code 包括 `conflicting_pair_labels`、`conflicting_group_labels`），不得任选其一或自动取更高分。人工解决冲突后：
+
+- 写入新的 `resolved_adjudication_id` 及对应 annotation；
+- 在 `conflict_resolutions` 记录 `conflict_key`、所有 `prior_adjudication_ids`、最终标签、解决人、解决日期、定义版本和理由；
+- 保留旧裁决记录和版本历史，不原地改写旧记录；新解决记录不能把 `resolved_adjudication_id` 放进 prior 列表；其 adjudicator/日期/版本/rationale 必须与解决 annotation 一致。
+
+**修订。** 任何标签、理由、span、日期修订、定义版本、分组、切分策略或内容字节变化都需要新的版本/`package_version`。不能修改已经冻结的包、已提交的 split proof 或旧报告；应保留旧版本、说明变更原因、重新验证和重新封存。引用旧模型的旧效果声明在受影响变化后失效。
+
+## 6. 仓库中的真实合成记录：`syn2-ex-001`
+
+`datasets/fixtures/m1-synthetic-v2/` 中的 `syn2-ex-001` 是仓库实际提交的合成样例。它可用于练习如何从文件追踪到 exchange、companion metadata、adjudication、整文件哈希和原始字节 span；它不是真实学生案例，也不是人工裁决。
+
+通过只读脚本读取 `exchange.json`、`companion_metadata.json`、`adjudications.json`、`content_manifest.json` 与实际内容文件后，核对结果如下：
+
+- `exchange.json` 行：
+  `{"example_id":"syn2-ex-001","left_id":"syn2-sub-001","right_id":"syn2-sub-002","label":"copying_positive","split":"train","source_group_id":"syn2-group-001"}`
+- `companion_metadata.json` 中 `syn2-ex-001` 的记录：
+  `{"hard_negative_class":null,"synthetic":true,"adjudication_id":"syn2-adj-001"}`。
+  这是历史夹具格式，缺少正式 companion metadata 要求的 `component_id`、`stratum`、`calibration_part` 和 `generation_provenance`。
+- `adjudications.json` 中 `syn2-adj-001` 的记录包含 `adjudication_id`、`adjudicator`、`adjudicated_on`、`definition_version`、`rationale`、`supporting_spans`、`group_id`。其 `adjudicator` 是 `synthetic-fixture-generator`，日期为 `2026-12-21`，`definition_version` 为 `homework-ontology/1`，`group_id` 为 `null`；`rationale` 原文为：`Synthetic development-only annotation for a copying_positive long English text pair with a shared paragraph late in both files. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.` 它明确说明这是生成器为纯合成开发夹具生成的 annotation，不是真实学生作业的人工裁决。**该历史文件没有 annotation 级的 `label` 和 `hard_negative_class` 字段**，标签在 exchange 行中，不能用它冒充正式包的 `annotations.json`。
+- 左侧文件 `content/syn2-sub-001/syn2-file-001.txt`：
+  - 实际字节长度 `1162`，整文件 SHA-256 `0d2127f64e9c9f990290629b69a115c513f2065674be4acd9468af9f639c98d5`。
+  - 对应 span 为 `side = "left"`, `file_id = "syn2-file-001"`, `start_byte = 662`, `end_byte = 942`，区间位于第 7 行（该行字节范围为 `[662, 943)`，span 结束于行尾换行之前）。
+  - 切片长 `280` 字节，UTF-8 解码为：
+    `The salt marsh behind the ferry depot floods twice each day, and the survey team mapped how water moved through its narrow channels. They placed numbered stakes along the bank, noted the direction of the current at each stake, and compared those notes with the height of the tide.`
+- 右侧文件 `content/syn2-sub-002/syn2-file-002.txt`：
+  - 实际字节长度 `1086`，整文件 SHA-256 `156b14ed0db56bbf4b6deeec8ba90b3f7883ca3bbd6e9f3fc2d38b78a4c1e648`。
+  - 对应 span 为 `side = "right"`, `file_id = "syn2-file-002"`, `start_byte = 572`, `end_byte = 852`，区间位于第 7 行（该行字节范围为 `[572, 853)`，span 结束于行尾换行之前）。
+  - 切片同样长 `280` 字节，UTF-8 解码为同一段文字。
+- 两侧切片的 SHA-256 都是 `e8ceaacec39477ce5becbbd004d188f25e91cc7835f71997105d0f441b11610d`，且字节完全相等；但两侧整文件不同、整文件哈希不同、span 偏移也不同。这个例子清楚展示了：证据 span 是两侧各自的原始字节区间，不能用整文件哈希或单一偏移代替。
+- 该样例为纯 ASCII，所以此例中字符下标与字节偏移恰好一致；同一夹具的其他样例包含非 ASCII（例如 `content/syn2-sub-041/syn2-file-041.txt` 中的 `café`、弯引号、破折号与 `🧭`，其中 `🧭` 的字符下标为 `250`、原始 UTF-8 字节偏移为 `257`），不能用字符下标代替 `start_byte`/`end_byte`。
+
+### 6.1 与真实人工标注的区别
+
+- `syn2-ex-001` 的 `synthetic` 为 `true`，`adjudicator` 为 `synthetic-fixture-generator`；标签与 rationale 由确定性生成器产生，未经过任何人工来源调查、政策判断或双人复核。
+- `copying_positive` 在这里是生成器写入的合成标签，不是对真实复制的认定；该夹具没有真实内容、身份、许可记录或政策上下文。
+- `m1-synthetic-v2` 的 22 条样例全部为 `train`（`syn2-ex-001` 的 `split` 为 `train`），没有 calibration/test 行，不能用于校准、阈值选择或测试评估。
+- 历史夹具只有 `adjudications.json`、`exchange.json`、`companion_metadata.json`、`content_manifest.json`、`manifest.json`、`strata.json` 和 `content/`；它没有正式包要求的 `annotations.json`、`split_proof.json`、`digests.json`、完整 `component_id`/`calibration_part` 字段，也不是 `full` 或 `development_subset` 包 schema 的证据。
+- 生成器的 `--check` 只核对该夹具是否与生成器一致，不验证真实数据或独立评估。
+
+### 6.2 与 `model/fixtures/development.json` 的区别
+
+| 项目 | `datasets/fixtures/m1-synthetic-v2/` | `model/fixtures/development.json` |
+| --- | --- | --- |
+| 用途 | 数据集准备侧的纯合成开发夹具；结构/标注/span 练习。 | 模型侧 `debug`/`freeze`/`report` 的合成调试夹具。 |
+| schema 标识 | `manifest.json` 中 `fixture_id: m1-synthetic-development-v2`，无 `homework-model.debug-fixture/1`。 | `schema: homework-model.debug-fixture/1`，`fixture_id: synthetic-development-v1`。 |
+| 顶层内容 | `exchange.json`、`companion_metadata.json`、`adjudications.json`、`content_manifest.json`、`manifest.json`、`strata.json`、`content/`。 | 一个 JSON 包含 `submissions`、`examples`、`companion_metadata`、`strata`、`calibration_parts`、`assignments`、`evidence`、`expected`、`split_proof`、`tolerance` 等。 |
+| 规模与划分 | 22 条样例、44 个生成文件；全部 `train`。 | 38 份 submissions、32 条样例；覆盖 `train`、`calibration`、`test`（全部 synthetic）。 |
+| 内容字段 | 文本放在 `content/` 文件中，由 `content_manifest.json` 引用；历史 metadata 无 `component_id`。 | 文本内联在 `submissions` 对象；`expected` 存储合成检查值；`strata` 键为模型调试字段（如 `length`、`cohort_size`），不是正式包的 `stratum` 字段。 |
+| 相互替代 | 不能作为 `model` `--fixture` 的格式；`debug` 会因 schema 不是 `homework-model.debug-fixture/1` 而拒绝。 | 不是数据包，不能当作 `exchange.json` 或正式包输入。 |
+
+## 7. 验证、泄漏安全与冻结拆分
+
+### 7.1 独立验证清单
+
+正式包在交付或评估前必须由独立于模型/核心构建的验证步骤检查。当前仓库没有完整独立 validator CLI，以下清单是规范要求，不能声称已由现有 `debug` 或 `smoke` 完成：
+
+- schema 和版本：`schema_version = "1"`、`ontology_version`、`package_kind`、`package_id`/`package_version`、`policy_version`、`near_duplicate_version`、`immutable_version`。
+- canonical JSON v1：紧凑 UTF-8、成员顺序、map/array 排序、转义和非 ASCII literal 输出。
+- 文件集和路径安全：恰好七个根文件加 manifest 声明的内容文件；没有缺失、额外、重复文件；没有绝对路径、`..`、symlink escape 或保留名冲突。
+- 内容完整性：UTF-8 合法、`byte_length`、`content_sha256`、全部 `digests.json` entry、`package_sha256` 重算；超过单文件/总量限额的处理符合 fail-closed 规则且不截断。
+- scope：所有 cohort 被覆盖，assignment 正确，跨 cohort 有 `cross_cohort_authorized`；没有直接身份/凭据。
+- exchange：每行恰好六字段，`example_id` 唯一，标签和 split 属于闭合集合；左右交换不重复。
+- 裁决 provenance：每条样例有 adjudication、adjudicator、ISO 日期、定义版本、理由、非空 spans；`definition_version` 与 `ontology_version` 一致；annotation label/class 与 companion metadata 一致。
+- gold spans：整文件 hash 与 manifest/hash 一致，`0 <= start_byte < end_byte <= byte_length`，切片可解码为 UTF-8，文件和 side 归属正确。
+- companion metadata 与 strata：每个 `example_id` 都有完整 entry；`hard_negative_class` 规则正确；`calibration_part` 仅在 calibration 行非空；`stratum` 字段完整或作为 unsupported slice 报告；`component_id` 存在且与泄漏图一致。
+- 冲突：无序对冲突和 group 冲突已解决；`conflict_resolutions` 的 prior/resolved/provenance 合法，旧记录保留。
+- 泄漏与切分：泄漏图/component 可复现；零跨 split 共享提交、作者/簇/模板/相同内容/近重复边；`near_duplicate_edges_crossing_splits = 0`；`zero_crossing_verified = true`；synthetic 只在 `train` 且 `synthetic_train_only_verified = true`；calibration fit/check 分量不相交且使用 canonical component ID；策略/seed 重放产生相同 assignment 和 exchange 顺序。
+- 交付隔离：`development_subset` 不含任何 test 行、标签、gold spans、内容引用、unit 身份或 resolver 访问；其 proof 和 digest 已在子集上重新封存并保留完整包来源哈希。
+- 校准/评估前：冻结版本和 SHA-256 与 manifest 一致；支持度/质量门槛、适用域、排除计数、缺失 hard-negative 类别和 unsupported strata 均被记录；任何失败都以类型化、脱敏 reason 拒绝，不输出部分接受。
+
+### 7.2 泄漏图与近重复检测
+
+泄漏图是切分前的强制步骤，不是模型特征。节点是 example；两个不同 example 只要满足任一条件就有无向边：
+
+1. 共享任何提交 ID：任一侧的 `left_id` 或 `right_id` 相同；
+2. 共享 `source_group_id`；
+3. 共享同一个 `LeakageUnit { kind, id }`，其中 `kind` 为 `Author`、`CopyingCluster`、`NearDuplicateCluster` 或 `SharedSourceTemplate`；
+4. 它们引用的文件中存在相同的 `content_sha256`（同一文件内容或完全相同内容）；
+5. 由内容近重复检测器产生近重复边。
+
+内容近重复检测器固定为 `homework-datasets/near-duplicate/v1`：
+
+- 对每个原始 UTF-8 文件，先做 Unicode NFKC，再做完整默认 Unicode casefold，再将连续 Unicode `White_Space` scalar 折叠为一个 U+0020 并裁剪首尾空白；随后删除每个 Unicode `White_Space` scalar，得到 scalar 序列 `S`。
+- 令 `G(S)` 为 `S` 中所有不同连续 5-scalar 窗口的集合；当 `|S| < 5` 时 `G(S)` 为空。
+- 对集合 `A = G(SA)`、`B = G(SB)`，Jaccard 为 `|A ∩ B| / |A ∪ B|`；当两者都为空时，只有 `SA == SB` 才为 `1.0`，否则为 `0.0`。
+- 对不同 example `a` 和 `b`，比较 `a` 引用的每个文件与 `b` 引用的每个文件，取最大 Jaccard `j(a,b)`。当 5-gram 集合均非空时，使用精确整数判断 `10 * |A ∩ B| >= 9 * |A ∪ B|`；两者皆空时仅当 stripped normalized 序列相等；满足条件即加近重复边。阈值固定为 `0.9`，并记录版本 `homework-datasets/near-duplicate/v1`。
+- 近重复图的每个包含至少两个 example 的连通分量成为一个 `LeakageUnit { kind: NearDuplicateCluster, id }`；`id` 为 `"near-duplicate-cluster-"` 加 lowercase SHA-256，摘要输入为 UTF-8 字节 `homework-datasets/near-duplicate-cluster-id/v1\n`，然后按 `example_id` 的 UTF-8 字节升序拼接每个成员 `<UTF-8 字节长度>:<example_id>\n`。该 unit 在最终泄漏图分量之前附加到所有成员。
+
+最终连通分量得到 `component_id`：
 
 ```text
-S1 bytes= 451 sha256= 5528f11fef427af4948c131b0f4077b23f5a70d515b35df8994383f8add0d0f1
-  header[1-2]= (0, 67) sha256= b0e9466b111a9a187dd313327020780c131ef8f31d38ace289793e299affc5de
-  common[4-6]= (68, 210) sha256= d6c595b04b76533f8d4042c2e4af0eafcc3734b82c044134254ece810f46decf
-  copied[8-14]= (211, 451) sha256= bc8a45df4c74fda59714a28fd6149516bd12b73e7b3b710d1cd132cb7ae7604e
-S2 bytes= 437 sha256= 3aafbccffc2d4b6b397b92bb46dfd3c6bc7ba5a3cc8bf5f1241d975fa5b93a9b
-  header[1-2]= (0, 67) sha256= b0e9466b111a9a187dd313327020780c131ef8f31d38ace289793e299affc5de
-  common[4-6]= (68, 210) sha256= d6c595b04b76533f8d4042c2e4af0eafcc3734b82c044134254ece810f46decf
-  copied[8-14]= (211, 437) sha256= 290c356e8b9eff5ce72f5c6d1b63af585de7070b1b6ef6f020264173572518b6
-S2 anchor_start= 338 anchor_end= 371
-中文 '数' UTF-8 字节数= 3
+component_id = "component-" + lowercase_hex(
+    SHA-256(
+        UTF-8("homework-datasets/component-id/v1\n") +
+        concat over members sorted by example_id UTF-8 bytes:
+            UTF-8(byte_length(example_id) + ":" + example_id + "\n")
+    )
+)
 ```
 
-由此得到的文件哈希与 span 是：
-
-- S1 文件哈希：`5528f11fef427af4948c131b0f4077b23f5a70d515b35df8994383f8add0d0f1`；第 8–14 行对应 `[211, 451)`。
-- S2 文件哈希：`3aafbccffc2d4b6b397b92bb46dfd3c6bc7ba5a3cc8bf5f1241d975fa5b93a9b`；第 8–14 行对应 `[211, 437)`。
-- 两侧第 1–2 行都是 `[0, 67)`，第 4–6 行都是 `[68, 210)`，且对应字节完全相同；它们是共享来源，不是复制正例的证据。
-
-只要换行从 `\n` 变成 `\r\n`、末尾多一个空行或中文标点被替换，文件 SHA-256 就会改变，字节长度与相关偏移也可能改变；因此标注必须针对实际保存的原始字节，而不是编辑器里看到的文本。
-
-## 从人工裁决到六字段交换、Companion Metadata 与特征
-
-标注完成后，不同用途的信息分开保存，互不混写：
-
-- **六字段 exchange** 只表达样本身份、标签和划分，供训练、校准和评估共同使用。
-- **annotations.json** 保存人工裁决、理由、定义版本和 gold spans，用来追溯标签和核验证据，不进入特征。
-- **受限 companion metadata** 按 `example_id` 保存 `hard_negative_class`、`synthetic`、`adjudication_id`、评估分层与校准 `calibration_part`，用于切片、补充样本核算和校准分区，不改变 exchange 字段，也不进入特征。
-- **特征向量** 只由不可变原始内容和声明的上下文计算，再按 `example_id` 与样本关联。
+`component_id` 只依赖成员集合，不依赖输入顺序、policy 或 seed；它写入 companion metadata，用于泄漏验证、评估 bootstrap 和校准支持组计数，不能作为模型特征，也不能写入六字段 exchange。
 
-例子中 S1–S2 的六字段记录是：
+当前实现状态：`datasets/src/splitter.rs` 的确定分组器已经覆盖共享提交、`source_group_id`、显式 leakage unit，以及可选传入的每 example 内容 SHA-256；**内容近重复检测器实现、`component_id` 完整传播和全部新 split proof 字段仍待完成**。不能把现有 splitter 的部分覆盖当作规范全部已实现。
 
-```json
-{"example_id":"ex-fic-s1s2","left_id":"sub-fic-s1","right_id":"sub-fic-s2","label":"copying_positive","split":"train","source_group_id":"grp-fic-1"}
-```
+### 7.3 确定性切分、校准分区与失败条件
 
-对应的人工裁决记录（保存在 `annotations.json` 中）是：
+切分策略为 `grouped-split/1`：
 
-```json
-{
-  "adjudication_id": "adj-fic-s1s2-001",
-  "adjudicator": "reviewer-fic-1",
-  "adjudicated_on": "2026-01-15",
-  "definition_version": "ontology-v1",
-  "label": "copying_positive",
-  "rationale": "S1 与 S2 的 analysis.py 第 8-14 行在控制流、常量 2.0/10/1.0 与处理顺序上对应；S2 仅修改变量名并调整空白。第 1-6 行为课程 starter 模板与公共工具函数，已作为共享来源排除。",
-  "supporting_spans": [
-    {
-      "side": "left",
-      "file_id": "file-fic-s1-analysis",
-      "content_sha256": "5528f11fef427af4948c131b0f4077b23f5a70d515b35df8994383f8add0d0f1",
-      "start_byte": 211,
-      "end_byte": 451
-    },
-    {
-      "side": "right",
-      "file_id": "file-fic-s2-analysis",
-      "content_sha256": "3aafbccffc2d4b6b397b92bb46dfd3c6bc7ba5a3cc8bf5f1241d975fa5b93a9b",
-      "start_byte": 211,
-      "end_byte": 437
-    }
-  ]
-}
-```
+1. 连通分量是原子单元，绝不拆分。先应用强制约束：
+   - 分量中包含任何 `synthetic` 样例 -> `train`；
+   - 分量中包含 held-out（`Time` 或 `Offering`）单元 -> `test`；
+   - 同时包含 synthetic 与 held-out -> 失败（`SplitLeakage`）。
+2. 设连通分量总数为 `N`；`N < 3` 直接失败（`SplitLeakage`），不能伪造第三个 split。
+3. 未强制分量按以下顺序排序：
+   - 第一键：FNV-1a 64-bit（offset basis `0xcbf29ce484222325`，prime `0x100000001b3`）对以下字节序列的哈希：域 `homework-datasets/split/components/v1`、`0x00`、UTF-8 `policy_version`、`0xff`、UTF-8 `seed`、`0xfe`、canonical component key（成员按 `example_id` 升序拼接 `<UTF-8 字节长度>:<example_id>|`）；
+   - 第二键：最小 `source_group_id`；
+   - 第三键：最小 `example_id`。
+4. 目标组数按 `N` 和权重 `[70, 15, 15]` 做最大余数分配：先取 `floor(N * weight / 100)`，再把剩余单位给最大余数，余数相等时顺序为 `train`、`calibration`、`test`。目标样例数同样按样例数做分配并报告，但不驱动组分配。
+5. 合法分配必须让三个 split 的实际分量数都非零；最小化 `sum_s |actual_group_count[s] - target_group_count[s]|`；偏差相同优先更大的 `train`，再更大的 `calibration`，再更大的 `test` 实际分量数。选出的分量按上面的 canonical 顺序依次填入 `train`、`calibration`、`test`。
+6. exchange 行按 `example_id` 升序输出；相同已接受数据集、held-out 输入、近重复输入和 `SplitPolicy { policy_version, seed }` 必须独立于输入顺序复现完全相同的 assignment 和 exchange 顺序。
+7. `calibration` 分量按 canonical eligible order 排列后，`fit_group_count = ceil(k / 2)`、`check_group_count = floor(k / 2)`；前 `fit_group_count` 个为 `calibration_fit`，其余为 `calibration_check`，不能共享 component；exchange 的 `split` 仍为 `calibration`，分区只记录在 companion metadata 和 split proof。
 
-同一个 `example_id` 的 companion metadata 可以包含：
+失败条件：少于 3 个连通分量、强制约束导致某个 split 无法非空、分量混合 synthetic 与 held-out、先前 split 与泄漏图冲突、或没有满足约束的分组方案时，必须以 `DatasetError::SplitLeakage` 或记录的 typed blocked reason 失败，不输出部分 exchange。不得拆分 component、截断数据或编造 split。
 
-```json
-{
-  "hard_negative_class": null,
-  "synthetic": true,
-  "adjudication_id": "adj-fic-s1s2-001"
-}
-```
+### 7.4 Canonical 封存与 proof 的操作顺序
 
-这两个虚构示例文件是为说明结构而生成的 synthetic 数据，因此 `synthetic` 为 `true`。正式训练会由上游排除 synthetic；上面的 exchange 行仅用于演示字段格式与监督目标映射，不代表实际训练样本。
+由于仓库没有包 writer CLI，以下是规范要求的制作顺序，应由独立实现/验证流程执行，不能当作已存在命令：
 
-本例是正例，因此没有负例类别；如果它是只有模板重叠的负例，这里会记录 `StarterFileOrTemplate` 或 `CommonLibraryOrBoilerplate`。如果它属于 `calibration` 划分，还会在 companion metadata 中记录 `calibration_part` 是 `fit` 还是 `check`；exchange 的 `split` 仍只是 `calibration`。
+1. 固定原始文件和全部裁决；写入 `manifest.json`、`annotations.json`、`companion_metadata.json`、`content_manifest.json`、`exchange.json`，全部使用 canonical JSON v1 和规定排序。
+2. 生成泄漏图、近重复 unit、component ID、按 `grouped-split/1` 分配 split 和 calibration fit/check；写出 `split_proof.json`，填入所有计数、强制约束、component ID 列表、失败/unsupported strata、零跨 split 验证、synthetic-train-only 验证和四个 artifact 摘要；`immutable_version` 为 `"split-proof/" + package_version`。
+3. 计算 `digests.json` 的 `entries`：六个根 artifact 加所有原始内容文件，按包相对路径排序，排除 `digests.json`；按第 3.8 节 preimage 计算 `package_sha256`；写出 `digests.json`。
+4. 独立验证确切文件集、所有 entry 摘要、`package_sha256`、manifest identity/version、schema 约束、范围、spans、metadata、泄漏和 split 约束；任一项失败 fail closed，不写回或修补已冻结版本。
+5. 若最终交付给模型开发，基于冻结的完整包另行生成 `development_subset`：只保留 `train`/`calibration`，重新封存所有子集 artifact 和 proof，写入新 `package_id`/`package_version` 与来源哈希；完整包和 test 继续留在 B 的受控范围。
 
-特征也在之后单独计算。下面是一个**虚构的示意特征向量**，仅用于说明字段与隔离关系：其中的 3 个 chunk/侧是另一个假设输入，并非前述两段完整示例文件的实际分块结果，数值也不是实际特征计算输出。这个假设输入中两侧各有 1 个匹配 chunk，因此 `bilateral_min_coverage` 为 `1 / 3 ≈ 0.33`：
+任何内容、标签、span、metadata、group、策略、seed 或 artifact 的字节变化都需要新的 `package_version` 并重新验证。
 
-```json
-{
-  "bilateral_min_coverage": 0.33,
-  "max_char5_jaccard": 0.62,
-  "max_cosine": 0.87,
-  "robust_cohort_anomaly": 1.40,
-  "missingness_flag": 0.0
-}
-```
+### 7.5 Split、冻结和独立评估的时序
 
-这五行特征不包含 `label`、裁决理由、`supporting_spans`、`hard_negative_class`、`adjudication_id`、`left_id`、`right_id`、文件名、提交时间或提交顺序。在正式训练数据中，样本的 `label` 只被转换成监督目标 `y`（本例 `y = 1` 仅用于说明该映射）；`example_id` 只用于把样本和特征表对应起来，不能进入特征值。companion metadata 只用于分层切片与校准分区，不能进入模型输入。
+- test split 必须在任何拟合、校准、模型选择、消融选择或阈值选择之前分配并锁定；split proof 记录该事实。`test` 永不参与调参或校准。
+- 模型开发只接收 `development_subset`（`train`/`calibration`）；测试输入在评估阶段由 B 单独提供。
+- 模型方在允许划分上拟合 scorer 和校准器，冻结 encoder、scorer、calibrator、特征契约、阈值策略、evaluator 版本/哈希、配置、种子和环境摘要；冻结不依赖已完成评估（M3）。
+- 只有冻结后，B 才在冻结 artifact 和 test split 上执行独立评估，输出 M4 草稿报告和 M5 最终报告；报告更正或版本变化必须新建版本并记录原因。M6 从记录版本/哈希/配置/种子复现两轮演示。
+- 任何对 `test` 的拟合、阈值调整、特征修改或选择性重跑都违反独立评估边界；任何关于效果的声明都不得超过记录证据。
 
-## 多个反例：相似、共享来源与真正复制的边界
+## 8. 模型特征、训练、校准与评估
 
-下面这些反例都可能是高相似度样本，但标签与处理不同。
+### 8.1 固定五特征：目标契约与当前实现要区分
 
-1. **只有模板和公共工具重叠（`shared_source_negative`）**  
-   即上面例子的第 1–6 行。两份文件甚至可能大部分字节相同，`max_char5_jaccard` 与 `max_cosine` 都很高，但人工裁决清楚记录了 `StarterFileOrTemplate` 与 `CommonLibraryOrBoilerplate`，所以 `y = 0`。希望模型能够学习的是：没有局部复制证据时，高整体相似度不足以支持复制正例。
+固定特征集合为五个对称内容特征，名称在所有接口中保持不变：
 
-2. **允许的结对协作（`permitted_collaboration_negative`）**  
-   课程政策明确允许两人共同完成该题时，两份相似的 `analysis.py` 可能共享同一套思路与代码结构。即使逐行接近，只要协作在作业政策范围内且经人工确认，仍标为负例，并记录 `PermittedGroupWork`。评估必须单独报告这一类的假阳性率，不能把它算进复制正例。
+- `bilateral_min_coverage`
+- `max_char5_jaccard`
+- `max_cosine`
+- `robust_cohort_anomaly`
+- `missingness_flag`
 
-3. **往年授权复用（`PriorYearAuthorizedReuse`）**  
-   教师允许学生复用往年公开的参考实现，或同一份往年代码被明确授权再次使用。跨提交、跨年份也可能出现高度相似的常量与顺序；但它有授权来源，标为共享来源负例，而不是复制正例。
+已批准的 v1 目标契约（`model/model.spec.md`、`model/README.md`）规定：
 
-4. **引用或许可资料（`CitedOrLicensedMaterial`）**  
-   两名学生都引用了同一本教材中的标准算法，或使用了同一份许可代码库。重叠来自被引材料；即使证据 span 指向完全相同的一段代码，也应标为负例，并在裁决理由中说明引用或许可来源。
+- 内容归一化：Unicode NFKC，然后完整默认 Unicode casefold，然后 Unicode 空白折叠与裁剪；
+- 特征分块：256 个 Unicode scalar 窗口、overlap 64，截至内容末尾；空内容产生一个空 chunk；不按 token 截断；边界批处理为 16 chunks；向量为有限 IEEE 754 binary32；文本/代码/混合使用同一个共享 encoder；
+- 配对两侧在计算特征前按不透明 submission ID 升序排序；ID 只用于排序，绝对不进入特征；
+- `bilateral_min_coverage`：在归一化非空白 scalar 序列上，长度至少 5 的精确匹配 run 计算左右两侧去重覆盖，取两侧覆盖率的较小值；
+- `max_char5_jaccard`：在分块对上分别取归一化去空白字符 5-gram 集合的 Jaccard，再取分块对中的最大值；
+- `max_cosine`：共享 encoder 的所有 chunk 对余弦相似度的最大值；
+- `robust_cohort_anomaly`：对至少 10 个独立、不相交的非焦点 peer 相似度计算 `(value - median) / (1.4826 * MAD)`；peer 不足、参考非有限或 `MAD = 0` 时不可用，记录 `robust_cohort_anomaly = 0` 且 `missingness_flag = 1`；只有 scorer 的版本化特征契约显式接受该 missingness 指示时才可对完整记录评分；
+- 其他必需信号缺失（如空归一化内容、非异常特征缺失/非有限、向量不可用）不得输出原始分，应以 `not_evaluated` 类型化原因记录，不能静默补零或判为低风险。
 
-5. **生成代码（`GeneratedCode`）**  
-   两名学生使用了同一个代码生成器、脚手架或模板生成函数，生成结果结构高度相似。如果人工裁决确认相似性完全由允许的生成来源解释，则记录 `GeneratedCode` 并归为相应 hard negative；否则必须依据课程政策与人工证据裁决。生成代码本身不会自动判正，也不会自动判负。
+**当前 `model/src/homework_model/features.py` 实现与上述目标契约存在已知差异**（见 `model/model.task.md`）：
 
-6. **表面相似但关键运算不同（可能是 `unrelated_negative`，也可能是 `uncertain`）**  
-   例如两份独立提交都出现相同的循环和变量命名风格，但一份是：
+- 当前 `bilateral_min_coverage` 按 chunk 余弦 `>= 0.5` 统计被匹配的 chunk 比例，再取两侧较小值，不是目标契约的精确匹配 run 去重覆盖；
+- 当前 `max_char5_jaccard` 是整份归一化文本去空白后的字符 5-gram Jaccard，不是分块对最大值；
+- 当前 `_robust_anomaly` 在 `MAD = 0` 且当前值等于 median 时返回 `0.0` 而不设置 `missingness_flag`，与目标契约的 `MAD = 0` 不可用规则不同；
+- 当前 debug 特征提取不传 `cohort_reference`，因此合成 debug 配对中 anomaly 不可用（`robust_cohort_anomaly = 0`、`missingness_flag = 1`），不能把 `0` 当作真实 cohort 异常度；
+- 当前捆绑的 `model/artifacts/scorer.json` 是在旧定义（整文档 Jaccard、chunk 计数覆盖）的合成夹具上拟合的 parity 产物，与已批准 v1 特征契约不兼容，不能作为真实评分器或 v1 兼容证据；需要版本化重建。
 
-   ```python
-   total += 2.0 * item if item > 10 else item
-   ```
+因此，读者不要沿用旧版页面中的 `0.5` 阈值或整篇 Jaccard 公式作为“已批准 v1 特征”；也不要声称当前合成 scorer 能直接消费真实 v1 特征。
 
-   另一份是：
+### 8.2 训练器细节与限制
 
-   ```python
-   total += item / 2.0 if item > 10 else item
-   ```
+`LinearTrainer` 是带 L2 正则的全批 logistic 回归，输入特征由调用方按 `example_id` 提供；标识符不进入模型。`TrainingConfig` 默认值：
 
-   两者词法、缩进和主干结构接近，`max_char5_jaccard` 与 `max_cosine` 可能不低，但 `* 2.0` 与 `/ 2.0` 改变语义，且没有证据表明它们共享具体来源。如果人工确认两人独立完成且没有共同来源，标为 `unrelated_negative`；如果证据不足以排除其他解释或裁决仍有分歧，必须标为 `uncertain`，不能因为相似度较高就强行归入正例或负例。
+- `learning_rate = 1.0`
+- `iterations = 600`
+- `l2 = 0.001`
+- `artifact_id = "homework-model-logistic-scorer@1.1.0"`
+- `version = "1.1.0"`
 
-7. **不确定样本（`uncertain`）**  
-   两名审查者对某段代码究竟属于公共库变体还是复制段落存在分歧，或原始证据不完整。此时保留 `uncertain`，不进入训练集的正负拟合，不进入正负指标的分母；它单独保留使后续可以补充证据和复审。相似度分数、置信度或模型排名都不能替代人工裁决来消除冲突标签。
+而合成调试入口 `model/src/homework_model/debug.py` 的 `TRAINING_CONFIG` 使用 `learning_rate = 2.0`、`iterations = 900`、`l2 = 0.001`，并沿用同一 scorer artifact ID/version。两者不能混为一谈。
 
-这些反例共同说明：特征值可以提示“哪里值得看”，但标签只能来自人工对来源、政策、引用、生成方式和可定位 span 的判断。
+`LinearTrainer.train(examples)` 接受并拒绝：
 
-## 从原始字节到五个特征：详细步骤
+- 只接受 `split == train`；遇到 `calibration` 或 `test` 返回 `training_requires_train_split`（`SplitLeakageError`）；
+- 拒绝 `uncertain`（`uncertain_label`）；
+- 拒绝空训练集、重复 `example_id`、缺失或名称不一致的特征、非有限/布尔特征值、单类别训练集；
+- 监督目标：`copying_positive -> y = 1`，其他非 `uncertain` 负例 -> `y = 0`；
+- **不读取 companion metadata，也不自行排除 `synthetic`**；真实训练调用方必须在传入前排除 synthetic 外部规则（开发/train-only 例外按规范处理）。合成 debug 夹具本身全部是 synthetic，debug 路径不会被当作真实训练。
 
-文本、代码和混合内容走同一套步骤。顺序如下：
-
-### 步骤 1：保存不可变原始字节
-
-读取原始 UTF-8 文件，计算整份文件的 SHA-256，并保留字节长度。原始字节不可改写、不可截断、不可在证据引用时重新编码。后续所有证据 span 都回到这份原始字节上核对。
-
-### 步骤 2：分块并保留来源
-
-按 Unicode scalar 计数切分文本，每个 chunk 256 个 scalar，步长 192，即相邻 chunk 重叠 64 个 scalar：
-
-```text
-chunk 0: [0, 256)
-chunk 1: [192, 448)
-chunk 2: [384, 600)
-```
-
-一个 600 scalar 的文件因此产生 3 个 chunk。每个 chunk 携带 `chunk_id`、`text`、`media_type`（`text`、`code` 或 `mixed`），并保留所属文件信息；分块顺序固定，交换左右侧不会改变 chunk 内容本身。
-
-### 步骤 3：归一化比较视图
-
-编码器使用自身冻结的预处理，对 chunk 文本生成比较视图：Unicode NFKC 规范化、casefold、空白折叠。归一化只用于让比较不受全角/半角与大小写差异干扰；空白折叠压缩连续空白，但不会移除运算符两侧的空格，因此 S1 的 `weight * item` 与 S2 的 `factor*val` 在编码器预处理后仍不相同；字符 5-gram 计算会另外去除空白。归一化不覆盖原始字节，也不能用来生成证据偏移；证据 span 始终回到两侧各自的原始字节。
-
-### 步骤 4：共享编码器编码
-
-两侧、所有媒体类型都使用同一份编码器 artifact：相同的权重、tokenizer、预处理与 pooling，映射到同一个向量空间。输出保持输入顺序与 `chunk_id`，每个向量分量为有限的 IEEE 754 binary32（`f32`），并附带 `artifact_id` 与 `artifact_sha256`。交换左右提交时相似度不变；文本与代码混合的配对只记录一个编码器标识。
-
-### 步骤 5：计算五个固定特征
-
-对左右两侧所有 chunk 计算余弦相似度矩阵。设左侧有 `L` 个 chunk、右侧有 `R` 个 chunk，矩阵元素为：
-
-```text
-cos(i, j) = dot(left_i, right_j) / (|left_i| * |right_j|)
-```
-
-然后计算五个特征。
-
-**`max_cosine`**：矩阵中的最大值，即最相似的一对 chunk 的余弦相似度，越接近 1 越同向。
-
-**`bilateral_min_coverage`**：先分别计算两侧被匹配覆盖的 chunk 比例，再取较小值。匹配阈值固定为 chunk 余弦相似度不低于 0.5：
-
-```text
-left_coverage  = 左侧存在 best_match >= 0.5 的 chunk 数 / L
-right_coverage = 右侧存在 best_match >= 0.5 的 chunk 数 / R
-bilateral_min_coverage = min(left_coverage, right_coverage)
-```
-
-例如左侧 3 个 chunk 有 2 个匹配、右侧 5 个 chunk 有 1 个匹配，则 `left_coverage = 2/3`、`right_coverage = 1/5`，最终取 `0.20`。取最小值可以阻止“较长的一侧几乎都被覆盖、另一侧只有很小一段”被误读为高覆盖。
-
-**`max_char5_jaccard`**：对两侧归一化文本去掉空白后，分别构造字符 5-gram 集合，计算交集大小除以并集大小：
-
-```text
-J = |G(left) ∩ G(right)| / |G(left) ∪ G(right)|
-```
-
-如果并集为空，结果为 0。它是全局词面重叠的粗略信号，不能区分模板、公共代码与复制段落。
-
-**`robust_cohort_anomaly`**：把当前配对的相似度（默认取 `max_cosine`，若有显式提供的 cohort 相似度则使用该值）与独立 peer 基线比较。peer 基线必须排除当前配对涉及的两份提交，例如计算 S1–S2 时不能使用包含 S1 或 S2 的配对；至少需要 10 个独立且有限的 peer 配对，否则该特征不可用。排除当前配对两份提交、保证 peer 独立性且来自允许的 cohort 是调用方与规范责任；当前特征提取函数只接收纯数值序列，无法自行验证这些条件。基线用中位数与中位数绝对偏差计算：
-
-```text
-anomaly = (value - median(peers)) / (1.4826 * MAD(peers))
-MAD(peers) = median(|peer - median(peers)|)
-```
-
-例如 10 个 peer 相似度为 `0.10, 0.10, 0.11, 0.11, 0.11, 0.12, 0.12, 0.12, 0.13, 0.13`，中位数是 `0.115`，绝对偏差中位数是 `0.010`；若当前配对相似度为 `0.20`，则异常度为 `(0.20 - 0.115) / (1.4826 * 0.010) ≈ 5.73`。常见的共享模板会使当前配对与 peer 基线接近，异常度不会很高。
-
-**`missingness_flag`**：显式表示特征是否缺失。当 peer 少于 10 个、存在非有限值、文本为空，或 `MAD = 0` 且当前值不等于中位数时，异常度不可用，`missingness_flag` 置为 1；若 `MAD = 0` 且当前值等于中位数，异常度为 0 且可使用。当前基线在不可用时把数值位置填 `0.0` 并同时把 `missingness_flag` 置为 1；消费方必须读取标记，不能把 `0.0` 当作正常值或静默补零。
-
-五个特征都只由内容与声明的任务上下文产生；交换左右两侧，五个特征不变；重命名文件、打乱提交顺序或移除时间戳也不会改变分数。标签、裁决理由、gold spans、负例类别、作者、提交标识与审查者身份都不能进入特征。
-
-## 防泄漏的按组切分：步骤与失败条件
-
-如果同一个提交、同一个作者或同一个近重复簇同时出现在训练集和测试集，模型可能记住具体内容而不是学到可迁移证据，评估结果就会虚高。因此切分必须按独立单元进行。
-
-### 步骤 1：先做内容近重复检测
-
-在分配 split 之前，只用内容信号检测近重复，生成近重复簇。标识符、时间戳、文件名、作者键与提交顺序不能作为近重复检测信号；作者键等标识信息可在授权范围内用于泄漏图分组，但不能进入内容模型特征。检测结果用于建立泄漏图，而不是用来自动创建或修改标签。
-
-### 步骤 2：建立泄漏图
-
-图的节点是 example。两个 example 只要满足任一条件就连接一条边：
-
-- 共享某个提交：`left_id` 或 `right_id` 相同；
-- 共享 `source_group_id`；
-- 共享作者或作者组；
-- 属于同一复制簇；
-- 属于同一近重复簇；
-- 共享来源/模板；
-- 共享相同内容 SHA-256（内容完全相同的提交仍保留不同提交标识和不同 example，但进入同一分量）。
-
-### 步骤 3：连通分量作为原子单元
-
-图中的每个连通分量不可拆分。例子中 S1–S2 与 S2–S3 两个 example 共享 S2，即使其他信号不同，也必须进入同一个 split。连通分量整体分配到 `train`、`calibration` 或 `test`；任何提交、作者、近重复簇、模板单元都不能跨 split，跨 split 的近重复边数必须为 0。
-
-### 步骤 4：应用强制约束
-
-synthetic 样本强制进入 `train`，不能进入 `calibration` 或 `test`；条件允许时，把按时间或 offering 留出的单元放入 `test`；如果强制约束导致某个分量同时要求进入不同 split，或使某个 split 无法满足非空要求，切分必须失败并返回类型化错误，不输出部分 exchange。
-
-### 步骤 5：按独立分量分配 70/15/15
-
-目标是在独立连通分量层面按 70% `train`、15% `calibration`、15% `test` 分配，而不是按提交数或 example 数硬凑比例。分量按记录的策略版本与种子确定性排序，平局时依次用最小的 `source_group_id`、最小的 `example_id` 打破；分配时最小化组数相对目标的偏差，并以 `train`、`calibration`、`test` 作为确定性平局顺序。只要至少存在 3 个可分配分量，就尽量保持三个 split 非空。实际组数、样本数、强制约束与偏差记录在 split proof 中。
-
-### 步骤 6：校准分量再分 fit/check
-
-`calibration` 中的独立分量再按 50/50 确定性分成 `fit` 与 `check`，同一分量不能同时出现在两边。这个分区记录在 split proof 与 companion metadata 的 `calibration_part` 中，六字段 exchange 的 `split` 仍为 `calibration`。任何策略版本、种子、标签定义版本或分组输入的变化都会产生新的划分版本，而不是改写旧划分。
-
-### 步骤 7：验证并冻结
-
-切分结果必须验证：零跨 split 共享提交、作者、复制簇、近重复簇、模板单元；零跨 split 近重复边；synthetic 只能在 `train`；校准 `fit`/`check` 分组不交叠；exchange、元数据、裁决、内容与 split proof 的摘要一致。`test` 在任何拟合、校准或阈值选择之前锁定。
-
-一个常见陷阱是：如果某一类的所有配对都共享同一个模板或同一个 `source_group_id`，它们会在泄漏图里连成一个巨大分量，导致三个 split 无法同时非空，或校准的 `fit`/`check` 拿不到各自的独立组。需要真正独立的作者、簇、模板或 offering 形成多个分量；不能为了凑比例拆开连通分量，也不能伪造独立组。
-
-## 训练数学：从特征到 raw score、损失与梯度
-
-当前基线在 `train` 划分上拟合带 L2 正则的 logistic 回归，输入是固定五特征。训练过程对异常输入严格拒绝：只接受 `train` 划分；拒绝 `calibration`、`test`、`uncertain`、重复 `example_id`、缺失或名称不一致的特征、非有限特征值，以及只有单一类别的训练集。`synthetic` 由上游排除，通用 trainer 不负责识别它。
-
-对每条样本，五个特征依次记为 `x1` 到 `x5`。监督目标定义为：`copying_positive` 对应 `y = 1`，其余确定标签（`shared_source_negative`、`permitted_collaboration_negative`、`unrelated_negative`）对应 `y = 0`。`uncertain` 不参与拟合，也不进入正负指标分母。
-
-### 线性分数与 sigmoid
-
-线性 raw score 是：
-
-```text
-z = b + w1*x1 + w2*x2 + w3*x3 + w4*x4 + w5*x5
-```
-
-sigmoid 把任意实数 `z` 映射到 0 到 1：
-
-```text
-p = 1 / (1 + exp(-z))
-```
-
-### 损失函数
-
-训练损失是平均 logistic loss 加上 L2 惩罚：
-
-```text
-L = (1/N) * Σ_i [ -y_i * ln(p_i) - (1 - y_i) * ln(1 - p_i) ] + (l2 / 2) * Σ_j w_j^2
-```
-
-其中 `N` 是训练样本数，外层 `Σ_i` 遍历样本，`Σ_j` 遍历五个权重。对单个样本，若 `y = 1`，损失项是 `-ln(p)`，会随 `p` 接近 1 而趋近 0；若 `y = 0`，损失项是 `-ln(1 - p)`，会随 `p` 接近 0 而趋近 0。预测越错，损失越大。L2 项让权重倾向于较小值，减少对单一特征的依赖；偏置 `b` 不被 L2 惩罚。
-
-### 梯度与更新
-
-对单个样本，sigmoid 的导数是 `dp/dz = p * (1 - p)`，代入 logistic loss 后得到 `dl/dz = p - y`。对全批取平均并加上 L2 正则的导数，得到：
-
-```text
-dL/db   = (1/N) * Σ_i (p_i - y_i)
-dL/dw_j = (1/N) * Σ_i (p_i - y_i) * x_ij + l2 * w_j
-```
-
-更新规则为：
-
-```text
-b   <- b   - learning_rate * dL/db
-w_j <- w_j - learning_rate * dL/dw_j
-```
-
-梯度直觉是：
-
-- 正例的 `p` 太低时，`p - y` 为负；在其他因素不变时，该样本的梯度贡献倾向于提高 `z`，使 `p` 朝 1 移动；
-- 负例的 `p` 太高时，`p - y` 为正；在其他因素不变时，该样本的梯度贡献倾向于压低 `z`，使 `p` 朝 0 移动；
-- 共享来源负例往往具有不低的 `max_cosine` 与 `max_char5_jaccard`，却要求更低的分数；它们通过标签监督训练，使模型有机会降低对整体相似度的依赖。最终权重变化取决于整个批次的平均梯度与 L2 项，不能由单个样本或单个特征单独断定；
-- L2 项在每个更新步骤把权重往 0 拉，但不会改变偏置的更新。
-
-训练前按 `example_id` 排序，保证相同训练数据得到相同顺序和相同结果。当前基线默认重复 600 轮，`learning_rate = 1.0`，`l2 = 0.001`；权重从 0 开始，偏置用平滑 base rate 初始化：
+训练前按 `example_id` 排序，权重初始化为 0，偏置初始化为平滑 base rate 的 logit：
 
 ```text
 base_rate = (positives + 1) / (N + 2)
 b = ln(base_rate / (1 - base_rate))
 ```
 
-全批训练的伪代码是：
+训练目标是最小化平均 logistic loss 加上 L2 惩罚 `(l2 / 2) * sum_j(w_j^2)`；偏置不惩罚。每轮对所有样本计算：
 
 ```text
-按 example_id 排序 train 样本
-w_j = 0
-b = ln(base_rate / (1 - base_rate))
-重复 600 轮：
-    对每条样本计算 z_i 与 p_i
-    g_b = (1/N) * Σ_i (p_i - y_i)
-    g_j = (1/N) * Σ_i (p_i - y_i) * x_ij + l2 * w_j
-    b   = b   - learning_rate * g_b
-    w_j = w_j - learning_rate * g_j
-冻结 w 与 b 作为 scorer artifact
+z_i = b + sum_j(w_j * x_ij)
+p_i = sigmoid(z_i)
+g_b = (1/N) * sum_i (p_i - y_i)
+g_wj = (1/N) * sum_i ((p_i - y_i) * x_ij) + l2 * w_j
+b   <- b   - learning_rate * g_b
+w_j <- w_j - learning_rate * g_wj
 ```
 
-### 一次数值更新示例
+偏置不参与 L2 惩罚；计算使用 `math.fsum` 等确定性顺序，返回冻结 `LinearScorer`。scorer 只输出原始浮点分数，不输出概率；未知、缺失、非有限或重复特征被拒绝，评分与特征映射顺序无关。
 
-为了看清公式，假设只有一个训练样本，`y = 1`，特征为 `x = (0.5, 0.2, 0.8, 0.0, 0.0)`，初始 `w = (0, 0, 0, 0, 0)`、`b = 0`，`learning_rate = 0.1`，`l2 = 0.001`。这是单样本梯度示意，不能作为实际 trainer 的输入：`LinearTrainer` 要求训练集同时包含正负两类，且默认偏置不是 `0`，而是按平滑 base rate 初始化；下面的数字也不是实际训练结果。
+### 8.3 校准细节
 
-```text
-z = 0
-p = 1 / (1 + exp(0)) = 0.5
-L = -ln(0.5) ≈ 0.6931
+校准由 `fit_calibrator` 和 `Calibrator` 实现：
 
-dL/db   = 0.5 - 1 = -0.5
-dL/dw1  = (0.5 - 1) * 0.5 + 0.001 * 0 = -0.25
-dL/dw2  = (0.5 - 1) * 0.2 + 0.001 * 0 = -0.10
-dL/dw3  = (0.5 - 1) * 0.8 + 0.001 * 0 = -0.40
-dL/dw4  = 0
-dL/dw5  = 0
+- 只接受 `split == calibration`；其他 split 返回 `calibration_requires_calibration_split`；
+- `uncertain` 被排除并计数；若调用方传入 `synthetic` map，`synthetic = true` 也被排除并计数；调试路径当前没有传入 synthetic map，因此合成夹具校准重建不等同于真实数据排除规则；
+- 每条参与校准的样例必须通过 `calibration_part` 明确为 `fit` 或 `check`；缺失/非法分区报错；`fit` 和 `check` 都必须存在，且 `fit` 同时包含正负两类；
+- 只使用 `fit` 分区拟合 Platt 参数，公式为 `p = sigmoid(slope * raw_score + intercept)`；校准目标固定为 `copying_positive`。实现采用确定性标准化 logistic 拟合（标准化分数、固定迭代、L2、`slope >= 1e-6`；分数方差为 0 或拟合退化时回退到基于平滑 base rate 的极小斜率参数）。`check` 分区不参与参数拟合；
+- 支持规则对 `global` 和每个 `name=value` stratum 分别计算：在 `fit` 和 `check` 两侧各自至少需要 `20` 个正例、`20` 个负例、`5` 个独立组；并且 `check` 上 Brier 和 log loss 均不得差于常数 base-rate predictor（实现允许 `1e-12` 数值容差）。任何一项不满足，该 stratum 不输出数值校准，只输出 `uncalibrated` 并记录 `reason`；
+- 当前实现的独立组按 `source_group_id` 计数；目标契约要求使用 companion `component_id` 的泄漏连通分量作为独立组。接入 `component_id` 是待完成事项；
+- `check` 上的质量报告包括：Brier、log loss、10 个等宽 reliability bins（含每箱计数、平均预测、观测正例率）、ECE、区间覆盖率、base-rate predictor 的 Brier/log loss。区间按 `p ± 1.96 * sqrt(p * (1 - p) / max(support, 1))` 截断到 `[0, 1]`；
+- 每个受支持 stratum 记录适用域：`fit` 观测到的 raw score 最小值到最大值；调用时若 raw score 落在适用域外、缺少受支持 stratum 或 global 参数不可用，返回 `uncalibrated` 且 `probability = None`；
+- 对完全由共享来源或允许协作解释的配对，`Calibrator.calibrate(..., fully_explained=True)` 返回 `fully_explained`，无概率、无区间、无复制阳性风险带；
+- 风险带和阈值策略由 `core/` 拥有，模型侧不输出风险带；阈值只能在 `calibration`/`check` 上选择并冻结，绝不能在 `test` 上调整。
+
+`fit_calibrator` 的状态语义是：
+
+- `calibrated`：支持度与质量规则均满足，附概率、区间、支持计数和适用域；
+- `uncalibrated`：支持度不足、质量不达标、缺少适用域或 raw score 超出适用范围，不给数值概率；
+- `fully_explained`：共享来源/允许协作解释，不给复制阳性概率。
+
+当前合成 `model/artifacts/calibrator.json` 的支持度不足（manifest 中 `calibration_quality_status` 为 `insufficient_data`，supported strata 为空），所以合成 debug 中的数值校准概率通常不可用；这不代表真实校准已经满足门槛。
+
+### 8.4 评估指标、消融与限制
+
+评估器 `ModelEvaluator` 在冻结的单一 split 上评估，拒绝重复 `example_id`、跨 split 输入、缺失/冲突 companion metadata，不重新拟合、不调阈值。当前实现的 `EvaluationConfig` 默认值：
+
+- `bootstrap_resamples = 1000`
+- `bootstrap_seed = 42`
+- `confidence_level = 0.95`
+- `review_budget_k = 10`
+- `review_capacity = 10`
+- `fixed_precision = 0.90`
+- `min_group_size = 2`
+
+指标与语义：
+
+- `average_precision`：按不同分数阈值分组（不拆 tie）的 step-wise AP；
+- `pr_auc`：从 `(0,1)` 起算的梯形 PR-AUC；
+- `recall_at_k`、`precision_at_capacity`：在 `review_budget_k`/`review_capacity` 设置上的 top-K 召回与容量精确率；
+- `precision_at_k_per_assignment`、`recall_at_k_per_assignment`：按 assignment 分别计算再有定义分母的 assignment 上宏平均；
+- `recall_at_fixed_precision`：在固定 precision 目标下召回；目标契约要求阈值在 held-out calibration 上冻结并显式输入；当前实现有 `target_precision_available_on_calibration` 与 `precision_target` 状态（`met`、`target_unmet`、`unavailable_on_calibration`、`unavailable`）及 fallback 字段，但阈值显式输入仍属待对齐项；
+- `hard_negative_fpr`：按 companion metadata 的 `hard_negative_class` 计算负例 FPR；目标契约要求报告全部六个类别，某类缺失时记为 unavailable/gap 而不是 `0.0`；当前实现对当前出现的类别输出，需补充完整类别/gap 处理；
+- `calibration`：校准 artifact 状态、支持记录、适用域、质量、outcome 计数；
+- `evidence`：在有 gold/predicted spans 和 content resolver 时计算 span precision/recall/mean IoU、offset validity、hash validity、`offset_hash_validity` 和 top evidence 命中率；目标契约要求文件感知 span（含非空 `file_id`、`content_sha256`）和 canonical side 重映射；当前 `EvidenceSpan` 仍缺 `file_id`，这两项是对齐中工作，当前合成夹具没有提供 spans 时报告 `unavailable`；
+- `groups`：大组过合并/高误报率 `overmerge_false_high_risk_rate` 与整体 `false_high_risk_rate`，使用 `min_group_size` 与容量阈值；目标契约要求按 `component_id` 分组；
+- `coverage`：`exhaustive`、`candidate`、`unknown`；候选模式标记 `incomplete_coverage`，对照 exhaustive reference 报告 pair coverage recall，未评估配对绝不当低风险；
+- `synthetic_accounting`、`exclusions`：分别记录 synthetic 与 `uncertain` 排除计数；当前 evaluator 在 test split 排除 synthetic，`uncertain` 总是排除；
+- `ablations` 与 `ablation_matrix_missing`：注册 12 个族，`exact_hash_baseline`, `lexical_fuzzy_baseline`, `whole_document_pooling`, `chunked_shared_encoder`, `cohort_normalization`, `normalization_view_variants`, `chunk_size_overlap_variants`, `aggregation`, `common_source_handling`, `evaluation_mode`, `small_cohort_fallback`, `calibration`；每个族用 `<family>:<variant>` 名称，缺失族列入 `ablation_matrix_missing`，不能省略或静默补全；
+- `compute_cost`：评估样例数、bootstrap 重采样/指标评估次数、消融数量等；
+- bootstrap：按独立组重采样，默认 1000 次、seed 42、95% 区间；少于 5 个组或有效抽样不足时置信区间不可用并记录 draws；当前实现按 `source_group_id`，目标契约要求按 companion `component_id`；
+- 排除与不可用：`uncertain` 不进入正负指标分母；不能用 `0.0` 冒充不可用指标；无正例时 recall 为不可用；缺失/冲突 metadata、缺失 component、重复 ID、split-lock 违规和 resolver 错误都是类型化错误。
+
+当前 `report` 生成的是合成调试报告：`schema` 为 `homework-model.development-evaluation-report/1`，外层 `synthetic: true`，scope 是 synthetic development fixture only；它从 `--fixture`（默认 `model/fixtures/development.json`）重建内存模型并评估合成 `test` 划分，**不是正式独立评估，也不是 B 的 M4/M5 报告**。报告的指标可能因为合成样本不足而显示 `null`/`insufficient_data`、`coverage` 为 exhaustive、`evidence` 为 unavailable、`ablation_matrix_missing` 列出未提供的族；这些是诚实报告不可用，不是效果结论。
+
+## 9. 安全运行现有合成调试命令
+
+### 9.1 前提与路径规则
+
+- 命令从 `model/` 目录通过 `uv` 运行；要求 `model/.venv` 已经按 `model/uv.lock` 准备好（Python >=3.11，运行时依赖为空）。如果需要首次创建/同步环境，先按项目要求执行 `uv sync --locked`（会改动本地环境，应先确认）；已有环境时使用下方 `--no-sync`，避免执行时自动同步。不要为这些命令执行 `uv add` 或 `pip install`。
+- 默认路径相对 **model 项目根** 定位：fixture 默认 `model/fixtures/development.json`，artifacts 默认 `model/artifacts/`；`HOMEWORK_MODEL_ARTIFACT_DIR` 只影响默认 artifact 目录。显式传入的相对路径和 `--output` 相对当前工作目录；因此下方使用绝对 `$SCRATCH` 路径最安全。
+- `freeze` 会**写入**：重写 `--fixture` 指向的 JSON 的 `expected` 字段，并覆盖 `--artifacts` 目录中的 `encoder.json`、`scorer.json`、`calibrator.json`、`manifest.json`；目录不存在会创建。只要漏掉任一参数，就可能覆盖默认 `model/fixtures/development.json` 或 `model/artifacts/`。不要这样做。
+- `debug` 读取 fixture 和 artifacts，不写入；`verify-handoff` 只读取 artifacts；`report` 接受 `--output` 时写指定文件并同时打印 JSON，不指定则只打印。
+- 以上命令全部只适用于合成夹具；不要将真实数据、真实包或 `datasets/fixtures/m1-synthetic-v2/` 传给 `--fixture`。`debug._load_fixture` 要求 `schema == "homework-model.debug-fixture/1"` 且 `synthetic == true`，真实/non-synthetic fixture 会被拒绝。
+
+### 9.2 从仓库根目录执行的安全命令序列
+
+以下序列先把合成 fixture 复制到新的 `/tmp` 临时目录，再对副本同时明确传入 `--fixture` 和 `--artifacts`，避免覆盖仓库中的默认文件。`mktemp -d /tmp/homework-model-synthetic.XXXXXX` 显式使用 `/tmp` 模板；如果 `mktemp` 失败或未返回现有目录，序列立即停止，绝不继续执行 `cp` 或后续 `uv` 命令：
+
+```sh
+SCRATCH="$(mktemp -d /tmp/homework-model-synthetic.XXXXXX)" || exit 1
+if [ -z "$SCRATCH" ] || [ ! -d "$SCRATCH" ]; then
+  printf '%s\n' "mktemp failed; refusing to copy or update" >&2
+  exit 1
+fi
+cp model/fixtures/development.json "$SCRATCH/development.json" || exit 1
+
+(
+  set -eu
+  cd model || exit 1
+  uv run --locked --no-sync python -m homework_model freeze \
+    --fixture "$SCRATCH/development.json" \
+    --artifacts "$SCRATCH/artifacts"
+
+  uv run --locked --no-sync python -m homework_model debug \
+    --fixture "$SCRATCH/development.json" \
+    --artifacts "$SCRATCH/artifacts"
+
+  uv run --locked --no-sync python -m homework_model verify-handoff \
+    --artifacts "$SCRATCH/artifacts"
+
+  uv run --locked --no-sync python -m homework_model report \
+    --fixture "$SCRATCH/development.json" \
+    --artifacts "$SCRATCH/artifacts" \
+    --output "$SCRATCH/report.json"
+) || exit 1
 ```
 
-一次更新后：`b = 0.05`，`w = (0.025, 0.01, 0.04, 0, 0)`。此时线性分数变为 `z = 0.05 + 0.025*0.5 + 0.01*0.2 + 0.04*0.8 = 0.0965`，`p` 从 0.5 上升到约 0.524。这只是沿着该单样本梯度方向的一次更新；全批训练中某个样本的分数是否真的上升或下降，还取决于同批其他样本的梯度与 L2 项。如果把同一条样本的 `y` 改为 0，该样本的梯度方向相反，会倾向于使 `p` 下降，这正是 hard negative 能校正“仅靠相似度”倾向的直觉来源。
+检查完成后可手动查看 `$SCRATCH` 下的文件；其中只有合成夹具副本、合成产物和 report。需要清理时先确认 `$SCRATCH` 的临时路径，再删除该临时目录，不要对仓库路径执行递归删除。
 
-训练结束后只冻结 `w` 与 `b` 为 scorer artifact；scorer 输出线性 raw score，不输出概率。评分满足顺序无关：传入特征的顺序不影响结果。重命名文件、打乱提交顺序或移除时间戳也不会改变分数。
+### 9.3 各命令语义与当前边界
 
-## 校准：细节、支持度与阈值冻结
+**`freeze`**（实际合成 trainer 入口；没有 `train` 子命令）：
 
-raw score 不是概率，不同特征尺度或 cohort 下的分数也不能直接当成风险百分比。校准只使用独立的 `calibration` 划分，并进一步分为 `fit` 与 `check` 两个不共享独立组的分区。
+- 读取 `--fixture`，校验 fixture schema 和 `synthetic == true`；
+- 从 fixture 的 submissions/examples/metadata 重建 encoder、在 `train` 划分上拟合 scorer、在 `calibration` 划分上拟合/检查校准器；
+- 重写 `--fixture` 文件中的 `expected` 检查值，并写出 `encoder.json`、`scorer.json`、`calibrator.json`、`manifest.json` 到 `--artifacts`；
+- 当前 debug 训练配置是 `learning_rate=2.0`、`iterations=900`、`l2=0.001`（不同于 `TrainingConfig` 默认值）；`debug` 路径没有传入 synthetic 排除 map，也没有使用 `component_id`；这是合成结构调试路径，不是真实训练流程；
+- `manifest.json` 记录 artifact ID/SHA-256、fixture/scope、evaluator 版本、tolerances、seeds、`uv.lock`/protocol 摘要、ablation 注册表、evaluation config、calibration 质量状态等；生成 manifest 后会打印它。
 
-### 步骤 1：排除不可用样本并核对分区
+**`debug`**：
 
-校准输入必须是 `calibration` 样本；`uncertain` 与 synthetic 被排除。每条参与校准的样本必须通过 companion metadata 提供 `calibration_part`，取值为 `fit` 或 `check`；缺少分区或分区无效会报错。校准 `fit` 必须同时包含正负两类，否则无法拟合。
+- 读取 `--fixture` 和 `--artifacts`，校验冻结产物哈希/ID 与从 fixture 重建的结果一致，并比对 fixture 的 `expected`；
+- 检查项覆盖 artifact 哈希与 manifest/expected 一致性、encoder 余弦期望、raw score 期望、校准概率期望、类型化错误码、合成 test 评估摘要、完全解释配对无概率、encoder 顺序与对称性（当前实现共 9 类检查）；
+- 输出 JSON，全部通过时 `ok` 为真且退出码 `0`，否则非零；它验证的是合成夹具上的实现一致性，不验证真实数据泛化或正式评估。
 
-### 步骤 2：只在 fit 上拟合 Platt scaling
+**`verify-handoff`**：
 
-Platt 校准的公式是：
+- 只读取 `--artifacts`（不读取 fixture 或数据包）；
+- 校验 `manifest.json` schema、加载并核对 encoder/scorer/calibrator 的 ID 与 SHA-256、evaluator 版本、tolerance 必需项、`uv.lock` 摘要、evaluation protocol 摘要、ablation family 注册表、seeds、evaluation configuration 及必需 provenance 字段；
+- 通过时输出 `{"ok": true, ...}` 并退出 `0`；`ModelError` 时输出带 `code`/`message` 的错误 JSON 并退出 `1`。它不验证正式数据包、不检查 gold spans 或 split proof。
 
-```text
-p = 1 / (1 + exp(-(slope * raw_score + intercept)))
-```
+**`report`**：
 
-`slope` 与 `intercept` 只由 `fit` 分区的样本和标签拟合，通常使用标准化后的确定性 logistic 拟合；`check` 分区不参与参数拟合。拟合过程不需要也不允许使用 `test` 样本。
+- 接受 `--fixture`、`--artifacts`、`--output`；**当前实现接受 `--artifacts` 但 `run_report` 忽略它**，而是在内存中从 `--fixture` 重建模型产物；
+- 只在 fixture 的合成 `test` 划分上运行评估，输出外层 schema `homework-model.development-evaluation-report/1`、`synthetic: true` 和 scope 说明；不写回 package/test 数据，也不是正式独立评估报告；
+- 不指定 `--output` 时只打印 JSON；指定时写入指定文件并同时打印。不要将 `--output` 指向现有重要文件。
 
-### 步骤 3：在 check 上检查校准质量
+**其他实际子命令（同样不是真实数据工具）**：
 
-`check` 完全留出，用来计算并报告：
+- `compare --fixture <fixture> --artifacts <dir> [--output <file>]`：只在合成 `train` 划分比较候选 encoder/基线；输出合成结构证据，不读取 calibration/test，不构成真实模型选择。
+- `smoke --package <pilot-package-dir> --grants <grants-json> [--artifacts <dir>]`：只做结构编码 smoke/inference，验证 chunk ID/顺序、有限 f32、维度、provenance、延迟和内存；不运行 scorer/evaluator、不训练、不评估、不输出效果指标。当前实现仍要求旧式 `--grants`、authorization/expiry 字段；这不属于新 `DatasetScope` 包规范，仓库没有提供可直接使用的真实 pilot 包或 grants，遇到缺少真实合法输入时应停止，不要伪造 grants。
+- 实际 CLI 没有 `annotate`、`import`、`validate`、`train`、`evaluate`、`package` 或 `handoff` 子命令。
 
-- Brier score：`(1/M) * Σ_i (p_i - y_i)^2`；
-- log loss：`-(1/M) * Σ_i [ y_i * ln(p_i) + (1 - y_i) * ln(1 - p_i) ]`；
-- 带 10 个等宽分箱与每箱计数的 ECE：`Σ_b (n_b / M) * |箱内平均预测 - 箱内实际正例率|`；
-- 区间覆盖率：真实标签落在预测区间内的比例；
-- 与常数 base-rate predictor 的 Brier 和 log loss 对比。
+### 9.4 真实数据上的停止条件
 
-每个支持分层（模态、语言、长度档、cohort 规模档、作业族）必须在 `fit` 和 `check` 两侧各自满足：至少 20 个正例、20 个负例、5 个独立组；并且 `check` 上的 Brier 或 log loss 高于常数 base-rate predictor（超过容差）时，该分层不获得数值校准资格。未满足条件的分层只输出序数的 `uncalibrated` 状态，不给数值概率。这个门槛防止在样本太少或校准效果不如“永远报基准正例率”时伪装出精确概率。
+遇到以下任一需求，必须停止合成命令链，不要发明命令或把合成结果包装成真实结果：
 
-### 步骤 4：概率区间、适用域与完全解释
+- 需要导入真实作业、人工标注/冲突解决、原始字节 span 管理、正式包构建/独立验证、近重复检测、`component_id`、split proof 或 `development_subset` 生成：仓库没有完整真实数据工具链，等待 B 交付真实包和独立 validator。
+- 需要把 `m1-synthetic-v2` 或真实包交给 `debug`/`freeze`/`report`：它们要求 `homework-model.debug-fixture/1` 且 `synthetic=true`，会拒绝非合成的 fixture/格式不匹配的输入；不要绕过检查。
+- 需要用当前 `smoke` 验证正式裁剪包：它仍要求旧式 grants/expiry，且只做编码结构检查，不是正式包 validator；缺少合法的旧式 pilot 输入时停止。
+- 需要真实训练、真实校准、显式冻结阈值、文件感知 span 评估、连接分量 bootstrap、真实 M3 冻结或 M4/M5/M6 报告：这些依赖真实包、代码对齐和 B 的独立评估，当前不可用；合成 `report` 不能替代。
+- 需要把模型输出当作抄袭证据或处分依据：始终停止；**相似度不能证明抄袭**，只交授权人工审查证据。
 
-校准后的概率区间用 `p ± 1.96 * sqrt(p * (1 - p) / n)` 计算并截断到 `[0, 1]`，其中 `n` 是该分层的支持样本数；它表达的是校准估计的不确定性，不是“抄袭概率”或法律结论。
+## 10. 从原始文件到独立评估的顺序清单
 
-每个受支持分层还记录适用域：拟合时观测到的 `raw_score` 最小值与最大值。调用时如果 `raw_score` 落在适用域之外，或缺少受支持的分层记录，输出 `uncalibrated`，而不是外推概率。对于完全由共享来源或允许协作解释的配对，校准器直接返回 `fully_explained`，不分配复制阳性的概率或风险带。
-
-### 步骤 5：冻结阈值
-
-面向 90% precision 的阈值只在 `calibration`/`check` 上选取并冻结，绝不在 `test` 上调整。阈值策略、校准 artifact、适用域和支持度记录都有版本与哈希；修改拟合数据、校准参数、支持度定义或阈值策略都会产生新的 artifact 版本，并使旧效果声明失效。
-
-## 独立测试评估：指标、消融与限制
-
-`test` 在锁定后只能用于最终评估，不得参与拟合、校准、模型选择、消融选择或阈值调整。评估由独立流程在冻结输出上执行：先核对数据包、模型 artifact、编码器、tokenizer、归一化/分块版本、scorer、校准、阈值策略、evaluator、配置、种子与环境摘要，再读取 `test` 并报告结果；不在 `test` 上调整任何参数。
-
-评估报告包含：
-
-- 配对排序指标：AP/PR-AUC、每个 assignment 的 top-10 precision/recall、90% precision 下的 recall；同分时以稳定的规范配对 ID 排序，PR 曲线按同分阈值整组处理，不拆分并列；某个 assignment 的合格配对数少于 10 时使用全部合格配对并报告分母；没有合格正例时 recall 标为不可用；
-- 校准质量：Brier、log loss、带分箱计数的 ECE、区间覆盖率；
-- 每个 hard-negative 类别的 FPR，以及共享来源与获准协作的误报行为；
-- 候选模式相对穷尽配对的覆盖与召回、漏掉的正例；
-- 证据 span 相对人工 gold spans 的 precision/recall/IoU，以及 100% offset/hash 有效性；
-- 群组误合并与群体误高风险、计算成本；
-- 按模态、语言、长度、cohort 规模与群体规模的切片结果。
-
-指标的置信区间按独立组做 95% cluster bootstrap（默认 1000 次、seed 42）；独立组不足时置信区间标为不可用，这不等于相应指标值本身不可用，也不得伪造区间。`uncertain` 与 synthetic 单独列出；synthetic 不能作为有效性证据；`uncertain` 不进入正负指标分母。评估还必须包含规定的消融对比：精确哈希基线、词法/模糊基线、整篇 pooling 与 chunked encoder、cohort 归一化开关、归一化视图变体、chunk 大小与重叠变体、top-1 与覆盖/top-k 聚合、共享来源处理开关、candidate 与 exhaustive 模式、小 cohort 回退，以及校准开关。
-
-必须同时看到的限制包括：
-
-- **候选模式覆盖不完整**：被跳过的配对不是“低风险”，只是没有被评估；要了解召回与盲区必须对照穷尽结果。
-- **小 cohort 信息不足**：独立 peer 少于 10 个时，稳健 cohort 异常度不可用，应明确标记 `missingness_flag = 1` 或使用未校准的序数结果。
-- **未校准领域不是概率**：不满足分层支持度或落在适用域之外的样本只提供序数信息，不能显示为校准后的概率。
-- **高相似度不等于抄袭**：共享模板、公共库、获准协作、引用材料、往年复用和生成代码都可能产生高相似度；证据 span 仍需人工核对原始字节。
-- **评估范围有限**：结果只在所用数据、标签定义、切分策略与校准适用域覆盖的范围内成立；模型不会触发自动处分，人工审查与申诉始终保留。
-
-## 基线实现与实验候选
-
-当前可离线运行的基线由确定性 hashed n-gram 共享编码器、固定五特征提取、带 L2 的 logistic scorer、Platt 校准器和冻结评估器组成。它不依赖外部服务或网络；相关 encoder、scorer 和 calibration artifacts 带版本与哈希，公开评分接口只返回裸 `float`，其版本与哈希由对应 artifact 与调用上下文提供。
-
-`Qwen3-Embedding-0.6B` 及其可选 LoRA 是隔离的实验候选，不是部署依赖；base encoder、LoRA 与更简单的精确哈希/词法基线必须在同一 split、同一 manifest 与同一标签规则下比较，LoRA 只能使用训练/开发划分并记录数据版本、adapter 与超参数。替换或移除实验 adapter 不应破坏系统一致性；如果某个 adapter 被采用，它必须作为带标识与哈希的共享编码器版本的一部分，对所有内容一视同仁。无论采用哪种编码器或实验配置，以下边界不变：**相似度不能证明抄袭**，所有结论都由授权人工审查者在证据与限制范围内作出。
-
-## 从标注到冻结：端到端操作顺序
-
-把上面的环节串起来，完整流程是：
-
-1. 确认同一作业与 cohort 的数据范围；保存原始 UTF-8 文件字节，计算整份文件 SHA-256，不截断、不改写原始内容。
-2. 用不透明提交标识与文件标识组织提交，记录媒体类型与文件哈希；不包含直接身份或受保护属性。
-3. 只依赖内容做近重复检测，准备泄漏图所需的共享提交、作者、复制簇、近重复簇、模板与内容哈希关系。
-4. 由人工逐对裁决：确定五个标签之一，必要时记录六个 hard-negative 类别之一，写明裁决人、日期、定义版本与理由，对支持结论的片段计算原始字节区间并写入 `supporting_spans`；冲突标签重新裁决，`uncertain` 单独保留。
-5. 分别整理 `manifest.json`、原始文件、`annotations.json`、受限 companion metadata、六字段 exchange、split proof 与 SHA-256 摘要清单；标签不得由相似度或模型分数自动生成。
-6. 建立泄漏图，把连通分量作为不可拆分单元；按记录的策略版本与种子在分量层面分配 70/15/15，应用 synthetic 只进 `train`、时间或 offering 留出进 `test` 等强制约束，并把校准分量再分成互不共享组的 50/50 `fit`/`check`。
-7. 验证零跨 split 泄漏单元、零跨 split 近重复边、synthetic 只在 `train`、校准 `fit`/`check` 不交叠；任何约束不可满足时失败，不输出部分切分；在拟合之前锁定 `test` 与 split proof。
-8. 从不可变原始内容提取特征：按 256/64 分块、使用同一共享编码器 artifact、生成有限的 `f32` 向量，计算五个固定对称特征，并验证交换左右侧与移除标识信息后结果不变；特征中不出现标签、裁决、文件名、时间、顺序或身份。
-9. 只用 `train` 划分拟合 logistic 打分器：正例 `y = 1`，确定负例 `y = 0`，排除 `uncertain` 与 synthetic；按 `example_id` 排序执行全批更新，冻结权重与偏置为 raw scorer。
-10. 只用 `calibration` 的 `fit` 分区拟合 Platt 参数；在留出的 `check` 分区检查 Brier、log loss、ECE、区间覆盖率与分层支持度，记录适用域和不支持分层；完全共享来源或允许协作的配对返回 `fully_explained`；只在 `calibration`/`check` 上冻结 90% precision 阈值。
-11. 冻结共享编码器、scorer、校准、特征栈、evaluator、阈值策略、消融配置、种子与环境摘要，记录每个 artifact 的标识与哈希。
-12. 在 `test` 锁定后执行独立测试评估，报告主要指标、硬负例 FPR、覆盖、证据定位、群组误报、切片、cluster-bootstrap 区间与限制；不在 `test` 上调整任何参数。
-
-## 动手训练：从虚构代码对到线性打分器
-
-这一节把前文的标注、特征和训练数学串成一个可执行脚本。共享编码器、分块规则、五个固定特征、标签定义和划分契约都不通过拟合改变；训练只从 `train` 样本估计五个权重和一个偏置。脚本只调用公开的 `homework_model` API，不校准、不评估、不写产物。
-
-### 准备脚本
-
-先把前文“手工定位字节区间与计算哈希”一节中的完整 Python 代码块放在脚本最前面：它已经定义了精确的 `S1` 与 `S2` 字符串。再把下面的 Python 代码块直接追加在同一个文件后面，不要重新定义 `S1`/`S2`。在仓库的 `model/` 目录执行 `uv sync --locked` 准备 `model/.venv`（按锁文件同步，运行时依赖为空，不新增包），把整个文件保存为例如 `/tmp/train_walkthrough.py`，仍在 `model/` 下执行 `uv run --locked python /tmp/train_walkthrough.py`。项目没有训练 CLI；不要为这个练习执行 `uv add` 或 `pip install`。
-
-### 完整脚本
-
-```python
-from pathlib import Path
-
-from homework_model import (
-    FEATURE_NAMES,
-    DatasetExample,
-    Label,
-    LinearTrainer,
-    MediaType,
-    Split,
-    TrainingConfig,
-    extract_pair_features,
-    load_encoder,
-)
-
-# 第一项复用前文代码块中已经定义的 S1、S2；其余项使用短字面量。
-PAIR_DATA = (
-    (
-        "ex-fic-s1s2", "sub-fic-s1", "sub-fic-s2", S1, S2,
-        Label.COPYING_POSITIVE, Split.TRAIN, "grp-fic-1",
-    ),
-    (
-        "ex-fic-s4s5", "sub-fic-s4", "sub-fic-s5",
-        "def common(x):\n    return x + 1\n\ndef total(xs):\n    return sum(common(x) for x in xs)\n",
-        "def common(x):\n    return x + 1\n\ndef count(xs):\n    return len(xs)\n",
-        Label.SHARED_SOURCE_NEGATIVE, Split.TRAIN, "grp-fic-2",
-    ),
-    (
-        "ex-fic-s6s7", "sub-fic-s6", "sub-fic-s7",
-        "def parse(rows):\n    return [float(row) for row in rows if row.strip()]\n",
-        "def parse(rows):\n    return [float(row) for row in rows if row.strip()]\n",
-        Label.PERMITTED_COLLABORATION_NEGATIVE, Split.TRAIN, "grp-fic-3",
-    ),
-    (
-        "ex-fic-s8s9", "sub-fic-s8", "sub-fic-s9",
-        "def normalize(name):\n    return ' '.join(name.split())\n",
-        "def rolling(xs, width):\n    return [sum(xs[i:i + width]) / width for i in range(len(xs) - width + 1)]\n",
-        Label.UNRELATED_NEGATIVE, Split.TRAIN, "grp-fic-4",
-    ),
-)
-
-TARGET_BY_LABEL = {
-    Label.COPYING_POSITIVE: 1.0,
-    Label.SHARED_SOURCE_NEGATIVE: 0.0,
-    Label.PERMITTED_COLLABORATION_NEGATIVE: 0.0,
-    Label.UNRELATED_NEGATIVE: 0.0,
-}
-
-EXAMPLES = []
-TEXTS = {}
-for eid, left_id, right_id, left, right, label, split, group in PAIR_DATA:
-    EXAMPLES.append(
-        DatasetExample(
-            example_id=eid, left_id=left_id, right_id=right_id,
-            label=label, split=split, source_group_id=group,
-        )
-    )
-    TEXTS[eid] = (left, right)
-    print(f"{eid}: {left_id} vs {right_id} label={label.value} "
-          f"split={split.value} group={group} target={TARGET_BY_LABEL[label]:.1f}")
-
-encoder = load_encoder(Path("artifacts/encoder.json"))
-print("encoder:", encoder.artifact_id, encoder.artifact_sha256)
-
-features_by_example = {}
-for eid, (left, right) in TEXTS.items():
-    features = extract_pair_features(
-        encoder, left, right, media_type=MediaType.CODE
-    )
-    assert set(features) == set(FEATURE_NAMES)
-    assert features["missingness_flag"] == 1.0
-    assert features["robust_cohort_anomaly"] == 0.0
-    features_by_example[eid] = features
-    print(eid, {name: round(value, 4) for name, value in features.items()})
-
-config = TrainingConfig(learning_rate=1.0, iterations=600, l2=0.001)
-scorer = LinearTrainer(features_by_example, config=config).train(EXAMPLES)
-print("scorer:", scorer.artifact_id, scorer.artifact_sha256)
-for name, weight in zip(scorer.artifact.features, scorer.artifact.weights, strict=True):
-    print(f"{name:24s} weight={weight:+.6f}")
-print(f"bias={scorer.artifact.bias:+.6f}")
-
-raw_score = scorer.score(features_by_example["ex-fic-s1s2"])
-print(f"ex-fic-s1s2 raw_score={raw_score:+.6f}")
-
-lr = extract_pair_features(encoder, S1, S2, media_type=MediaType.CODE)
-rl = extract_pair_features(encoder, S2, S1, media_type=MediaType.CODE)
-reordered = {name: lr[name] for name in reversed(FEATURE_NAMES)}
-assert lr == rl
-assert scorer.score(lr) == scorer.score(rl)
-assert scorer.score(lr) == scorer.score(reordered)
-reversed_scorer = LinearTrainer(features_by_example, config=config).train(list(reversed(EXAMPLES)))
-assert scorer.artifact_sha256 == reversed_scorer.artifact_sha256
-print("order symmetry: ok")
-
-for ex in sorted(EXAMPLES, key=lambda item: item.example_id):
-    score = scorer.score(features_by_example[ex.example_id])
-    print(f"{ex.example_id} target={TARGET_BY_LABEL[ex.label]:.1f} raw_score={score:+.6f}")
-```
-
-### 输出解读与泛化边界
-
-- `PAIR_DATA` 第一项复用前面代码块定义的精确 `S1`、`S2` 和 `ex-fic-s1s2` 六字段样本；其余三项只用短字面量表示共享来源负例、允许协作负例和无关负例。`TARGET_BY_LABEL` 只映射四个确定标签；`uncertain` 没有映射，真实数据中需在训练前排除，`LinearTrainer.train` 也会拒绝它和非 `train` 样本。`synthetic` 同样由上游排除。
-- `load_encoder(Path("artifacts/encoder.json"))` 读取固定共享编码器；`extract_pair_features` 只接收左右文本和 `media_type`，不接收 ID、文件名、标签或 metadata。这里故意不传 `cohort_reference`：没有 peer 基线时，所有样本的 `missingness_flag` 都应为 `1.0`，`robust_cohort_anomaly` 的 `0.0` 只是不可用时的占位值，不能当作真实异常度。真实 cohort 需提供排除当前配对两侧提交后的至少 10 个独立 peer 相似度；本节没有编造这些输入。
-- `LinearTrainer(...).train(EXAMPLES)` 实际执行全批逻辑回归（`learning_rate=1.0`、`iterations=600`、`l2=0.001`），返回内存中的 `LinearScorer`。打印的权重、偏置和 `raw_score` 是这 4 条虚构样本在当前输入下的真实结果，不是概率或校准结果；`round(..., 4)` 与 `:.6f` 只影响显示，内存中保留完整浮点精度。
-- 后面的 `assert` 检查三种顺序契约：交换 S1/S2 后五特征与 raw score 相等；反转特征字典插入顺序后 raw score 相等；反转训练样本列表后 artifact 哈希相等。若断言失败，应先检查输入是否被改动或公开 API 的确定性契约是否被破坏。
-- 最后的行表全是 `train` 样本的 in-sample 分数。这里没有独立 `calibration`/`test`、没有按 `source_group_id` 隔离、没有评估指标、阈值或风险带；4 条虚构样本上的排序不能说明泛化。泛化判断必须在独立、按组隔离且有人工裁决的真实数据上，通过校准与锁定评估得出。
-- 训练只估计五个权重和一个偏置；共享编码器、分块、前文已定义的五个固定特征、标签和划分契约都不变。不要把这里的内存 `scorer` 或打印出的权重当作正式模型或写入 `artifacts/`；也不要拿本节结果替代正式评估。
+1. 确认 `DatasetScope` 授权、同作业/cohort 范围和作业政策上下文；记录任何跨 cohort 授权。
+2. 将原始 UTF-8 文件字节保存到 `datasets/raw/`，只读保存身份映射于 `datasets/private/identity/`，分配不透明 ID。
+3. 逐文件计算并核对 `byte_length` 与整文件 SHA-256；不修改换行、空白、BOM 或编码。
+4. 选择候选配对/组上下文，覆盖正例、硬负例、无关负例和不确定样例；交换左右不产生重复配对。
+5. 人工阅读原文和政策，按精确标签本体和六个 hard-negative 类别裁决；不使用分数创建或升级标签。
+6. 在左右两侧分别标记任意原始字节区间 `[start_byte, end_byte)`；枚举重复出现，按 UTF-8 累计非 ASCII 字节偏移，核对整文件哈希和切片可解码性。
+7. 写明 adjudicator、实际日期、定义版本和具体理由；用 `uncertain` 保留证据不足；以 `conflict_resolutions` 记录冲突解决并保留旧版本。
+8. 以 canonical JSON v1 组织七个根文件与原始内容；按 `grouped-split/1`、`homework-datasets/near-duplicate/v1` 和 `component_id` 建立泄漏图、分配 split 与 calibration fit/check。
+9. 写出 split proof 和 `digests.json`（包括 `package_sha256` preimage），独立验证 schema、路径、UTF-8、哈希、限制、span、metadata、冲突、泄漏、零跨 split、synthetic-train-only 和 exact file set。
+10. 冻结 `test`，生成只含 `train`/`calibration` 的 `development_subset` 交给模型开发；B 保留完整包与 test。
+11. 模型方在允许划分上拟合 scorer、在 `calibration/fit` 上拟合 Platt、在 `fit`/`check` 上检查支持度和质量，冻结全部 artifacts/版本/哈希、阈值策略和 evaluator；不在 `test` 上拟合、选模或调阈值。
+12. 冻结后由 B 独立评估 test，生成版本化 M4 草稿与 M5 最终报告，M6 从记录版本、哈希、配置和种子复现；任何更改都产生新版本，所有结论只引用记录证据并保留“相似度不能证明抄袭”的边界。
