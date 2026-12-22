@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::validation::{is_sha256_hex, validate_ingested};
 use crate::{
-    DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, HeldOutUnitKind,
-    IngestedDataset, LabeledExample, LeakageSafeSplitter, LeakageUnitKind, Split, SplitExample,
-    SplitPolicy, SplitProof,
+    DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, HardNegativeClass,
+    HeldOutUnitKind, IngestedDataset, LabeledExample, LeakageSafeSplitter, LeakageUnitKind, Split,
+    SplitExample, SplitPolicy, SplitProof,
 };
 
 /// Calibration partition recorded outside the six-field exchange.
@@ -68,6 +68,30 @@ impl GroupedSplitPlan {
         proof.target_example_counts = self.target_example_counts.clone();
         proof.group_count_deviations = self.group_count_deviations.clone();
         proof.forced_constraints = self.forced_constraints;
+        let mut counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> = HardNegativeClass::ALL
+            .into_iter()
+            .map(|class| {
+                (
+                    class,
+                    BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]),
+                )
+            })
+            .collect();
+        for row in &self.result.exchange.examples {
+            if let Some(class) = self
+                .result
+                .metadata
+                .get(&row.example_id)
+                .and_then(|metadata| metadata.hard_negative_class)
+            {
+                *counts
+                    .get_mut(&class)
+                    .expect("all classes initialized")
+                    .get_mut(&row.split)
+                    .expect("all splits initialized") += 1;
+            }
+        }
+        proof.hard_negative_class_counts = counts;
         proof.held_out_unit_kind = self.held_out_unit_kind;
         proof.calibration_fit_component_ids = self.calibration_fit_component_ids.clone();
         proof.calibration_check_component_ids = self.calibration_check_component_ids.clone();

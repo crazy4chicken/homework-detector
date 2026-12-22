@@ -13,7 +13,7 @@ use crate::sha256::sha256_hex;
 use crate::{
     Adjudication, CalibrationPart, ContentManifest, DatasetScope, DatasetSplitExchange,
     EvaluationBundle, ExampleMetadata, ExampleStratum, ForcedConstraints, HardNegativeClass,
-    HeldOutUnitKind, LeakageUnitKind, Side, SplitProof,
+    HeldOutUnitKind, LeakageUnitKind, Side, Split, SplitProof,
 };
 
 /// SHA-256 digests recorded in `SplitProof`.
@@ -363,6 +363,33 @@ fn split_proof_json(proof: &SplitProof) -> String {
     split_i64_map_json(&mut output, &proof.group_count_deviations);
     output.push_str(",\"forced_constraints\":");
     output.push_str(&forced_constraints_json(&proof.forced_constraints));
+    output.push_str(",\"hard_negative_class_counts\":{");
+    for (class_index, class) in HardNegativeClass::ALL.iter().enumerate() {
+        if class_index > 0 {
+            output.push(',');
+        }
+        push_json_string(&mut output, hard_negative_name(*class));
+        output.push_str(":{");
+        for (split_index, split) in [Split::Train, Split::Calibration, Split::Test]
+            .iter()
+            .enumerate()
+        {
+            if split_index > 0 {
+                output.push(',');
+            }
+            push_json_string(&mut output, split.as_str());
+            output.push(':');
+            let count = proof
+                .hard_negative_class_counts
+                .get(class)
+                .and_then(|counts| counts.get(split))
+                .copied()
+                .unwrap_or(0);
+            output.push_str(&count.to_string());
+        }
+        output.push('}');
+    }
+    output.push('}');
     output.push_str(",\"calibration_fit_component_ids\":");
     output.push_str(&string_array_json(&proof.calibration_fit_component_ids));
     output.push_str(",\"calibration_check_component_ids\":");

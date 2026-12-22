@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::validation::{is_sha256_hex, require_present, validate_adjudication, validate_scope};
 use crate::{
     Adjudication, CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange,
-    ExampleMetadata, ForcedConstraints, LeakageUnit, Side, Split,
+    ExampleMetadata, ForcedConstraints, HardNegativeClass, LeakageUnit, Side, Split,
 };
 
 /// Per-example slice tags carried beside the exchange, keyed by `example_id`.
@@ -100,6 +100,7 @@ pub struct SplitProof {
     pub target_example_counts: BTreeMap<Split, u64>,
     pub group_count_deviations: BTreeMap<Split, i64>,
     pub forced_constraints: ForcedConstraints,
+    pub hard_negative_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>>,
     pub calibration_fit_component_ids: Vec<String>,
     pub calibration_check_component_ids: Vec<String>,
     pub calibration_fit_group_count: u64,
@@ -127,6 +128,21 @@ impl SplitProof {
         require_present(&self.seed, "missing_seed")?;
         require_present(&self.ontology_version, "missing_ontology_version")?;
         require_present(&self.immutable_version, "missing_immutable_version")?;
+        for class in HardNegativeClass::ALL {
+            let counts =
+                self.hard_negative_class_counts
+                    .get(&class)
+                    .ok_or(DatasetError::InvalidInput(
+                        "missing_hard_negative_class_counts",
+                    ))?;
+            for split in [Split::Train, Split::Calibration, Split::Test] {
+                if !counts.contains_key(&split) {
+                    return Err(DatasetError::InvalidInput(
+                        "missing_hard_negative_split_count",
+                    ));
+                }
+            }
+        }
 
         if !is_sha256_hex(&self.exchange_sha256) {
             return Err(DatasetError::InvalidInput("invalid_exchange_sha256"));
@@ -428,6 +444,38 @@ impl EvaluationBundle {
             if expected != actual_counts[&split] {
                 return Err(DatasetError::InvalidInput("split_proof_count_mismatch"));
             }
+        }
+        let mut expected_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
+            HardNegativeClass::ALL
+                .into_iter()
+                .map(|class| {
+                    (
+                        class,
+                        BTreeMap::from([
+                            (Split::Train, 0),
+                            (Split::Calibration, 0),
+                            (Split::Test, 0),
+                        ]),
+                    )
+                })
+                .collect();
+        for row in &self.exchange.examples {
+            if let Some(class) = self
+                .metadata
+                .get(&row.example_id)
+                .and_then(|metadata| metadata.hard_negative_class)
+            {
+                *expected_class_counts
+                    .get_mut(&class)
+                    .expect("all classes initialized")
+                    .get_mut(&row.split)
+                    .expect("all splits initialized") += 1;
+            }
+        }
+        if self.split_proof.hard_negative_class_counts != expected_class_counts {
+            return Err(DatasetError::InvalidInput(
+                "hard_negative_class_count_mismatch",
+            ));
         }
         let calibration_group_total = self
             .split_proof

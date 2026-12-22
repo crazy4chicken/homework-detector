@@ -199,6 +199,20 @@ fn valid_bundle() -> EvaluationBundle {
                 (Split::Test, 1),
             ]),
             forced_constraints: ForcedConstraints::default(),
+            hard_negative_class_counts: HardNegativeClass::ALL
+                .into_iter()
+                .map(|class| {
+                    let mut counts = BTreeMap::from([
+                        (Split::Train, 0),
+                        (Split::Calibration, 0),
+                        (Split::Test, 0),
+                    ]);
+                    if class == HardNegativeClass::StarterFileOrTemplate {
+                        counts.insert(Split::Calibration, 1);
+                    }
+                    (class, counts)
+                })
+                .collect(),
             calibration_fit_component_ids: vec!["bundle-group-2".to_owned()],
             calibration_check_component_ids: Vec::new(),
             calibration_fit_group_count: 1,
@@ -239,6 +253,17 @@ fn valid_bundle_passes_relational_validation() {
     let bundle_hash = bundle.compute_bundle_sha256();
     assert_eq!(bundle_hash.len(), 64);
     assert!(bundle_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let mut wrong_counts = valid_bundle();
+    wrong_counts
+        .split_proof
+        .hard_negative_class_counts
+        .get_mut(&HardNegativeClass::StarterFileOrTemplate)
+        .unwrap()
+        .insert(Split::Calibration, 0);
+    assert_invalid(
+        &wrong_counts,
+        DatasetError::InvalidInput("hard_negative_class_count_mismatch"),
+    );
 }
 
 #[test]
@@ -1244,7 +1269,7 @@ fn split_proof_hashes_detect_changes_to_each_artifact() {
         .metadata
         .get_mut("bundle-ex-1")
         .unwrap()
-        .hard_negative_class = Some(HardNegativeClass::GeneratedCode);
+        .synthetic = false;
     assert_eq!(changed_metadata.validate(), Ok(()));
     assert_eq!(
         changed_metadata.verify_split_proof_hashes(),

@@ -86,6 +86,28 @@ pub enum HardNegativeClass {
     GeneratedCode,
 }
 
+impl HardNegativeClass {
+    pub const ALL: [Self; 6] = [
+        Self::StarterFileOrTemplate,
+        Self::CommonLibraryOrBoilerplate,
+        Self::CitedOrLicensedMaterial,
+        Self::PermittedGroupWork,
+        Self::PriorYearAuthorizedReuse,
+        Self::GeneratedCode,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StarterFileOrTemplate => "StarterFileOrTemplate",
+            Self::CommonLibraryOrBoilerplate => "CommonLibraryOrBoilerplate",
+            Self::CitedOrLicensedMaterial => "CitedOrLicensedMaterial",
+            Self::PermittedGroupWork => "PermittedGroupWork",
+            Self::PriorYearAuthorizedReuse => "PriorYearAuthorizedReuse",
+            Self::GeneratedCode => "GeneratedCode",
+        }
+    }
+}
+
 /// Independent leakage unit that must not cross dataset splits (REQ-030).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LeakageUnitKind {
