@@ -23,7 +23,7 @@ from .dataset import (
     HardNegativeClass,
     Label,
 )
-from .errors import EvaluationError
+from .errors import EvaluationError, FeatureError
 from .scoring import LinearScorer
 
 __all__ = [
@@ -135,12 +135,23 @@ class EvidenceSpan:
     start: int
     end: int
     content_hash: str | None = None
+    file_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.side not in ("left", "right"):
             raise EvaluationError("evidence span side must be left or right", code="invalid_evidence_side")
         if self.start < 0 or self.end <= self.start:
             raise EvaluationError("evidence span offsets must satisfy 0 <= start < end", code="invalid_evidence_offsets")
+
+
+@dataclass(frozen=True, slots=True)
+class FileContentReference:
+    """File-aware authorization reference passed to the content resolver."""
+
+    example_id: str
+    side: str
+    file_id: str
+    content_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +197,7 @@ class EvaluationContext:
     gold_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
     predicted_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
     content_resolver: Callable[[str], bytes] | None = None
+    file_content_resolver: Callable[[FileContentReference], bytes] | None = None
     mode: str = "exhaustive"
     coverage_ledger: Mapping[str, int] = field(default_factory=dict)
     candidate_evaluated_ids: frozenset[str] | None = None
@@ -198,6 +210,9 @@ class EvaluationContext:
     target_precision_available_on_calibration: bool | None = None
     frozen_threshold: FrozenThreshold | None = None
     pair_joins: Mapping[str, PairJoin] = field(default_factory=dict)
+    not_evaluated_ids: frozenset[str] = field(default_factory=frozenset)
+    content_snapshot_digest: str = "unavailable"
+    replay_provenance: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,14 +640,24 @@ def _evaluate_evidence(
     gold_spans: Mapping[str, Sequence[EvidenceSpan]],
     predicted_spans: Mapping[str, Sequence[EvidenceSpan]],
     resolver: Callable[[str], bytes] | None,
+    *,
+    file_resolver: Callable[[FileContentReference], bytes] | None = None,
+    pair_joins: Mapping[str, PairJoin] | None = None,
 ) -> dict[str, Any]:
     if not gold_spans and not predicted_spans:
         return {"status": "unavailable", "reason": "no evidence spans supplied"}
     if not gold_spans or not predicted_spans:
         return {"status": "unavailable", "reason": "both gold and predicted spans are required"}
-    if resolver is None:
+    if resolver is None and file_resolver is None:
         return {"status": "unavailable", "reason": "authorized content resolver is required"}
     by_id = {example.example_id: example for example in examples}
+    swapped_ids = {
+        example_id
+        for example_id, join in (pair_joins or {}).items()
+        if join.orientation == "swapped"
+    }
+    def _flip(side: str) -> str:
+        return "right" if side == "left" else "left"
     referenced_ids = sorted(set(gold_spans) | set(predicted_spans))
     total_spans = 0
     valid_offset = 0
@@ -649,13 +674,29 @@ def _evaluate_evidence(
             raise EvaluationError("evidence references an unknown example", code="unknown_evidence_example")
         gold = tuple(gold_spans.get(example_id, ()))
         predicted = tuple(predicted_spans.get(example_id, ()))
+        if example_id in swapped_ids:
+            def _remap(span: EvidenceSpan) -> EvidenceSpan:
+                return EvidenceSpan(span.side if span.side not in ("left", "right") else _flip(span.side), span.start, span.end, span.content_hash, span.file_id)
+            gold = tuple(_remap(span) for span in gold)
+            predicted = tuple(_remap(span) for span in predicted)
         side_submission = {"left": example.left_id, "right": example.right_id}
         for span in (*gold, *predicted):
             total_spans += 1
             if not isinstance(span, EvidenceSpan):
                 raise EvaluationError("evidence spans must be EvidenceSpan records", code="invalid_evidence_span")
             try:
-                content = resolver(side_submission[span.side])
+                if file_resolver is not None:
+                    if not span.file_id:
+                        raise EvaluationError("file-aware evidence requires a file_id", code="missing_file_id")
+                    if not span.content_hash:
+                        raise EvaluationError("file-aware evidence requires a content_hash", code="missing_content_hash")
+                    content = file_resolver(
+                        FileContentReference(example_id, span.side, span.file_id, span.content_hash)
+                    )
+                else:
+                    content = resolver(side_submission[span.side])  # type: ignore[misc]
+            except EvaluationError:
+                raise
             except Exception as exc:  # authorized resolver failure is reported, never content
                 raise EvaluationError("content resolver failed", code="resolver_failed") from exc
             if not isinstance(content, (bytes, bytearray)):
@@ -683,6 +724,8 @@ def _evaluate_evidence(
             candidates: list[tuple[float, int, int]] = []
             for pi, pspan in enumerate(predicted_side):
                 for gi, gspan in enumerate(gold_side):
+                    if pspan.file_id != gspan.file_id:
+                        continue
                     overlap = min(pspan.end, gspan.end) - max(pspan.start, gspan.start)
                     if overlap > 0:
                         union = max(pspan.end, gspan.end) - min(pspan.start, gspan.start)
@@ -700,7 +743,11 @@ def _evaluate_evidence(
                 top_evidence_examples += 1
                 if predicted_side:
                     top = predicted_side[0]
-                    if any(min(top.end, g.end) - max(top.start, g.start) > 0 for g in gold_side):
+                    if any(
+                        top.file_id == g.file_id
+                        and min(top.end, g.end) - max(top.start, g.start) > 0
+                        for g in gold_side
+                    ):
                         top_evidence_hits += 1
     matched = len(matched_pairs)
     precision = matched / predicted_total if predicted_total else None
@@ -725,7 +772,6 @@ def _evaluate_evidence(
         ),
         "top_evidence_examples": top_evidence_examples,
     }
-
 
 def _group_section(rows: Sequence[_Ranked], threshold: float | None, min_group_size: int) -> dict[str, Any]:
     groups: dict[str, list[_Ranked]] = {}
@@ -783,9 +829,10 @@ class ModelEvaluator:
     def config(self) -> EvaluationConfig:
         return self._config
 
-    def _scores(self, examples: Sequence[DatasetExample]) -> dict[str, float]:
+    def _scores(self, examples: Sequence[DatasetExample]) -> tuple[dict[str, float], set[str]]:
         context = self._context
         scores: dict[str, float] = {}
+        not_evaluated: set[str] = set()
         for example in examples:
             if example.label == Label.UNCERTAIN:
                 continue
@@ -799,9 +846,14 @@ class ModelEvaluator:
             if self._scorer is None or self._feature_provider is None:
                 raise EvaluationError("scores missing and no scorer/feature provider supplied", code="missing_scores")
             for example in missing:
-                features = self._feature_provider(example)
-                scores[example.example_id] = self._scorer.score(features)
-        return scores
+                try:
+                    features = self._feature_provider(example)
+                    scores[example.example_id] = self._scorer.score(features)
+                except FeatureError as exc:
+                    if exc.code != "required_signal_unavailable":
+                        raise
+                    not_evaluated.add(example.example_id)
+        return scores, not_evaluated
 
     def _calibration_section(self, examples: Sequence[DatasetExample], scores: Mapping[str, float]) -> dict[str, Any]:
         calibrator = self._calibrator
@@ -894,7 +946,7 @@ class ModelEvaluator:
             raise EvaluationError("evaluation must target one declared split", code="split_lock_violation")
         split_name = splits[0]
         metadata = _resolve_metadata(examples, companion_metadata)
-        exclusions: dict[str, int] = {"uncertain": 0, "synthetic": 0}
+        exclusions: dict[str, int] = {"uncertain": 0, "synthetic": 0, "not_evaluated": 0}
         eligible_examples: list[DatasetExample] = []
         for example in examples:
             if example.label == Label.UNCERTAIN:
@@ -904,7 +956,16 @@ class ModelEvaluator:
                 exclusions["synthetic"] += 1
                 continue
             eligible_examples.append(example)
-        scores = self._scores(eligible_examples)
+        scores, auto_not_evaluated = self._scores(eligible_examples)
+        not_evaluated_ids = set(self._context.not_evaluated_ids) | auto_not_evaluated
+        if not_evaluated_ids:
+            remaining = []
+            for example in eligible_examples:
+                if example.example_id in not_evaluated_ids:
+                    exclusions["not_evaluated"] += 1
+                else:
+                    remaining.append(example)
+            eligible_examples = remaining
         rows = _rows_for(
             eligible_examples,
             scores,
@@ -1051,6 +1112,9 @@ class ModelEvaluator:
 
         provenance: dict[str, str] = {"evaluator_version": EVALUATOR_VERSION}
         provenance.update({str(key): str(value) for key, value in self._provenance.items()})
+        provenance["content_snapshot_digest"] = str(self._context.content_snapshot_digest)
+        for key, value in self._context.replay_provenance.items():
+            provenance[f"replay_{key}"] = str(value)
         if self._scorer is not None:
             provenance["scorer_artifact_id"] = self._scorer.artifact_id
             provenance["scorer_artifact_sha256"] = self._scorer.artifact_sha256
@@ -1098,6 +1162,8 @@ class ModelEvaluator:
                 evidence_gold,
                 evidence_predicted,
                 self._context.content_resolver,
+                file_resolver=self._context.file_content_resolver,
+                pair_joins=self._context.pair_joins,
             ),
             groups=_group_section(rows, threshold, config.min_group_size),
         coverage=_coverage_section(self._context, eligible_examples),

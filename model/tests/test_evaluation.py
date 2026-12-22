@@ -15,6 +15,7 @@ from homework_model import (
     EvaluationContext,
     EvaluationError,
     EvidenceSpan,
+    FileContentReference,
     FrozenThreshold,
     PairJoin,
     HardNegativeClass,
@@ -373,6 +374,87 @@ class EvidenceTests(unittest.TestCase):
             context=EvaluationContext(raw_scores=SCORES, strata=STRATA), config=config()
         ).evaluate(self.examples, self.metadata)
         self.assertEqual(report.evidence["status"], "unavailable")
+
+    def test_file_aware_evidence_uses_structured_reference(self) -> None:
+        left_data = b"alpha beta gamma"
+        right_data = b"alpha beta delta"
+        left_hash = hashlib.sha256(left_data).hexdigest()
+        right_hash = hashlib.sha256(right_data).hexdigest()
+        gold = {
+            "p1": (
+                EvidenceSpan("left", 0, 10, left_hash, "file-left"),
+                EvidenceSpan("right", 0, 10, right_hash, "file-right"),
+            )
+        }
+        predicted = {
+            "p1": (
+                EvidenceSpan("left", 0, 10, left_hash, "file-left"),
+                EvidenceSpan("right", 0, 10, right_hash, "file-right"),
+            )
+        }
+        seen: list[tuple[str, str, str, str]] = []
+
+        def resolve(ref: FileContentReference) -> bytes:
+            seen.append((ref.example_id, ref.side, ref.file_id, ref.content_sha256))
+            self.assertEqual(ref.example_id, "p1")
+            return left_data if ref.file_id == "file-left" else right_data
+
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=resolve,
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(report.evidence["status"], "ok")
+        self.assertEqual(report.evidence["span_precision"], 1.0)
+        self.assertEqual(report.evidence["offset_hash_validity"], 1.0)
+        self.assertTrue(any(item[2] == "file-left" for item in seen))
+
+    def test_file_aware_evidence_rejects_fileless_or_hashless_spans(self) -> None:
+        data = b"alpha beta gamma"
+        digest = hashlib.sha256(data).hexdigest()
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans={"p1": (EvidenceSpan("left", 0, 10, None, "file-left"),)},
+            predicted_spans={"p1": (EvidenceSpan("left", 0, 10, digest, "file-left"),)},
+            file_content_resolver=lambda ref: data,
+        )
+        with self.assertRaises(EvaluationError) as error:
+            ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(error.exception.code, "missing_content_hash")
+        context2 = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans={"p1": (EvidenceSpan("left", 0, 10, digest),)},
+            predicted_spans={"p1": (EvidenceSpan("left", 0, 10, None, "file-left"),)},
+            file_content_resolver=lambda ref: data,
+        )
+        with self.assertRaises(EvaluationError) as error2:
+            ModelEvaluator(context=context2, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(error2.exception.code, "missing_file_id")
+
+    def test_swapped_orientation_remaps_evidence_sides(self) -> None:
+        data = b"alpha beta gamma"
+        digest = hashlib.sha256(data).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, 10, digest, "file-left"),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, 10, digest, "file-left"),)}
+        contexts = []
+        for side in ("left", "right"):
+            pass
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans=gold,
+            predicted_spans=predicted,
+            file_content_resolver=lambda ref: data,
+            pair_joins={"p1": PairJoin("assignment-a", "pair-1", "swapped")},
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertEqual(report.evidence["status"], "ok")
+        self.assertEqual(report.evidence["span_precision"], 1.0)
 
 
 class ProtocolAndIntegrityTests(unittest.TestCase):
