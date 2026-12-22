@@ -250,6 +250,11 @@ impl SplitProof {
         }
         Ok(())
     }
+
+    /// Canonical `split_proof.json` bytes as a UTF-8 JSON string.
+    pub fn to_json_string(&self) -> String {
+        crate::canonical::split_proof_json(self)
+    }
 }
 
 /// Offline, hash-sealed evaluation bundle for B-controlled evaluation.

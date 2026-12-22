@@ -318,7 +318,7 @@ fn forced_constraints_json(forced: &ForcedConstraints) -> String {
     )
 }
 
-fn split_proof_json(proof: &SplitProof) -> String {
+pub(crate) fn split_proof_json(proof: &SplitProof) -> String {
     let mut output = String::from("{\"policy_version\":");
     push_json_string(&mut output, &proof.policy_version);
     output.push_str(",\"seed\":");
