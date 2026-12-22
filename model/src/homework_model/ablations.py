@@ -113,6 +113,10 @@ def content_only_ablation_scores(
     *,
     scorer: LinearScorer | None = None,
     cohort_references: Mapping[str, Sequence[float]] | None = None,
+    candidate_evaluated_ids: frozenset[str] | None = None,
+    calibrator: object | None = None,
+    small_cohort_example_ids: frozenset[str] | None = None,
+    small_cohort_safe_scores: Mapping[str, float] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Return score maps for content-only registered ablation configs.
 
@@ -187,4 +191,85 @@ def content_only_ablation_scores(
         result["cohort_normalization:off"] = cohort_off
         if cohort_on:
             result["cohort_normalization:on"] = cohort_on
+    # Common-source handling: strong lexical graph edges >= 0.5; possible
+    # common source is a component of >= 3 submissions with density >= 0.8.
+    contents: dict[str, str] = {}
+    for example, left_bytes, right_bytes in by_example:
+        contents[example.left_id] = left_bytes.decode("utf-8")
+        contents[example.right_id] = right_bytes.decode("utf-8")
+    submission_ids = sorted(contents)
+    adjacency: dict[str, set[str]] = {sid: set() for sid in submission_ids}
+    for i, left_id in enumerate(submission_ids):
+        for right_id in submission_ids[i + 1 :]:
+            ratio = difflib.SequenceMatcher(
+                None,
+                normalize_for_features(contents[left_id]),
+                normalize_for_features(contents[right_id]),
+                autojunk=False,
+            ).ratio()
+            if ratio >= 0.5:
+                adjacency[left_id].add(right_id)
+                adjacency[right_id].add(left_id)
+    seen_nodes: set[str] = set()
+    possible_components: set[frozenset[str]] = set()
+    for start in submission_ids:
+        if start in seen_nodes:
+            continue
+        stack = [start]
+        component: set[str] = set()
+        while stack:
+            node = stack.pop()
+            if node in component:
+                continue
+            component.add(node)
+            stack.extend(adjacency[node] - component)
+        seen_nodes |= component
+        if len(component) >= 3:
+            edge_count = sum(len(adjacency[node] & component) for node in component) // 2
+            density = edge_count / (len(component) * (len(component) - 1) / 2)
+            if density >= 0.8:
+                possible_components.add(frozenset(component))
+    result["common_source_handling:off"] = dict(chunked)
+    result["common_source_handling:on"] = {
+        example.example_id: (
+            0.0
+            if any(
+                example.left_id in component and example.right_id in component
+                for component in possible_components
+            )
+            else chunked[example.example_id]
+        )
+        for example, _, _ in by_example
+    }
+    if candidate_evaluated_ids is not None:
+        result["evaluation_mode:exhaustive"] = dict(chunked)
+        result["evaluation_mode:candidate"] = {
+            example.example_id: chunked[example.example_id]
+            for example, _, _ in by_example
+            if example.example_id in candidate_evaluated_ids
+        }
+    result["calibration:off"] = dict(chunked)
+    if calibrator is not None:
+        calibrated: dict[str, float] = {}
+        valid = True
+        for example, _, _ in by_example:
+            outcome = calibrator.calibrate(chunked[example.example_id])  # type: ignore[attr-defined]
+            if outcome.probability is None:
+                valid = False
+                break
+            calibrated[example.example_id] = float(outcome.probability)
+        if valid:
+            result["calibration:on"] = calibrated
+    if small_cohort_example_ids is not None:
+        small = set(small_cohort_example_ids)
+        result["small_cohort_fallback:off"] = {
+            example.example_id: chunked[example.example_id]
+            for example, _, _ in by_example
+            if example.example_id not in small
+        }
+        if small_cohort_safe_scores is not None and all(eid in small_cohort_safe_scores for eid in small):
+            on_map = dict(chunked)
+            for eid in small:
+                on_map[eid] = float(small_cohort_safe_scores[eid])
+            result["small_cohort_fallback:on"] = on_map
     return result

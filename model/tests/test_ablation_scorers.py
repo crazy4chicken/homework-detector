@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
 from homework_model import DatasetExample, Label, LinearScorer, Split, load_encoder
 from homework_model.ablations import content_only_ablation_scores
@@ -32,6 +33,9 @@ class AblationScorerTests(unittest.TestCase):
             "chunk_size_overlap_variants:large_overlap",
             "aggregation:top_1",
             "aggregation:coverage_top_k",
+            "common_source_handling:off",
+            "common_source_handling:on",
+            "calibration:off",
         }
         self.assertEqual(set(maps), expected)
         for name, scores in maps.items():
@@ -66,6 +70,48 @@ class AblationScorerTests(unittest.TestCase):
         )
         self.assertIn("cohort_normalization:on", with_on)
         self.assertEqual(with_on["cohort_normalization:on"].keys(), maps["cohort_normalization:off"].keys())
+
+    def test_remaining_ablation_families_expose_optional_contracts(self) -> None:
+        maps = content_only_ablation_scores(
+            self.examples,
+            lambda key: self.contents[key],
+            self.encoder,
+            candidate_evaluated_ids=frozenset({"same"}),
+            small_cohort_example_ids=frozenset({"diff"}),
+            small_cohort_safe_scores={"diff": 0.25},
+        )
+        self.assertIn("common_source_handling:off", maps)
+        self.assertIn("common_source_handling:on", maps)
+        self.assertEqual(set(maps["evaluation_mode:candidate"]), {"same"})
+        self.assertEqual(set(maps["evaluation_mode:exhaustive"]), {"same", "diff"})
+        self.assertNotIn("diff", maps["small_cohort_fallback:off"])
+        self.assertEqual(maps["small_cohort_fallback:on"]["diff"], 0.25)
+        self.assertIn("calibration:off", maps)
+        self.assertNotIn("calibration:on", maps)
+
+        class Calibrator:
+            def calibrate(self, raw_score: float):
+                return SimpleNamespace(probability=1.0 / (1.0 + 2.718281828 ** (-raw_score)))
+
+        calibrated = content_only_ablation_scores(
+            self.examples,
+            lambda key: self.contents[key],
+            self.encoder,
+            calibrator=Calibrator(),
+        )
+        self.assertIn("calibration:on", calibrated)
+        self.assertEqual(set(calibrated["calibration:on"]), {"same", "diff"})
+
+    def test_common_source_handling_demotes_dense_lexical_component(self) -> None:
+        examples = [
+            DatasetExample("e1", "a", "b", Label.UNRELATED_NEGATIVE, Split.TEST, "g1"),
+            DatasetExample("e2", "b", "c", Label.UNRELATED_NEGATIVE, Split.TEST, "g2"),
+            DatasetExample("e3", "a", "c", Label.UNRELATED_NEGATIVE, Split.TEST, "g3"),
+        ]
+        contents = {key: b"identical common boilerplate text" for key in ("a", "b", "c")}
+        maps = content_only_ablation_scores(examples, lambda key: contents[key], self.encoder)
+        self.assertGreater(maps["common_source_handling:off"]["e1"], 0.0)
+        self.assertEqual(maps["common_source_handling:on"]["e1"], 0.0)
 
 
 if __name__ == "__main__":

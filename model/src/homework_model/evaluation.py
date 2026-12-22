@@ -910,8 +910,11 @@ class ModelEvaluator:
             if family not in ABLATION_FAMILIES:
                 raise EvaluationError("unknown ablation family", code="unknown_ablation_family")
             present_families.add(family)
+            config_examples = [
+                example for example in examples if example.example_id in supplied[config_name]
+            ]
             rows = _rows_for(
-                examples,
+                config_examples,
                 supplied[config_name],
                 metadata,
                 assignments=self._context.assignments,
