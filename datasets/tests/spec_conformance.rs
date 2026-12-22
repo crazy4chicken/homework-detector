@@ -69,6 +69,48 @@ fn policy() -> SplitPolicy {
     }
 }
 
+fn proof_from_plan(plan: &homework_datasets::GroupedSplitPlan) -> homework_datasets::SplitProof {
+    let mut proof = homework_datasets::SplitProof {
+        policy_version: String::new(),
+        seed: String::new(),
+        ontology_version: String::new(),
+        near_duplicate_version: String::new(),
+        counts_by_split: BTreeMap::new(),
+        unit_assignments: BTreeMap::new(),
+        target_group_counts: BTreeMap::new(),
+        actual_group_counts: BTreeMap::new(),
+        target_example_counts: BTreeMap::new(),
+        group_count_deviations: BTreeMap::new(),
+        forced_constraints: Default::default(),
+        hard_negative_class_counts: BTreeMap::new(),
+        calibration_fit_component_ids: Vec::new(),
+        calibration_check_component_ids: Vec::new(),
+        calibration_fit_group_count: 0,
+        calibration_check_group_count: 0,
+        calibration_fit_example_count: 0,
+        calibration_check_example_count: 0,
+        blocked_or_unsupported_strata: Vec::new(),
+        zero_crossing_verified: false,
+        near_duplicate_edges_crossing_splits: 99,
+        synthetic_train_only_verified: false,
+        held_out_unit_kind: None,
+        exchange_sha256: "0".repeat(64),
+        metadata_sha256: "0".repeat(64),
+        adjudication_sha256: "0".repeat(64),
+        content_manifest_sha256: "0".repeat(64),
+        immutable_version: String::new(),
+        package_kind: homework_datasets::PackageKind::Full,
+        source_package_sha256: None,
+        source_split_proof_sha256: None,
+    };
+    proof.policy_version = plan.result.policy_version.clone();
+    proof.seed = plan.result.seed.clone();
+    proof.ontology_version = ONTOLOGY.to_owned();
+    plan.apply_to_proof(&mut proof);
+    proof.immutable_version = "split-proof/1.0.0".to_owned();
+    proof
+}
+
 #[test]
 fn ingestion_rejects_non_iso_dates_wrong_definition_version_and_duplicate_adjudications() {
     let mut bad_date = example(1, Label::UnrelatedNegative);
@@ -147,49 +189,134 @@ fn splitter_rejects_unpinned_policy_version_and_keeps_all_split_units() {
     let plan = DeterministicGroupedSplitter
         .assign_splits_with_plan(&dataset, &policy(), &BTreeMap::new(), &Default::default())
         .expect("six components should split");
-    let mut proof = homework_datasets::SplitProof {
-        policy_version: String::new(),
-        seed: String::new(),
-        ontology_version: String::new(),
-        near_duplicate_version: String::new(),
-        counts_by_split: BTreeMap::new(),
-        unit_assignments: BTreeMap::new(),
-        target_group_counts: BTreeMap::new(),
-        actual_group_counts: BTreeMap::new(),
-        target_example_counts: BTreeMap::new(),
-        group_count_deviations: BTreeMap::new(),
-        forced_constraints: Default::default(),
-        hard_negative_class_counts: BTreeMap::new(),
-        calibration_fit_component_ids: Vec::new(),
-        calibration_check_component_ids: Vec::new(),
-        calibration_fit_group_count: 0,
-        calibration_check_group_count: 0,
-        calibration_fit_example_count: 0,
-        calibration_check_example_count: 0,
-        blocked_or_unsupported_strata: Vec::new(),
-        zero_crossing_verified: false,
-        near_duplicate_edges_crossing_splits: 99,
-        synthetic_train_only_verified: false,
-        held_out_unit_kind: None,
-        exchange_sha256: "0".repeat(64),
-        metadata_sha256: "0".repeat(64),
-        adjudication_sha256: "0".repeat(64),
-        content_manifest_sha256: "0".repeat(64),
-        immutable_version: String::new(),
-        package_kind: homework_datasets::PackageKind::Full,
-        source_package_sha256: None,
-        source_split_proof_sha256: None,
-    };
-    proof.policy_version = plan.result.policy_version.clone();
-    proof.seed = plan.result.seed.clone();
-    proof.ontology_version = ONTOLOGY.to_owned();
-    plan.apply_to_proof(&mut proof);
-    proof.immutable_version = "split-proof/1.0.0".to_owned();
+    let proof = proof_from_plan(&plan);
     assert_eq!(proof.validate(), Ok(()));
     assert_eq!(proof.counts_by_split.len(), 3);
     assert_eq!(proof.unit_assignments.len(), 3);
     assert!(proof.zero_crossing_verified);
+    assert!(proof.synthetic_train_only_verified);
     assert_eq!(proof.near_duplicate_edges_crossing_splits, 0);
+}
+
+#[test]
+fn apply_to_proof_refuses_to_record_unverified_zero_crossing_or_synthetic_flags() {
+    let examples: Vec<LabeledExample> = (0..6)
+        .map(|index| example(index, Label::UnrelatedNegative))
+        .collect();
+    let dataset = ingest(examples);
+    let plan = DeterministicGroupedSplitter
+        .assign_splits_with_plan(&dataset, &policy(), &BTreeMap::new(), &Default::default())
+        .expect("six components should split");
+    assert_eq!(proof_from_plan(&plan).validate(), Ok(()));
+
+    let mut crossing_edges = plan.clone();
+    crossing_edges.near_duplicate_edges_crossing_splits = 1;
+    let crossing_proof = proof_from_plan(&crossing_edges);
+    assert!(!crossing_proof.zero_crossing_verified);
+    assert!(crossing_proof.synthetic_train_only_verified);
+    assert_eq!(
+        crossing_proof.validate().unwrap_err(),
+        DatasetError::InvalidInput("zero_crossing_not_verified")
+    );
+
+    let mut misplaced_synthetic = plan.clone();
+    let non_train_id = misplaced_synthetic
+        .result
+        .exchange
+        .examples
+        .iter()
+        .find(|row| row.split != Split::Train)
+        .expect("six components yield calibration and test rows")
+        .example_id
+        .clone();
+    misplaced_synthetic
+        .result
+        .metadata
+        .get_mut(&non_train_id)
+        .unwrap()
+        .synthetic = true;
+    let synthetic_proof = proof_from_plan(&misplaced_synthetic);
+    assert!(synthetic_proof.zero_crossing_verified);
+    assert!(!synthetic_proof.synthetic_train_only_verified);
+    assert_eq!(
+        synthetic_proof.validate().unwrap_err(),
+        DatasetError::InvalidInput("synthetic_train_only_not_verified")
+    );
+
+    let mut crossing_unit = plan.clone();
+    let shared_unit = LeakageUnit {
+        kind: LeakageUnitKind::Author,
+        id: "splitter-proof-verification-author".to_owned(),
+    };
+    crossing_unit
+        .unit_assignments
+        .get_mut(&Split::Train)
+        .unwrap()
+        .push(shared_unit.clone());
+    crossing_unit
+        .unit_assignments
+        .get_mut(&Split::Calibration)
+        .unwrap()
+        .push(shared_unit);
+    let unit_proof = proof_from_plan(&crossing_unit);
+    assert!(!unit_proof.zero_crossing_verified);
+    assert!(unit_proof.synthetic_train_only_verified);
+    assert_eq!(
+        unit_proof.validate().unwrap_err(),
+        DatasetError::InvalidInput("zero_crossing_not_verified")
+    );
+
+    let mut linked_examples: Vec<LabeledExample> = (0..6)
+        .map(|index| example(index, Label::UnrelatedNegative))
+        .collect();
+    let shared_group = linked_examples[0].source_group_id.clone();
+    linked_examples[1].source_group_id = shared_group.clone();
+    let linked_dataset = ingest(linked_examples);
+    let linked_plan = DeterministicGroupedSplitter
+        .assign_splits_with_plan(
+            &linked_dataset,
+            &policy(),
+            &BTreeMap::new(),
+            &Default::default(),
+        )
+        .expect("linked examples should still split as one component");
+    let linked_ids: Vec<String> = linked_plan
+        .result
+        .exchange
+        .examples
+        .iter()
+        .filter(|row| row.source_group_id == shared_group)
+        .map(|row| row.example_id.clone())
+        .collect();
+    assert_eq!(linked_ids.len(), 2);
+    let original_split = linked_plan
+        .result
+        .exchange
+        .examples
+        .iter()
+        .find(|row| row.example_id == linked_ids[0])
+        .unwrap()
+        .split;
+    let mut crossing_group = linked_plan.clone();
+    let changed_split = [Split::Train, Split::Calibration, Split::Test]
+        .into_iter()
+        .find(|split| *split != original_split)
+        .unwrap();
+    crossing_group
+        .result
+        .exchange
+        .examples
+        .iter_mut()
+        .find(|row| row.example_id == linked_ids[0])
+        .unwrap()
+        .split = changed_split;
+    let group_proof = proof_from_plan(&crossing_group);
+    assert!(!group_proof.zero_crossing_verified);
+    assert!(group_proof.synthetic_train_only_verified);
+    assert_eq!(
+        group_proof.validate().unwrap_err(),
+        DatasetError::InvalidInput("zero_crossing_not_verified")
+    );
 }
 
 #[test]

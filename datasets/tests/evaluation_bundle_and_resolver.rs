@@ -640,7 +640,9 @@ fn bundle_rejects_conflicting_labels_and_component_partition_mismatches() {
     );
 
     let mut wrong_example_counts = valid_bundle();
-    wrong_example_counts.split_proof.calibration_fit_example_count = 0;
+    wrong_example_counts
+        .split_proof
+        .calibration_fit_example_count = 0;
     assert_invalid(
         &wrong_example_counts,
         DatasetError::InvalidInput("calibration_example_count_mismatch"),

@@ -13,8 +13,8 @@ use crate::resolver::PackageAuthorizedContentResolver;
 use crate::sha256::sha256_hex;
 use crate::{
     Adjudication, DatasetError, DecodedPackage, EvaluationArtifactDigests, EvaluationBundle,
-    ExampleMetadata, PackageProofBinding, PackageProjection, Split, SplitProof,
-    decode_package_files, PACKAGE_PROJECTION_VERSION,
+    ExampleMetadata, PACKAGE_PROJECTION_VERSION, PackageProjection, PackageProofBinding, Split,
+    SplitProof, decode_package_files,
 };
 
 /// Projection scope accepted by the package-to-bundle adapter.
@@ -136,8 +136,11 @@ fn project_validated_decoded_package(
             .ok_or(DatasetError::InvalidInput("missing_package_artifact"))?,
     );
     let bundle = build_bundle(decoded, split_proof_sha256)?;
-    let resolver =
-        PackageAuthorizedContentResolver::from_verified_package(files, decoded, mode.allows_test())?;
+    let resolver = PackageAuthorizedContentResolver::from_verified_package(
+        files,
+        decoded,
+        mode.allows_test(),
+    )?;
     Ok(ProjectedPackage { bundle, resolver })
 }
 

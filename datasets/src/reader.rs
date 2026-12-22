@@ -609,14 +609,16 @@ pub fn decode_package_files(
             .values()
             .map(|record| record.adjudication_id.as_str())
             .collect();
-        if decoded_annotations
-            .annotations
-            .keys()
-            .any(|id| !referenced_annotations.contains(id.as_str()))
-        {
-            return Err(DatasetError::InvalidInput(
-                "unreferenced_subset_annotation",
-            ));
+        let historical_annotations: BTreeSet<&str> = decoded_annotations
+            .conflict_resolutions
+            .iter()
+            .flat_map(|resolution| resolution.prior_adjudication_ids.iter().map(String::as_str))
+            .collect();
+        if decoded_annotations.annotations.keys().any(|id| {
+            !referenced_annotations.contains(id.as_str())
+                && !historical_annotations.contains(id.as_str())
+        }) {
+            return Err(DatasetError::InvalidInput("unreferenced_subset_annotation"));
         }
     }
     crate::package::validate_package_records(
@@ -690,6 +692,14 @@ pub fn decode_full_package_files(
     Ok(package)
 }
 
+fn canonical_unordered_pair(left_id: &str, right_id: &str) -> (String, String) {
+    if left_id <= right_id {
+        (left_id.to_owned(), right_id.to_owned())
+    } else {
+        (right_id.to_owned(), left_id.to_owned())
+    }
+}
+
 /// Build a development-subset package from a decoded full package. The new
 /// package id/version are supplied by the caller; all test rows, gold spans,
 /// content references and proof test-unit keys are removed and re-sealed.
@@ -725,22 +735,6 @@ pub fn build_development_subset_files(
         .iter()
         .filter(|(example_id, _)| included_ids.contains(example_id.as_str()))
         .map(|(id, record)| (id.clone(), record.clone()))
-        .collect();
-    let annotation_ids: BTreeSet<&str> = companion
-        .values()
-        .map(|record| record.adjudication_id.as_str())
-        .collect();
-    let annotations: BTreeMap<String, PackageAnnotationRecord> = full
-        .annotations
-        .iter()
-        .filter(|(id, _)| annotation_ids.contains(id.as_str()))
-        .map(|(id, record)| (id.clone(), record.clone()))
-        .collect();
-    let resolutions: Vec<ConflictResolutionRecord> = full
-        .conflict_resolutions
-        .iter()
-        .filter(|resolution| annotations.contains_key(&resolution.resolved_adjudication_id))
-        .cloned()
         .collect();
     let content_manifest = ContentManifest {
         entries: full
@@ -779,6 +773,104 @@ pub fn build_development_subset_files(
                 })
             }
         })
+        .collect();
+    let submitted_ids: BTreeSet<&str> = submissions
+        .iter()
+        .map(|submission| submission.submission_id.as_str())
+        .collect();
+    let mut test_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for row in &full.exchange.examples {
+        if row.split != Split::Test {
+            continue;
+        }
+        test_pairs.insert(canonical_unordered_pair(&row.left_id, &row.right_id));
+    }
+    let annotation_ids: BTreeSet<&str> = companion
+        .values()
+        .map(|record| record.adjudication_id.as_str())
+        .collect();
+    let mut annotations: BTreeMap<String, PackageAnnotationRecord> = full
+        .annotations
+        .iter()
+        .filter(|(id, _)| annotation_ids.contains(id.as_str()))
+        .map(|(id, record)| (id.clone(), record.clone()))
+        .collect();
+    // A retained resolution must keep every historical prior adjudication it
+    // names. Retain included-split history whose gold spans still resolve to
+    // subset content, and fail closed when the required history belongs to
+    // withheld test rows or excluded content. Never pull test records back in
+    // and never drop a prior to make the subset appear valid.
+    let mut retained_resolution_indices: BTreeSet<usize> = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for (index, resolution) in full.conflict_resolutions.iter().enumerate() {
+            if retained_resolution_indices.contains(&index)
+                || !annotations.contains_key(&resolution.resolved_adjudication_id)
+            {
+                continue;
+            }
+            for prior_id in &resolution.prior_adjudication_ids {
+                if annotations.contains_key(prior_id) {
+                    continue;
+                }
+                let prior = full
+                    .annotations
+                    .get(prior_id)
+                    .ok_or(DatasetError::InvalidInput("unknown_prior_adjudication"))?;
+                let prior_pair = canonical_unordered_pair(&prior.left_id, &prior.right_id);
+                let withheld_test_adjudication = test_pairs.contains(&prior_pair);
+                let subset_prerequisites_present = !withheld_test_adjudication
+                    && submitted_ids.contains(prior.left_id.as_str())
+                    && submitted_ids.contains(prior.right_id.as_str());
+                if !subset_prerequisites_present {
+                    return Err(DatasetError::InvalidInput(
+                        "conflict_history_requires_excluded_adjudication",
+                    ));
+                }
+                for span in &prior.supporting_spans {
+                    let submission_id = match span.side {
+                        Side::Left => prior.left_id.as_str(),
+                        Side::Right => prior.right_id.as_str(),
+                    };
+                    let resolved = submissions
+                        .iter()
+                        .find(|submission| submission.submission_id == submission_id)
+                        .and_then(|submission| {
+                            submission
+                                .files
+                                .iter()
+                                .find(|file| file.file_id == span.file_id)
+                        });
+                    let Some(file) = resolved else {
+                        return Err(DatasetError::InvalidInput(
+                            "conflict_history_requires_excluded_adjudication",
+                        ));
+                    };
+                    if file.content_sha256 != span.content_sha256
+                        || span.end_byte > file.byte_length
+                    {
+                        return Err(DatasetError::InvalidInput(
+                            "conflict_history_requires_excluded_adjudication",
+                        ));
+                    }
+                }
+                annotations.insert(prior_id.clone(), prior.clone());
+                changed = true;
+            }
+            if retained_resolution_indices.insert(index) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let resolutions: Vec<ConflictResolutionRecord> = full
+        .conflict_resolutions
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| retained_resolution_indices.contains(index))
+        .map(|(_, resolution)| resolution.clone())
         .collect();
     let manifest = PackageManifest {
         package_id: package_id.to_owned(),

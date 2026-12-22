@@ -20,8 +20,7 @@ use crate::{
 
 /// Version and digest domain of the adapter-produced linked projection identity.
 pub const PACKAGE_PROJECTION_VERSION: &str = "homework-datasets/evaluation-projection/v1";
-pub(crate) const PACKAGE_PROJECTION_DOMAIN: &str =
-    "homework-datasets/evaluation-projection/v1\n";
+pub(crate) const PACKAGE_PROJECTION_DOMAIN: &str = "homework-datasets/evaluation-projection/v1\n";
 
 /// Per-example slice tags carried beside the exchange, keyed by `example_id`.
 ///
@@ -131,8 +130,7 @@ impl PackageProofBinding {
         )?;
         match self.package_kind {
             PackageKind::Full => {
-                if self.source_package_sha256.is_some()
-                    || self.source_split_proof_sha256.is_some()
+                if self.source_package_sha256.is_some() || self.source_split_proof_sha256.is_some()
                 {
                     return Err(DatasetError::InvalidInput(
                         "full_package_source_hash_present",
@@ -772,10 +770,7 @@ impl EvaluationBundle {
                 .map(|class| {
                     (
                         class,
-                        expected_splits
-                            .iter()
-                            .map(|split| (*split, 0))
-                            .collect(),
+                        expected_splits.iter().map(|split| (*split, 0)).collect(),
                     )
                 })
                 .collect();
@@ -814,10 +809,7 @@ impl EvaluationBundle {
         if projection.projection_version != PACKAGE_PROJECTION_VERSION {
             return Err(DatasetError::InvalidInput("invalid_projection_version"));
         }
-        require_lower_sha256(
-            &projection.projection_sha256,
-            "invalid_projection_sha256",
-        )?;
+        require_lower_sha256(&projection.projection_sha256, "invalid_projection_sha256")?;
         let binding = &projection.package_binding;
         binding.validate()?;
         if self.bundle_id != binding.package_id || self.bundle_version != binding.package_version {

@@ -26,7 +26,7 @@ mod validation;
 
 pub use bundle::{
     ContentManifest, ContentManifestEntry, EvaluationBundle, ExampleStratum, HeldOutUnitKind,
-    PACKAGE_PROJECTION_VERSION, PackageProofBinding, PackageProjection, SplitProof,
+    PACKAGE_PROJECTION_VERSION, PackageProjection, PackageProofBinding, SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, FixtureManifest, GenerationProvenance};
