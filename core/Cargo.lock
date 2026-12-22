@@ -90,11 +90,16 @@ name = "homework-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "homework-datasets",
  "icu_casemap",
  "pyo3",
  "sha2",
  "unicode-normalization",
 ]
+
+[[package]]
+name = "homework-datasets"
+version = "0.1.0"
 
 [[package]]
 name = "icu_casemap"

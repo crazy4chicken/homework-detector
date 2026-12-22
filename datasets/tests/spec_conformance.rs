@@ -306,3 +306,100 @@ fn splitter_accepts_multi_file_content_hash_sets_for_one_example() {
         DatasetError::InvalidInput("invalid_content_sha256")
     );
 }
+
+#[test]
+fn content_aware_splitter_requires_complete_documents_and_rejects_unknown_ids() {
+    let examples: Vec<LabeledExample> = (0..8)
+        .map(|index| example(index, Label::UnrelatedNegative))
+        .collect();
+    let dataset = ingest(examples);
+    let documents: BTreeMap<String, Vec<Vec<u8>>> = dataset
+        .examples
+        .iter()
+        .map(|ex| {
+            (
+                ex.example_id.clone(),
+                vec![format!("unique content for {}", ex.example_id).into_bytes()],
+            )
+        })
+        .collect();
+    let missing_id = dataset.examples[0].example_id.clone();
+    let mut missing = documents.clone();
+    missing.remove(&missing_id);
+    assert_eq!(
+        DeterministicGroupedSplitter
+            .assign_splits_with_plan_and_content(&dataset, &policy(), &missing, None)
+            .unwrap_err(),
+        DatasetError::InvalidInput("missing_example_files")
+    );
+    let mut unknown = documents.clone();
+    unknown.insert(
+        "unknown-example".to_owned(),
+        vec![b"unknown content".to_vec()],
+    );
+    assert_eq!(
+        DeterministicGroupedSplitter
+            .assign_splits_with_plan_and_content(&dataset, &policy(), &unknown, None)
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_example")
+    );
+}
+
+#[test]
+fn content_aware_splitter_preserves_multifile_overlap_and_empty_content() {
+    let examples: Vec<LabeledExample> = (0..10)
+        .map(|index| example(index, Label::UnrelatedNegative))
+        .collect();
+    let dataset = ingest(examples);
+    let mut documents: BTreeMap<String, Vec<Vec<u8>>> = dataset
+        .examples
+        .iter()
+        .map(|ex| {
+            (
+                ex.example_id.clone(),
+                vec![format!("distinct document body for {}", ex.example_id).into_bytes()],
+            )
+        })
+        .collect();
+    let shared_bytes = b"shared exact content across two examples".to_vec();
+    let shared_a = dataset.examples[0].example_id.clone();
+    let shared_b = dataset.examples[1].example_id.clone();
+    documents.insert(
+        shared_a.clone(),
+        vec![
+            b"first file only in example zero".to_vec(),
+            shared_bytes.clone(),
+        ],
+    );
+    documents.insert(
+        shared_b.clone(),
+        vec![shared_bytes, b"second file only in example one".to_vec()],
+    );
+    let empty_a = dataset.examples[2].example_id.clone();
+    let empty_b = dataset.examples[3].example_id.clone();
+    documents.insert(empty_a.clone(), vec![Vec::new()]);
+    documents.insert(empty_b.clone(), vec![Vec::new()]);
+    let plan = DeterministicGroupedSplitter
+        .assign_splits_with_plan_and_content(&dataset, &policy(), &documents, None)
+        .expect("legitimate content shapes should split");
+    let split_of = |id: &str| {
+        plan.result
+            .exchange
+            .examples
+            .iter()
+            .find(|row| row.example_id == id)
+            .map(|row| row.split)
+            .unwrap()
+    };
+    assert_eq!(plan.result.exchange.examples.len(), dataset.examples.len());
+    assert_eq!(split_of(&shared_a), split_of(&shared_b));
+    assert_eq!(split_of(&empty_a), split_of(&empty_b));
+    assert_eq!(
+        plan.result.metadata_for(&shared_a).unwrap().component_id,
+        plan.result.metadata_for(&shared_b).unwrap().component_id
+    );
+    assert_eq!(
+        plan.result.metadata_for(&empty_a).unwrap().component_id,
+        plan.result.metadata_for(&empty_b).unwrap().component_id
+    );
+}

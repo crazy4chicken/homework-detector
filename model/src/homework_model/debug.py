@@ -27,6 +27,7 @@ from .evaluation import (
     EvaluationContext,
     EvaluationReport,
     EvidenceSpan,
+    FileContentReference,
     ModelEvaluator,
 )
 from .features import extract_pair_features
@@ -333,6 +334,7 @@ def _evidence_spans(evidence: Mapping[str, Any]) -> tuple[dict[str, tuple[Eviden
                     start=int(span["start"]),
                     end=int(span["end"]),
                     content_hash=span.get("content_hash"),
+                    file_id=span.get("file_id"),
                 )
                 for span in spans
             )
@@ -360,8 +362,8 @@ def _evaluate_test_split(
     gold, predicted = _evidence_spans(fixture.get("evidence", {}))
     submissions = fixture["submissions"]
 
-    def resolve(submission_id: str) -> bytes:
-        return str(submissions[submission_id]["text"]).encode("utf-8")
+    def resolve(ref: FileContentReference) -> bytes:
+        return str(submissions[ref.file_id]["text"]).encode("utf-8")
 
     fully_explained = frozenset(
         example.example_id
@@ -374,7 +376,7 @@ def _evaluate_test_split(
         assignments=dict(fixture.get("assignments", {})),
         gold_spans={key: value for key, value in gold.items() if key in test_ids},
         predicted_spans={key: value for key, value in predicted.items() if key in test_ids},
-        content_resolver=resolve,
+        file_content_resolver=resolve,
         mode="exhaustive",
         fully_explained_ids=fully_explained,
         split_proof=dict(fixture.get("split_proof", {})),
@@ -477,9 +479,9 @@ def _error_cases(
         example = DatasetExample("evt", "evt-left", "evt-right", Label.COPYING_POSITIVE, Split.TEST, "evt-group")
         context = EvaluationContext(
             raw_scores={"evt": 0.5},
-            gold_spans={"evt": (EvidenceSpan("left", 0, len(content), content_hash),)},
-            predicted_spans={"evt": (EvidenceSpan("left", 0, len(content)),)},
-            content_resolver=lambda _submission_id: content,
+            gold_spans={"evt": (EvidenceSpan("left", 0, len(content), content_hash, "evt-file"),)},
+            predicted_spans={"evt": (EvidenceSpan("left", 0, len(content), content_hash, "evt-file"),)},
+            file_content_resolver=lambda _reference: content,
         )
         ModelEvaluator(context=context, config=evaluation_config).evaluate([example], None)
 

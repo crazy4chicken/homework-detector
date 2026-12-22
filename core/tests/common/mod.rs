@@ -167,3 +167,6 @@ pub fn prepared(files: &[(&str, &str)]) -> PreparedRun {
         Err(error) => panic!("expected prepared helper run to succeed: {error:?}"),
     }
 }
+
+#[cfg(feature = "evaluation")]
+pub mod evaluation;

@@ -10,13 +10,15 @@ from pathlib import Path
 from homework_model import (
     CalibrationError,
     Calibrator,
+    CalibrationReport,
     DatasetExample,
     Label,
     Split,
     SplitLeakageError,
     fit_calibrator,
+    load_calibration_report,
 )
-from homework_model._canonical import canonical_json
+from homework_model._canonical import canonical_json, sha256_hex
 
 
 def large_calibration_data():
@@ -209,6 +211,39 @@ class CalibrationSupportTests(unittest.TestCase):
             self.assertEqual(loaded.artifact_sha256, self.calibrator.artifact_sha256)
             outcome = loaded.calibrate(0.85, stratum={"modality": "code"})
             self.assertEqual(outcome.status, "calibrated")
+
+    def test_quality_report_roundtrips_and_requires_trusted_artifact_binding(self) -> None:
+        report = self.report
+        self.assertEqual(CalibrationReport.from_dict(report.to_dict()), report)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "quality.json"
+            path.write_bytes(canonical_json(report.to_dict()))
+            digest = sha256_hex(path.read_bytes())
+            loaded = load_calibration_report(
+                path,
+                expected_sha256=digest,
+                artifact_id=self.calibrator.artifact_id,
+                artifact_sha256=self.calibrator.artifact_sha256,
+            )
+            self.assertEqual(loaded, report)
+            attached = self.calibrator.with_report(loaded)
+            self.assertIs(attached.report, loaded)
+            with self.assertRaises(Exception) as mismatch:
+                load_calibration_report(
+                    path,
+                    expected_sha256=digest,
+                    artifact_id="other-artifact",
+                    artifact_sha256=self.calibrator.artifact_sha256,
+                )
+            self.assertEqual(mismatch.exception.code, "calibration_report_mismatch")
+            with self.assertRaises(Exception) as bad_hash:
+                load_calibration_report(
+                    path,
+                    expected_sha256="0" * 64,
+                    artifact_id=self.calibrator.artifact_id,
+                    artifact_sha256=self.calibrator.artifact_sha256,
+                )
+            self.assertEqual(bad_hash.exception.code, "artifact_hash_mismatch")
 
 
 class CalibrationInsufficientSupportTests(unittest.TestCase):

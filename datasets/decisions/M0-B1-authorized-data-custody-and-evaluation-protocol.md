@@ -5,8 +5,8 @@ Technical reference for B-owned data handling and evaluation boundaries. Canonic
 ## 1. Data scope and runtime scope checks
 
 - Data enter only within a declared `DatasetScope`: `scope_id`, `assignment_id`, `cohort_ids`, `cross_cohort_authorized`. Cross-cohort ingestion and resolution are refused with typed reason codes unless `cross_cohort_authorized` is true and every involved cohort is covered by `cohort_ids`. There are no grant, approval-actor, retention-expiry, or ledger requirements.
-- Runtime scope checks apply to the declared assignment/cohort scope; out-of-scope or uncovered requests fail with typed reason codes and return no raw content. Scope records contain no direct identifiers or credentials.
-- Public sample content is allowed in the repository. Private runtime content, identity data, credentials, and private scope records stay out of Git; repository records for private data carry only hashes, opaque identifiers, counts, labels, and span metadata. Identity mappings are never scoring, grouping, or reporting signals.
+- Runtime scope checks apply to the declared assignment/cohort scope; out-of-scope or uncovered requests fail with typed reason codes and return no raw content. Scope records contain no credentials, tokens, or secrets.
+- All datasets, samples, fixtures, splits, excerpts, and evidence are public data and may be committed to the repository and redistributed without approval, ledger, grant, custody, retention, or deletion gates. Credentials, tokens, and secrets are never committed. Identifiers and author keys are never model features; they may be used only for grouping, stratification, calibration scope, or audit.
 - [m1-synthetic-v1](../fixtures/m1-synthetic-v1/README.md) and the independent supplementary [m1-synthetic-v2](../fixtures/m1-synthetic-v2/README.md) are committed pure synthetic development-only samples with recorded generation provenance. Every row is `synthetic = true` and `split = train`; they contain no real content or test data and are never sole effectiveness evidence, a real M1 pilot, or package-schema acceptance evidence. Their fixture layout (including `adjudications.json` and `content_manifest.json` fixture shapes) is historical development-fixture layout, not the dataset package schema in section 4.
 
 ## 2. Label ontology, annotations, and hard negatives
@@ -16,7 +16,7 @@ Technical reference for B-owned data handling and evaluation boundaries. Canonic
 - Automated similarity, model scores, risk bands, and predictions never create or upgrade a label. `uncertain` stays `uncertain` and is excluded from positive/negative metrics or reported separately.
 - Six hard-negative classes are retained alongside the label and never merged into `copying_positive`: `StarterFileOrTemplate`, `CommonLibraryOrBoilerplate`, `CitedOrLicensedMaterial`, `PermittedGroupWork`, `PriorYearAuthorizedReuse`, `GeneratedCode`. `shared_source_negative` and `permitted_collaboration_negative` remain distinct labels. A non-null class attaches only to a negative label; `copying_positive` carries `null`, and `uncertain` remains outside class denominators.
 - `SplitProof.hard_negative_class_counts` records all six classes × `train`/`calibration`/`test` example counts, including zeros. A class absent from an evaluation split is a documented gap whose false-positive rate is unavailable, never `0.0`.
-- Annotation procedure: the human adjudicator sees the pair/group content and assignment policy definition, not similarity or model outputs; records one ontology label, applicable hard-negative class, rationale, ontology/definition versions, date, adjudicator identity, and supporting raw spans where shared content is claimed; unresolved spans are rejected with a typed reason code carrying no raw content; ambiguous cases are recorded as `uncertain`.
+- Annotation procedure: the human adjudicator sees the pair/group content and assignment policy definition, not similarity or model outputs; records one ontology label, applicable hard-negative class, rationale, ontology/definition versions, date, adjudicator identity, and supporting raw spans where shared content is claimed; unresolved spans are rejected with a typed reason code; ambiguous cases are recorded as `uncertain`.
 - Conflicting labels for the same unordered pair or adjudication `group_id` reject the batch with a typed reason code before acceptance or splitting. A new recorded human adjudication resolves the conflict with resolving adjudicator, date, definition version, rationale, and final label; prior records remain in version history. An ontology or definition change produces a new versioned dataset result rather than mutating an accepted one.
 
 ## 3. Splitting, near duplicates, and component IDs
@@ -47,7 +47,7 @@ Technical reference for B-owned data handling and evaluation boundaries. Canonic
 
 Ownership:
 
-- A (`model/`) owns the encoder, scoring, calibration, threshold inputs, evaluator, metric/ablation computation, and frozen artifact package with identifiers, content hashes, evaluator version/hash, metrics, slice definitions, bootstrap settings, compute-cost accounting, baseline/ablation configurations, seeds, and runtime environment. A never receives test content.
+- A (`model/`) owns the encoder, scoring, calibration, threshold inputs, evaluator, metric/ablation computation, and frozen artifact package with identifiers, content hashes, evaluator version/hash, metrics, slice definitions, bootstrap settings, compute-cost accounting, baseline/ablation configurations, seeds, and runtime environment. The model-development handoff to A contains no test split data, and model development does not use test data for fitting, calibration, ablation selection, or threshold tuning; B executes independent assessment on the frozen package after freeze.
 - Lead supplies the frozen `core/` pipeline, pair evidence and coverage records, exhaustive reference pairs, frozen pipeline/threshold versions, and local demo surface.
 - B supplies exchange rows, companion metadata (including `component_id`), adjudication gold spans, strata, split proof, and resolver; freezes the run plan; executes the model-owned evaluator read-only inside the B-controlled workspace; and packages the report. `datasets/` does not reimplement model metric or ablation logic.
 
@@ -69,6 +69,6 @@ Required ablations: exact-hash baseline; lexical/fuzzy baseline; whole-document 
 
 During M0–M1, `model/` is an independently debuggable `uv` Python project with no Rust build, binary, or service. From M2, Rust embeds CPython through PyO3, loads the interpreter and model once, and exchanges typed records in memory only — never through a subprocess, RPC, file, or pipe as the exchange boundary. Dataset fixtures and evaluation packages are offline artifacts, not a runtime bridge between `core/` and `model/`.
 
-Private data handling and resolver checks are in [M0-B2](M0-B2-authorization-ledger-and-access-cleanup-plan.md).
+Resolver and repository boundary checks are in [M0-B2](M0-B2-authorization-ledger-and-access-cleanup-plan.md).
 
 Prior OD-numbered open-decision entries and approval-state sections are superseded and removed; this note records technical protocol facts only and approves nothing.

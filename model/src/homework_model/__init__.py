@@ -16,6 +16,7 @@ from .calibration import (
     ReliabilityBin,
     SupportRecord,
     fit_calibrator,
+    load_calibration_report,
 )
 from .dataset import (
     CompanionMetadata,
@@ -131,6 +132,7 @@ __all__ = [
     "run_encoder_smoke",
     "extract_pair_features",
     "fit_calibrator",
+    "load_calibration_report",
     "load_encoder",
     "simple_encoder",
     "verify_frozen_package",

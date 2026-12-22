@@ -4,7 +4,7 @@ Operating rules for this repository. The product detects copying risk in text an
 
 ## Canonical specifications and ownership
 
-- `architecture.spec.md` owns cross-cutting requirements only: goal and proof boundary, global flow, privacy/security, reproducibility, project placement, implementation scope, and typed component boundaries. It contains the ownership index.
+- `architecture.spec.md` owns cross-cutting requirements only: goal and proof boundary, global flow, public-data scope and security, reproducibility, project placement, implementation scope, and typed component boundaries. It contains the ownership index.
 - Each subproject owns its requirements in `<dir>/<dir>.spec.md` paired with `<dir>/<dir>.task.md`: `core/`, `model/`, `datasets/`, `server/`, `web/`, `docs/`. A requirement is normative in the document that owns it per the root ownership index.
 - Requirements carry stable `REQ-NNN` IDs and explicit acceptance criteria. IDs are permanent: never renumber or reuse them; supersede in place and note the replacement. Former `REQ-069` is reserved and must not be reused.
 - Do not duplicate requirements between root and local specs. The spec mandates stacks and boundaries only where a requirement fixes them; do not prescribe extra packages, versions, or unrelated technology, and keep unspecified choices free. No commands are invented here: use only runtimes, package managers, and commands the repository already configures or documents.
@@ -58,7 +58,7 @@ Any change must keep these invariants true; update the owning spec and tests if 
 - **Evidence for human review:** outputs are review evidence, not verdicts. Never present a score as proof of misconduct, never auto-penalize, and always keep the evidence (matched spans, similarity basis, caveats) inspectable by a human reviewer.
 - **Determinism:** identical inputs and configuration produce identical results. No hidden randomness, clock dependence, or order-dependent scoring.
 - **Thresholds and metrics:** do not tune, reinterpret, or silently change similarity thresholds, normalization, or scoring outside an approved spec update.
-- **Privacy:** collect and retain the minimum data needed. Do not upload submissions to external services, add telemetry, or persist raw student content or identifiers beyond what the approved workflow requires. Redact identifiers in logs and exported evidence, and keep access limited to what the spec allows.
+- **Public datasets and security:** all datasets, samples, and splits are public data; dataset privacy is out of scope (no mandatory pseudonymization, identifier/record suppression, masking, excerpt hiding, privacy-only authorization, dataset encryption/retention/custody/grant/approval/deletion gate, or aggregate-only reporting). Keep service authentication, write permissions, scope integrity, offline operation, file safety, testing isolation, scientific exclusions, and no product activation; never commit or log secrets, credentials, or internal diagnostics, add no unnecessary logging, data, or response fields, and preserve normal pagination/list/detail, error shape, and assignment/cohort scope.
 
 ## Public language (REQ-061)
 
@@ -80,7 +80,7 @@ Any change must keep these invariants true; update the owning spec and tests if 
 ## Refactors vs. behavior changes
 
 - **Refactor:** no intended change to observable behavior, outputs, thresholds, or data handling. All affected `REQ-NNN` acceptance criteria and invariants must remain satisfied; existing focused tests must still pass. No spec update is needed unless an observable contract actually changes — if you cannot show that it does not, treat it as a behavior change.
-- **Behavior change:** any change to outputs, scoring, cohort rules, evidence format, persistence, privacy handling, or error behavior. Follow step 2 above: update the owning spec (or root spec for cross-cutting changes) and its tracker, obtain approval before code.
+- **Behavior change:** any change to outputs, scoring, cohort rules, evidence format, persistence, data handling, or error behavior. Follow step 2 above: update the owning spec (or root spec for cross-cutting changes) and its tracker, obtain approval before code.
 - **Bug fix:** if the code violates an existing `REQ-NNN` in its owning spec and the spec is clear, fix the code and add or tighten the focused test. If the spec itself is ambiguous or wrong, use the behavior-change path instead.
 
 ## Docs-only work

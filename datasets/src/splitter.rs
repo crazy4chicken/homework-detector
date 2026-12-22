@@ -764,6 +764,21 @@ impl DeterministicGroupedSplitter {
         if policy.policy_version != crate::GROUPED_SPLIT_POLICY_VERSION {
             return Err(DatasetError::InvalidInput("unsupported_policy_version"));
         }
+        let expected_example_ids: BTreeSet<&str> = dataset
+            .examples
+            .iter()
+            .map(|example| example.example_id.as_str())
+            .collect();
+        for example_id in &expected_example_ids {
+            if !documents.contains_key(*example_id) {
+                return Err(DatasetError::InvalidInput("missing_example_files"));
+            }
+        }
+        for example_id in documents.keys() {
+            if !expected_example_ids.contains(example_id.as_str()) {
+                return Err(DatasetError::InvalidInput("unknown_example"));
+            }
+        }
         let mut annotated = dataset.clone();
         let detection = crate::detect_near_duplicates(documents)?;
         detection.attach_to_dataset(&mut annotated);
