@@ -1,0 +1,97 @@
+{
+  "real-ex-001": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-001"
+  },
+  "real-ex-002": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-002"
+  },
+  "real-ex-003": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-003"
+  },
+  "real-ex-004": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-004"
+  },
+  "real-ex-005": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-005"
+  },
+  "real-ex-006": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-006"
+  },
+  "real-ex-007": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-007"
+  },
+  "real-ex-008": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-008"
+  },
+  "real-ex-009": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-009"
+  },
+  "real-ex-010": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-010"
+  },
+  "real-ex-011": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-011"
+  },
+  "real-ex-012": {
+    "hard_negative_class": "CommonLibraryOrBoilerplate",
+    "synthetic": false,
+    "adjudication_id": "real-adj-012"
+  },
+  "real-ex-013": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-013"
+  },
+  "real-ex-014": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-014"
+  },
+  "real-ex-015": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-015"
+  },
+  "real-ex-016": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-016"
+  },
+  "real-ex-017": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-017"
+  },
+  "real-ex-018": {
+    "hard_negative_class": "CommonLibraryOrBoilerplate",
+    "synthetic": false,
+    "adjudication_id": "real-adj-018"
+  },
+  "real-ex-019": {
+    "hard_negative_class": null,
+    "synthetic": false,
+    "adjudication_id": "real-adj-019"
+  }
+}

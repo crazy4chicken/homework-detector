@@ -1,0 +1,264 @@
+{
+  "files": [
+    {
+      "file_id": "real-file-001",
+      "submission_id": "cmp-q1-1-1",
+      "path": "content/cmp-q1-1-1/real-file-001.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "ceffcd72cfed1d3c8b7915d364b47d641deb9edb63b0caba6d5120eebaf4ebb4",
+      "byte_length": 1228,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-002",
+      "submission_id": "cmp-q1-1-2",
+      "path": "content/cmp-q1-1-2/real-file-002.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "63fe07e48b3ee89fb86906812cb12dbc3bdde3272e53dbb0131a0ab4a319f2a7",
+      "byte_length": 1129,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-003",
+      "submission_id": "cmp-q1-1-3",
+      "path": "content/cmp-q1-1-3/real-file-003.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "182c097267168896a17d3cce54fa9d86379837a5991c771b9f1031b1d922f7b0",
+      "byte_length": 1253,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-004",
+      "submission_id": "cmp-q1-2-1",
+      "path": "content/cmp-q1-2-1/real-file-004.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "0462bdeb07c9fa55166719320c1c6ba30b03a067253bbfa4965a34ca40efb214",
+      "byte_length": 1093,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-005",
+      "submission_id": "cmp-q1-2-2",
+      "path": "content/cmp-q1-2-2/real-file-005.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "dbf5cbe1c92f81b863f22b18bc29623acc7e365ae681620b771c1e2442e3d624",
+      "byte_length": 932,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-006",
+      "submission_id": "cmp-q1-2-3",
+      "path": "content/cmp-q1-2-3/real-file-006.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "bbf3e9bd6225acf555617840bc88e2b92696b64f3179f64ae99b45ddd667e3b7",
+      "byte_length": 678,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-007",
+      "submission_id": "cmp-q1-3-1",
+      "path": "content/cmp-q1-3-1/real-file-007.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "4a2258d9150b74d7d3286614f6abde587aadd8c887904249159324ea7e55de6e",
+      "byte_length": 937,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-008",
+      "submission_id": "cmp-q1-3-2",
+      "path": "content/cmp-q1-3-2/real-file-008.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "8bd850722aec852d832c9ed166c48cac92a1e8b1bb8206f815610466abb0307e",
+      "byte_length": 582,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-009",
+      "submission_id": "cmp-q1-3-3",
+      "path": "content/cmp-q1-3-3/real-file-009.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "ee5705d279f011b2626f8bfb0518e7c3ad09f9c59bb6ace84aec632729016f92",
+      "byte_length": 705,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-010",
+      "submission_id": "cmp-q2-1-1",
+      "path": "content/cmp-q2-1-1/real-file-010.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "ec517f93e38f179f0ede23c1b6c3499d273d778aa4929c83188a84293ce32338",
+      "byte_length": 554,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-011",
+      "submission_id": "cmp-q2-1-2",
+      "path": "content/cmp-q2-1-2/real-file-011.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "663bbedd40affd46076813fb96f9f04cb3ea7cfb92e54d528b544a20599b5c75",
+      "byte_length": 675,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-012",
+      "submission_id": "cmp-q2-2-1",
+      "path": "content/cmp-q2-2-1/real-file-012.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "9df1b758a217e0b50499d70b1e2efae36d42ed44fbc5ef44524fb89aedd6920b",
+      "byte_length": 572,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-013",
+      "submission_id": "cmp-q2-2-2",
+      "path": "content/cmp-q2-2-2/real-file-013.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "1c50f46a157371a7c2c55725b3775d66d076863e1e413e1155bd59f60e5fc04d",
+      "byte_length": 635,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-014",
+      "submission_id": "cmp-q2-2-3",
+      "path": "content/cmp-q2-2-3/real-file-014.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "19beb47baf642d3057f92416b72960d3aac7305938384a89bd159a3c3b613581",
+      "byte_length": 585,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-015",
+      "submission_id": "cmp-q2-3-1",
+      "path": "content/cmp-q2-3-1/real-file-015.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "2d7c738839e2621510ce2f033c68dac533b6637be1b4c4a0cc4f85a4dd0c8373",
+      "byte_length": 793,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-016",
+      "submission_id": "cmp-q2-3-2",
+      "path": "content/cmp-q2-3-2/real-file-016.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "9bbaeb3b744606ec64f383e3cc15750d378bd5ade19bb5fc9cce4ad9a7ce83b8",
+      "byte_length": 776,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-017",
+      "submission_id": "cmp-q2-4-1",
+      "path": "content/cmp-q2-4-1/real-file-017.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "74b61298535705913b9cf78e07d85ad4f1761b15dbfbfb6dc18e2aec44e626d3",
+      "byte_length": 645,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-018",
+      "submission_id": "cmp-q2-4-2",
+      "path": "content/cmp-q2-4-2/real-file-018.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "a0f907bd7fe9a0d4e38f3f91f2d7c3810ac4ff9332d1465f0654dcd3dc8d0afa",
+      "byte_length": 754,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-019",
+      "submission_id": "cmp-q2-4-3",
+      "path": "content/cmp-q2-4-3/real-file-019.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "dfc52d4f477bd9976f10f68b5c7af73899ebf2c2550532a8f7726fb689787bf5",
+      "byte_length": 731,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-020",
+      "submission_id": "ref-q1-1",
+      "path": "content/ref-q1-1/real-file-020.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "42a7b3336f5a7ea05a6af4a8612ee85997cbc7364e1d9f3b86c9cdb523afc8bf",
+      "byte_length": 1019,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-021",
+      "submission_id": "ref-q1-2",
+      "path": "content/ref-q1-2/real-file-021.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "818d8720a07cc9b5a89832185a7891b81fcd602bb4ae7de7a24f9fa025c7d285",
+      "byte_length": 1489,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-022",
+      "submission_id": "ref-q1-3",
+      "path": "content/ref-q1-3/real-file-022.txt",
+      "media_type": "text",
+      "language": "zh-CN",
+      "content_sha256": "dd5f0d7bdb8373525d44f6c2f704773a96d80d71879dbb42aec33331a63c13ce",
+      "byte_length": 1160,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-023",
+      "submission_id": "ref-q2-1",
+      "path": "content/ref-q2-1/real-file-023.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "ca7616c08f7ab9e265828773d926e8b29687fe71ee12172d79785432d471911f",
+      "byte_length": 696,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-024",
+      "submission_id": "ref-q2-2",
+      "path": "content/ref-q2-2/real-file-024.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "48fe18d6e585dd1723d54755a43190ff6b042dc1b05ae8da9763795dad299bce",
+      "byte_length": 624,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-025",
+      "submission_id": "ref-q2-3",
+      "path": "content/ref-q2-3/real-file-025.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "c3f90948c056d4bc395927353cebb5cd9bd74aecca676570a2ad2bb9ef39569e",
+      "byte_length": 726,
+      "synthetic": false
+    },
+    {
+      "file_id": "real-file-026",
+      "submission_id": "ref-q2-4",
+      "path": "content/ref-q2-4/real-file-026.cpp",
+      "media_type": "code",
+      "language": "zh-CN",
+      "content_sha256": "b2e183afd1670c2c3467f1115cf485d22c4103084b0a4e896ac8af48587d276b",
+      "byte_length": 433,
+      "synthetic": false
+    }
+  ]
+}

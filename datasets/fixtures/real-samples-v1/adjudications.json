@@ -1,0 +1,420 @@
+{
+  "real-adj-001": {
+    "adjudication_id": "real-adj-001",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. The two Chinese answers to the same sub-question have normalized sequence ratio 0.562 (longest common normalized run 13 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-020",
+        "content_sha256": "42a7b3336f5a7ea05a6af4a8612ee85997cbc7364e1d9f3b86c9cdb523afc8bf",
+        "start_byte": 0,
+        "end_byte": 1019
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-001",
+        "content_sha256": "ceffcd72cfed1d3c8b7915d364b47d641deb9edb63b0caba6d5120eebaf4ebb4",
+        "start_byte": 0,
+        "end_byte": 1228
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-002": {
+    "adjudication_id": "real-adj-002",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.395 is below the 0.50 review threshold and the longest common normalized run is only 13 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-020",
+        "content_sha256": "42a7b3336f5a7ea05a6af4a8612ee85997cbc7364e1d9f3b86c9cdb523afc8bf",
+        "start_byte": 0,
+        "end_byte": 1019
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-002",
+        "content_sha256": "63fe07e48b3ee89fb86906812cb12dbc3bdde3272e53dbb0131a0ab4a319f2a7",
+        "start_byte": 0,
+        "end_byte": 1129
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-003": {
+    "adjudication_id": "real-adj-003",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.493 is below the 0.50 review threshold and the longest common normalized run is only 13 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-020",
+        "content_sha256": "42a7b3336f5a7ea05a6af4a8612ee85997cbc7364e1d9f3b86c9cdb523afc8bf",
+        "start_byte": 0,
+        "end_byte": 1019
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-003",
+        "content_sha256": "182c097267168896a17d3cce54fa9d86379837a5991c771b9f1031b1d922f7b0",
+        "start_byte": 0,
+        "end_byte": 1253
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-004": {
+    "adjudication_id": "real-adj-004",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. The two Chinese answers to the same sub-question have normalized sequence ratio 0.511 (longest common normalized run 10 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-021",
+        "content_sha256": "818d8720a07cc9b5a89832185a7891b81fcd602bb4ae7de7a24f9fa025c7d285",
+        "start_byte": 0,
+        "end_byte": 1489
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-004",
+        "content_sha256": "0462bdeb07c9fa55166719320c1c6ba30b03a067253bbfa4965a34ca40efb214",
+        "start_byte": 0,
+        "end_byte": 1093
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-005": {
+    "adjudication_id": "real-adj-005",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.268 is below the 0.50 review threshold and the longest common normalized run is only 7 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-021",
+        "content_sha256": "818d8720a07cc9b5a89832185a7891b81fcd602bb4ae7de7a24f9fa025c7d285",
+        "start_byte": 0,
+        "end_byte": 1489
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-005",
+        "content_sha256": "dbf5cbe1c92f81b863f22b18bc29623acc7e365ae681620b771c1e2442e3d624",
+        "start_byte": 0,
+        "end_byte": 932
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-006": {
+    "adjudication_id": "real-adj-006",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.275 is below the 0.50 review threshold and the longest common normalized run is only 5 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-021",
+        "content_sha256": "818d8720a07cc9b5a89832185a7891b81fcd602bb4ae7de7a24f9fa025c7d285",
+        "start_byte": 0,
+        "end_byte": 1489
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-006",
+        "content_sha256": "bbf3e9bd6225acf555617840bc88e2b92696b64f3179f64ae99b45ddd667e3b7",
+        "start_byte": 0,
+        "end_byte": 678
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-007": {
+    "adjudication_id": "real-adj-007",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. The two Chinese answers to the same sub-question have normalized sequence ratio 0.657 (longest common normalized run 17 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-022",
+        "content_sha256": "dd5f0d7bdb8373525d44f6c2f704773a96d80d71879dbb42aec33331a63c13ce",
+        "start_byte": 0,
+        "end_byte": 1160
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-007",
+        "content_sha256": "4a2258d9150b74d7d3286614f6abde587aadd8c887904249159324ea7e55de6e",
+        "start_byte": 0,
+        "end_byte": 937
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-008": {
+    "adjudication_id": "real-adj-008",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.399 is below the 0.50 review threshold and the longest common normalized run is only 6 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-022",
+        "content_sha256": "dd5f0d7bdb8373525d44f6c2f704773a96d80d71879dbb42aec33331a63c13ce",
+        "start_byte": 0,
+        "end_byte": 1160
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-008",
+        "content_sha256": "8bd850722aec852d832c9ed166c48cac92a1e8b1bb8206f815610466abb0307e",
+        "start_byte": 0,
+        "end_byte": 582
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-009": {
+    "adjudication_id": "real-adj-009",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.409 is below the 0.50 review threshold and the longest common normalized run is only 10 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-022",
+        "content_sha256": "dd5f0d7bdb8373525d44f6c2f704773a96d80d71879dbb42aec33331a63c13ce",
+        "start_byte": 0,
+        "end_byte": 1160
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-009",
+        "content_sha256": "ee5705d279f011b2626f8bfb0518e7c3ad09f9c59bb6ace84aec632729016f92",
+        "start_byte": 0,
+        "end_byte": 705
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-010": {
+    "adjudication_id": "real-adj-010",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.712 (token sequence ratio 0.726; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-023",
+        "content_sha256": "ca7616c08f7ab9e265828773d926e8b29687fe71ee12172d79785432d471911f",
+        "start_byte": 0,
+        "end_byte": 696
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-010",
+        "content_sha256": "ec517f93e38f179f0ede23c1b6c3499d273d778aa4929c83188a84293ce32338",
+        "start_byte": 0,
+        "end_byte": 554
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-011": {
+    "adjudication_id": "real-adj-011",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.716 (token sequence ratio 0.718; longest common normalized run 99 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-023",
+        "content_sha256": "ca7616c08f7ab9e265828773d926e8b29687fe71ee12172d79785432d471911f",
+        "start_byte": 0,
+        "end_byte": 696
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-011",
+        "content_sha256": "663bbedd40affd46076813fb96f9f04cb3ea7cfb92e54d528b544a20599b5c75",
+        "start_byte": 0,
+        "end_byte": 675
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-012": {
+    "adjudication_id": "real-adj-012",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.438 is below the 0.50 review threshold. The observed overlap is confined to C++ interface boilerplate required by the exercise (class Solution, ListNode* rotateRight(ListNode*, int), nullptr/NULL checks and standard linked-list idioms), which is explainable by a common starter or common library idiom. No evidence beyond that boilerplate warrants copying review; hard class CommonLibraryOrBoilerplate.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-024",
+        "content_sha256": "48fe18d6e585dd1723d54755a43190ff6b042dc1b05ae8da9763795dad299bce",
+        "start_byte": 0,
+        "end_byte": 624
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-012",
+        "content_sha256": "9df1b758a217e0b50499d70b1e2efae36d42ed44fbc5ef44524fb89aedd6920b",
+        "start_byte": 0,
+        "end_byte": 572
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-013": {
+    "adjudication_id": "real-adj-013",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.520 (token sequence ratio 0.510; longest common normalized run 83 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-024",
+        "content_sha256": "48fe18d6e585dd1723d54755a43190ff6b042dc1b05ae8da9763795dad299bce",
+        "start_byte": 0,
+        "end_byte": 624
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-013",
+        "content_sha256": "1c50f46a157371a7c2c55725b3775d66d076863e1e413e1155bd59f60e5fc04d",
+        "start_byte": 0,
+        "end_byte": 635
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-014": {
+    "adjudication_id": "real-adj-014",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.571 (token sequence ratio 0.483; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-024",
+        "content_sha256": "48fe18d6e585dd1723d54755a43190ff6b042dc1b05ae8da9763795dad299bce",
+        "start_byte": 0,
+        "end_byte": 624
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-014",
+        "content_sha256": "19beb47baf642d3057f92416b72960d3aac7305938384a89bd159a3c3b613581",
+        "start_byte": 0,
+        "end_byte": 585
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-015": {
+    "adjudication_id": "real-adj-015",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.599 (token sequence ratio 0.597; longest common normalized run 84 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-025",
+        "content_sha256": "c3f90948c056d4bc395927353cebb5cd9bd74aecca676570a2ad2bb9ef39569e",
+        "start_byte": 0,
+        "end_byte": 726
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-015",
+        "content_sha256": "2d7c738839e2621510ce2f033c68dac533b6637be1b4c4a0cc4f85a4dd0c8373",
+        "start_byte": 0,
+        "end_byte": 793
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-016": {
+    "adjudication_id": "real-adj-016",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.737 (token sequence ratio 0.773; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-025",
+        "content_sha256": "c3f90948c056d4bc395927353cebb5cd9bd74aecca676570a2ad2bb9ef39569e",
+        "start_byte": 0,
+        "end_byte": 726
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-016",
+        "content_sha256": "9bbaeb3b744606ec64f383e3cc15750d378bd5ade19bb5fc9cce4ad9a7ce83b8",
+        "start_byte": 0,
+        "end_byte": 776
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-017": {
+    "adjudication_id": "real-adj-017",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.772 (token sequence ratio 0.755; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-026",
+        "content_sha256": "b2e183afd1670c2c3467f1115cf485d22c4103084b0a4e896ac8af48587d276b",
+        "start_byte": 0,
+        "end_byte": 433
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-017",
+        "content_sha256": "74b61298535705913b9cf78e07d85ad4f1761b15dbfbfb6dc18e2aec44e626d3",
+        "start_byte": 0,
+        "end_byte": 645
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-018": {
+    "adjudication_id": "real-adj-018",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.493 is below the 0.50 review threshold. The observed overlap is confined to C++ interface boilerplate required by the exercise (class Solution, ListNode* rotateRight(ListNode*, int), nullptr/NULL checks and standard linked-list idioms), which is explainable by a common starter or common library idiom. No evidence beyond that boilerplate warrants copying review; hard class CommonLibraryOrBoilerplate.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-026",
+        "content_sha256": "b2e183afd1670c2c3467f1115cf485d22c4103084b0a4e896ac8af48587d276b",
+        "start_byte": 0,
+        "end_byte": 433
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-018",
+        "content_sha256": "a0f907bd7fe9a0d4e38f3f91f2d7c3810ac4ff9332d1465f0654dcd3dc8d0afa",
+        "start_byte": 0,
+        "end_byte": 754
+      }
+    ],
+    "group_id": null
+  },
+  "real-adj-019": {
+    "adjudication_id": "real-adj-019",
+    "definition_version": "homework-ontology/1",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.757 (token sequence ratio 0.754; longest common normalized run 95 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
+    "supporting_spans": [
+      {
+        "side": "left",
+        "file_id": "real-file-026",
+        "content_sha256": "b2e183afd1670c2c3467f1115cf485d22c4103084b0a4e896ac8af48587d276b",
+        "start_byte": 0,
+        "end_byte": 433
+      },
+      {
+        "side": "right",
+        "file_id": "real-file-019",
+        "content_sha256": "dfc52d4f477bd9976f10f68b5c7af73899ebf2c2550532a8f7726fb689787bf5",
+        "start_byte": 0,
+        "end_byte": 731
+      }
+    ],
+    "group_id": null
+  }
+}
