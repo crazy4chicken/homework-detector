@@ -1152,6 +1152,33 @@ class ModelEvaluator:
 
         frozen_threshold = self._context.frozen_threshold
         if frozen_threshold is not None:
+            calibrator = self._calibrator
+            report = calibrator.report if calibrator is not None else None
+            verified = (
+                calibrator is not None
+                and report is not None
+                and calibrator.artifact_id == frozen_threshold.calibration_artifact_id
+                and calibrator.artifact_sha256 == frozen_threshold.calibration_artifact_sha256
+                and report.artifact_id == frozen_threshold.calibration_artifact_id
+                and report.artifact_sha256 == frozen_threshold.calibration_artifact_sha256
+                and report.quality.status == "ok"
+                and report.support.get("global") is not None
+                and report.support["global"].supported
+            )
+            if not verified:
+                precision_target = {
+                    "target_precision": frozen_threshold.target_precision,
+                    "raw_score_threshold": frozen_threshold.raw_score_threshold,
+                    "calibration_artifact_id": frozen_threshold.calibration_artifact_id,
+                    "calibration_artifact_sha256": frozen_threshold.calibration_artifact_sha256,
+                    "recall_at_target_precision": None,
+                    "precision_at_target_precision": None,
+                    "status": "unavailable",
+                    "fallback_to": fallback_to,
+                    "fallback_output": None,
+                }
+                frozen_threshold = None
+        if frozen_threshold is not None:
             recall_at_threshold = _estimate(
                 rows,
                 lambda resampled: _recall_at_score_threshold(
