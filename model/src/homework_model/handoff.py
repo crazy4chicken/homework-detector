@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import debug as _debug
-from ._canonical import sha256_hex
+from ._canonical import normalized_text_sha256
 from .errors import ArtifactError
 from .evaluation import REQUIRED_ABLATION_FAMILIES, EVALUATOR_VERSION, EvaluationConfig
 
@@ -54,14 +54,14 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
         raise ArtifactError("manifest is missing uv_lock_sha256", code="missing_lockfile_hash")
     if lock_hash != "unavailable":
         lock_path = _package_root() / "uv.lock"
-        if not lock_path.is_file() or sha256_hex(lock_path.read_bytes()) != lock_hash:
+        if not lock_path.is_file() or normalized_text_sha256(lock_path.read_bytes()) != lock_hash:
             raise ArtifactError("uv.lock hash does not match frozen manifest", code="lockfile_hash_mismatch")
     protocol_hash = manifest.get("protocol_sha256")
     if not isinstance(protocol_hash, str) or not protocol_hash:
         raise ArtifactError("manifest is missing protocol_sha256", code="missing_protocol_hash")
     if protocol_hash != "unavailable":
         protocol_path = _package_root() / "evaluation-protocol.md"
-        if not protocol_path.is_file() or sha256_hex(protocol_path.read_bytes()) != protocol_hash:
+        if not protocol_path.is_file() or normalized_text_sha256(protocol_path.read_bytes()) != protocol_hash:
             raise ArtifactError("evaluation protocol hash does not match manifest", code="protocol_hash_mismatch")
     ablation_families = manifest.get("ablation_families")
     if not isinstance(ablation_families, list) or set(ablation_families) != set(REQUIRED_ABLATION_FAMILIES):

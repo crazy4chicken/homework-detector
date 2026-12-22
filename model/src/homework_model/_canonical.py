@@ -11,6 +11,7 @@ from typing import Any
 
 __all__ = [
     "canonical_json",
+    "normalized_text_sha256",
     "round_f32",
     "sha256_hex",
     "to_jsonable",
@@ -31,6 +32,11 @@ def canonical_json(value: Any) -> bytes:
 def sha256_hex(data: bytes) -> str:
     """Return the lowercase hexadecimal SHA-256 digest of ``data``."""
     return hashlib.sha256(data).hexdigest()
+
+
+def normalized_text_sha256(data: bytes) -> str:
+    """Hash text content with CRLF normalized to LF for checkout-independent hashes."""
+    return sha256_hex(data.replace(b"\r\n", b"\n"))
 
 
 def round_f32(value: float) -> float:
