@@ -45,6 +45,10 @@ export default defineConfig({
   markdown: {
     codeCopyButtonTitle: '复制代码',
   },
+  transformHead(ctx) {
+    if (ctx.page !== '404.md') return
+    return [['meta', { name: 'description', content: '页面未找到' }]]
+  },
   vite: {
     plugins: [themeLabelPlugin],
   },
