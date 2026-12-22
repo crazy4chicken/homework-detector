@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use crate::json::{JsonValue, parse_json_bytes};
 use crate::{
-    DatasetError, DatasetScope, PackageFileReference, PackageKind, PackageManifest,
-    PackageSubmission,
+    ContentManifest, ContentManifestEntry, DatasetError, DatasetScope, DatasetSplitExchange, Label,
+    PackageFileReference, PackageKind, PackageManifest, PackageSubmission, Side, Split,
+    SplitExample,
 };
 
 fn malformed() -> DatasetError {
@@ -127,6 +128,91 @@ pub fn decode_package_manifest(raw: &[u8]) -> Result<PackageManifest, DatasetErr
     manifest.validate()?;
     if manifest.to_json_bytes() != raw {
         return Err(DatasetError::InvalidInput("non_canonical_package_manifest"));
+    }
+    Ok(manifest)
+}
+
+fn decode_side(value: &JsonValue, malformed_error: DatasetError) -> Result<Side, DatasetError> {
+    match value.as_str() {
+        Some("left") => Ok(Side::Left),
+        Some("right") => Ok(Side::Right),
+        _ => Err(malformed_error),
+    }
+}
+
+fn decode_label(value: &JsonValue) -> Result<Label, DatasetError> {
+    let value = value.as_str().ok_or_else(malformed)?;
+    Label::ALL
+        .into_iter()
+        .find(|label| label.as_str() == value)
+        .ok_or_else(malformed)
+}
+
+fn decode_split(value: &JsonValue) -> Result<Split, DatasetError> {
+    let value = value.as_str().ok_or_else(malformed)?;
+    match value {
+        "train" => Ok(Split::Train),
+        "calibration" => Ok(Split::Calibration),
+        "test" => Ok(Split::Test),
+        _ => Err(malformed()),
+    }
+}
+
+/// Decode `exchange.json` and require the exact canonical serialization.
+pub fn decode_exchange_json(raw: &[u8]) -> Result<DatasetSplitExchange, DatasetError> {
+    let value = parse_json_bytes(raw)?;
+    let object = as_object(&value)?;
+    let rows = match field(object, "examples")? {
+        JsonValue::Array(items) => items
+            .iter()
+            .map(|item| {
+                let row = as_object(item)?;
+                Ok(SplitExample {
+                    example_id: string_field(row, "example_id")?,
+                    left_id: string_field(row, "left_id")?,
+                    right_id: string_field(row, "right_id")?,
+                    label: decode_label(field(row, "label")?)?,
+                    split: decode_split(field(row, "split")?)?,
+                    source_group_id: string_field(row, "source_group_id")?,
+                })
+            })
+            .collect::<Result<Vec<_>, DatasetError>>()?,
+        _ => return Err(malformed()),
+    };
+    let exchange = DatasetSplitExchange { examples: rows };
+    if exchange.to_json_string().as_bytes() != raw {
+        return Err(DatasetError::InvalidInput("non_canonical_exchange_json"));
+    }
+    Ok(exchange)
+}
+
+/// Decode `content_manifest.json` and require the exact canonical serialization.
+pub fn decode_content_manifest_json(raw: &[u8]) -> Result<ContentManifest, DatasetError> {
+    let value = parse_json_bytes(raw)?;
+    let object = as_object(&value)?;
+    let error = malformed();
+    let entries = match field(object, "entries")? {
+        JsonValue::Array(items) => items
+            .iter()
+            .map(|item| {
+                let entry = as_object(item)?;
+                Ok(ContentManifestEntry {
+                    example_id: string_field(entry, "example_id")?,
+                    side: decode_side(field(entry, "side")?, error.clone())?,
+                    file_id: string_field(entry, "file_id")?,
+                    cohort_id: string_field(entry, "cohort_id")?,
+                    content_sha256: string_field(entry, "content_sha256")?,
+                    byte_length: u64_field(entry, "byte_length")?,
+                })
+            })
+            .collect::<Result<Vec<_>, DatasetError>>()?,
+        _ => return Err(malformed()),
+    };
+    let manifest = ContentManifest { entries };
+    if manifest.to_json_string().as_bytes() != raw {
+        return Err(DatasetError::InvalidInput(
+            "non_canonical_content_manifest_json",
+        ));
     }
     Ok(manifest)
 }

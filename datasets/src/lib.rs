@@ -37,7 +37,7 @@ pub use package::{
     read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
     validate_content_manifest, verify_package_digests, write_package_files,
 };
-pub use reader::decode_package_manifest;
+pub use reader::{decode_content_manifest_json, decode_exchange_json, decode_package_manifest};
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{
     AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,
@@ -87,6 +87,14 @@ pub enum Label {
 }
 
 impl Label {
+    pub const ALL: [Self; 5] = [
+        Self::CopyingPositive,
+        Self::SharedSourceNegative,
+        Self::PermittedCollaborationNegative,
+        Self::UnrelatedNegative,
+        Self::Uncertain,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CopyingPositive => "copying_positive",

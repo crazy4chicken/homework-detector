@@ -7,9 +7,10 @@ use homework_datasets::{
     MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
     PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
-    build_full_package_files, companion_metadata_to_json_string, decode_package_manifest,
-    read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
-    validate_content_manifest, verify_package_digests, write_package_files,
+    build_full_package_files, companion_metadata_to_json_string, decode_content_manifest_json,
+    decode_exchange_json, decode_package_manifest, read_package_files,
+    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
+    verify_package_digests, write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -689,6 +690,18 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
     );
     let verified = verify_package_digests(&files).expect("canonical package digests should verify");
     assert_eq!(verified, expected_digest);
+    assert_eq!(
+        decode_package_manifest(&files["manifest.json"]).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        decode_exchange_json(&files["exchange.json"]).unwrap(),
+        calibration_exchange()
+    );
+    assert_eq!(
+        decode_content_manifest_json(&files["content_manifest.json"]).unwrap(),
+        content_manifest
+    );
     let mut tampered = files.clone();
     tampered.get_mut("content/sample.txt").unwrap().push(b'x');
     assert_eq!(
