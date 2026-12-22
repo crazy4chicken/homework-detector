@@ -2,6 +2,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener as StdTcpListener, TcpStream},
+    os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
@@ -12,7 +13,7 @@ use std::{
 };
 
 use axum::Router;
-use homework_server::{openapi, openapi_json, router};
+use homework_server::{foundation::Store, openapi, openapi_json, router};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, task::JoinHandle};
 
@@ -143,6 +144,11 @@ async fn http(
         .expect("HTTP client task")
 }
 
+fn router_for(web_dir: Option<PathBuf>) -> Router {
+    let store = Store::create(Path::new(":memory:")).expect("create in-memory store");
+    router(web_dir, store)
+}
+
 async fn start_router(app: Router) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -161,13 +167,13 @@ async fn stop(server: JoinHandle<()>) {
     let _ = server.await;
 }
 
-struct TempWebDir {
+struct TempDir {
     path: PathBuf,
 }
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-impl TempWebDir {
+impl TempDir {
     fn new() -> Self {
         let unique = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -185,9 +191,13 @@ impl TempWebDir {
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
 }
 
-impl Drop for TempWebDir {
+impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -279,6 +289,34 @@ fn run_server(args: &[&str]) -> Output {
     run_bounded(command, PROCESS_TIMEOUT)
 }
 
+fn run_server_in(dir: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(server_bin());
+    command.current_dir(dir);
+    command.args(args);
+    run_bounded(command, PROCESS_TIMEOUT)
+}
+
+fn adjacent_bootstrap(db: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.bootstrap", db.to_string_lossy()))
+}
+
+fn assert_web_dir_overlap_rejected(output: Output, forbidden: &[&Path]) {
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("stderr UTF-8");
+    assert_eq!(stderr, "配置无效\n");
+    for path in forbidden {
+        let text = path.to_string_lossy().into_owned();
+        assert!(!stderr.contains(text.as_str()), "stderr={stderr:?}");
+        assert!(!path.exists(), "preflight must not create {}", path.display());
+    }
+}
+
 struct ChildGuard {
     child: Option<Child>,
 }
@@ -304,6 +342,7 @@ impl Drop for ChildGuard {
 
 const INDEX_HTML: &str = "<!doctype html><html><body>webui-index</body></html>";
 const APP_JS: &str = "window.__webuiLoaded = true;\n";
+const SERVER_USAGE: &str = "用法：server --bind <loopback:port> [--db <path>] [--web-dir <path>]";
 
 fn assert_health_response(response: &HttpResponse) {
     assert_eq!(response.status, 200);
@@ -314,9 +353,19 @@ fn assert_health_response(response: &HttpResponse) {
     assert_eq!(parsed, json!({"status": "ok"}));
 }
 
+fn assert_response_clean(response: &HttpResponse, secrets: &[&str]) {
+    let body = response.body_text();
+    for secret in secrets {
+        assert!(
+            !body.contains(*secret),
+            "response leaked protected content: {body}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_route_returns_exact_documented_json() {
-    let (addr, server) = start_router(router(None)).await;
+    let (addr, server) = start_router(router_for(None)).await;
 
     let response = http(addr, "GET", "/api/v1/health", None).await;
     assert_health_response(&response);
@@ -339,7 +388,7 @@ async fn openapi_route_matches_generator_and_export_stdout() {
         export_json
     );
 
-    let (addr, server) = start_router(router(None)).await;
+    let (addr, server) = start_router(router_for(None)).await;
     for _ in 0..2 {
         let response = http(addr, "GET", "/api/v1/openapi.json", None).await;
         assert_eq!(response.status, 200);
@@ -355,7 +404,7 @@ async fn openapi_route_matches_generator_and_export_stdout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_routes_reject_non_get_methods_with_405_and_allow_get() {
-    let (addr, server) = start_router(router(None)).await;
+    let (addr, server) = start_router(router_for(None)).await;
     for path in ["/api/v1/health", "/api/v1/openapi.json"] {
         for method in ["HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
             let response = http(addr, method, path, None).await;
@@ -367,8 +416,64 @@ async fn live_routes_reject_non_get_methods_with_405_and_allow_get() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_account_routes_reject_wrong_methods_with_405() {
+    let (addr, server) = start_router(router_for(None)).await;
+    let cases: &[(&str, &str)] = &[
+        ("GET", "/api/v1/auth/login"),
+        ("PUT", "/api/v1/auth/login"),
+        ("GET", "/api/v1/auth/logout"),
+        ("POST", "/api/v1/auth/me"),
+        ("GET", "/api/v1/auth/password"),
+        ("PUT", "/api/v1/users"),
+        ("DELETE", "/api/v1/users"),
+        ("POST", "/api/v1/users/user-1"),
+        ("PATCH", "/api/v1/users/user-1/reset-password"),
+        ("GET", "/api/v1/users/user-1/reset-password"),
+    ];
+    for (method, path) in cases {
+        let response = http(addr, method, path, None).await;
+        assert_eq!(response.status, 405, "{method} {path}");
+        assert!(
+            response.header("allow").is_some(),
+            "{method} {path} must advertise allowed methods"
+        );
+    }
+    stop(server).await;
+}
+
+#[test]
+fn public_exports_never_create_or_open_a_database() {
+    let dir = TempDir::new();
+    let output = run_bounded(
+        {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_export-openapi"));
+            command.current_dir(dir.path());
+            command
+        },
+        PROCESS_TIMEOUT,
+    );
+    assert!(
+        output.status.success(),
+        "export-openapi failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("export-openapi stdout UTF-8"),
+        openapi_json()
+    );
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .expect("read temporary directory")
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "export-openapi must not create database or cache files: {entries:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contract_only_and_unknown_routes_return_404() {
-    let (addr, server) = start_router(router(None)).await;
+    let (addr, server) = start_router(router_for(None)).await;
     let cases: &[(&str, &str)] = &[
         ("GET", "/api"),
         ("POST", "/api"),
@@ -387,6 +492,13 @@ async fn contract_only_and_unknown_routes_return_404() {
         ("GET", "/api/v1/runs/run-1/pairs/pair-1"),
         ("POST", "/api/v1/runs/run-1/pairs/pair-1/reviews"),
         ("GET", "/api/v1/runs/run-1/pairs/pair-1/reviews"),
+        ("PUT", "/api/v1/runs/run-1"),
+        ("DELETE", "/api/v1/runs/run-1"),
+        ("POST", "/api/v1/runs/run-1/coverage"),
+        ("POST", "/api/v1/runs/run-1/pairs"),
+        ("DELETE", "/api/v1/runs/run-1/pairs/pair-1"),
+        ("GET", "/api/v1/users/unknown/extra"),
+        ("GET", "/api/v1/auth/unknown"),
         ("GET", "/"),
         ("GET", "/index.html"),
     ];
@@ -399,7 +511,7 @@ async fn contract_only_and_unknown_routes_return_404() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn web_dir_fallback_serves_static_assets_without_altering_api_boundaries() {
-    let web = TempWebDir::new();
+    let web = TempDir::new();
     fs::write(web.path().join("index.html"), INDEX_HTML).expect("write index.html");
     fs::write(web.path().join("app.js"), APP_JS).expect("write app.js");
     fs::create_dir_all(web.path().join("api").join("v1")).expect("create web api dir");
@@ -412,13 +524,13 @@ async fn web_dir_fallback_serves_static_assets_without_altering_api_boundaries()
     )
     .expect("write api v1 probe");
 
-    let (addr, server) = start_router(router(None)).await;
+    let (addr, server) = start_router(router_for(None)).await;
     assert_eq!(http(addr, "GET", "/", None).await.status, 404);
     assert_eq!(http(addr, "GET", "/index.html", None).await.status, 404);
     assert_eq!(http(addr, "GET", "/app.js", None).await.status, 404);
     stop(server).await;
 
-    let (addr, server) = start_router(router(Some(web.path().to_path_buf()))).await;
+    let (addr, server) = start_router(router_for(Some(web.path().to_path_buf()))).await;
 
     let index = http(addr, "GET", "/", None).await;
     assert_eq!(index.status, 200);
@@ -468,6 +580,133 @@ async fn web_dir_fallback_serves_static_assets_without_altering_api_boundaries()
     stop(server).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_dir_serves_only_regular_single_link_assets_and_blocks_isolation_escapes() {
+    let root = TempDir::new();
+    let web = root.join("web");
+    fs::create_dir_all(&web).expect("create web directory");
+    fs::write(web.join("index.html"), INDEX_HTML).expect("write index.html");
+    fs::write(web.join("app.js"), APP_JS).expect("write app.js");
+
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).expect("create outside directory");
+    fs::write(outside.join("secret.txt"), "outside-secret").expect("write outside secret");
+
+    symlink(
+        outside.join("secret.txt"),
+        web.join("leak-link.txt"),
+    )
+    .expect("create symlink to outside file");
+    symlink(&outside, web.join("assets-link")).expect("create symlink to outside directory");
+    symlink(web.join("index.html"), web.join("index-link.html"))
+        .expect("create symlink to internal file");
+
+    fs::write(web.join("hard-source.txt"), "hard-secret").expect("write hardlink source");
+    fs::hard_link(web.join("hard-source.txt"), web.join("hard-link.txt"))
+        .expect("create hardlink");
+
+    let reserved = [
+        "server.sqlite3",
+        "server.sqlite3-wal",
+        "server.sqlite3-shm",
+        "server.sqlite3-journal",
+        "server.sqlite3.bootstrap",
+        "server.sqlite3.bootstrap.owner",
+        "server.sqlite3.bootstrap-owner",
+        "server.sqlite3.bootstrap-pending",
+        "other.sqlite3",
+        "other.sqlite3-wal",
+        "other.bootstrap",
+        "other.bootstrap.owner",
+        "other.bootstrap-owner",
+        "other.bootstrap-pending",
+        ".homework-server-staging-1",
+    ];
+    for name in reserved {
+        fs::write(web.join(name), "reserved-internal").expect("write reserved file");
+    }
+    fs::write(web.join("blob.bin"), b"SQLite format 3\0disguised-database")
+        .expect("write disguised SQLite file");
+
+    let (addr, server) = start_router(router_for(Some(web.clone()))).await;
+
+    let index = http(addr, "GET", "/", None).await;
+    assert_eq!(index.status, 200);
+    assert_eq!(index.body_text(), INDEX_HTML);
+    let asset = http(addr, "GET", "/app.js", None).await;
+    assert_eq!(asset.status, 200);
+    assert_eq!(asset.body_text(), APP_JS);
+
+    for target in [
+        "/leak-link.txt",
+        "/assets-link/secret.txt",
+        "/index-link.html",
+        "/hard-source.txt",
+        "/hard-link.txt",
+    ] {
+        let response = http(addr, "GET", target, None).await;
+        assert_eq!(response.status, 404, "GET {target} must not serve links");
+        assert_response_clean(&response, &["outside-secret", "hard-secret", INDEX_HTML]);
+    }
+
+    for name in reserved {
+        let response = http(addr, "GET", &format!("/{name}"), None).await;
+        assert_eq!(response.status, 404, "GET /{name} must be refused");
+        assert_response_clean(&response, &["reserved-internal"]);
+    }
+    let disguised = http(addr, "GET", "/blob.bin", None).await;
+    assert_eq!(disguised.status, 404, "disguised SQLite content must be refused");
+    assert_response_clean(&disguised, &["disguised-database"]);
+
+    for target in [
+        "/..%2foutside%2fsecret.txt",
+        "/%2e%2e/outside/secret.txt",
+        "/%2e%2e%2foutside/secret.txt",
+        "/assets-link%2fsecret.txt",
+        "/..%5coutside%5csecret.txt",
+        "/server%2esqlite3",
+        "/other%2ebootstrap",
+        "/%FF",
+        "/index.html%00",
+    ] {
+        let response = http(addr, "GET", target, None).await;
+        assert_eq!(response.status, 404, "GET {target} must be refused");
+        assert_response_clean(&response, &["outside-secret", "reserved-internal"]);
+    }
+
+    assert_health_response(&http(addr, "GET", "/api/v1/health", None).await);
+    assert_eq!(http(addr, "GET", "/api/v1/unknown", None).await.status, 404);
+    assert_eq!(http(addr, "GET", "/api/v1/runs/run-1", None).await.status, 404);
+    stop(server).await;
+
+    let real_second = root.join("real-second");
+    fs::create_dir_all(&real_second).expect("create second real web directory");
+    fs::write(real_second.join("index.html"), INDEX_HTML).expect("write second index.html");
+    let root_link = root.join("root-link");
+    symlink(&real_second, &root_link).expect("create symlinked web root");
+    let (addr, server) = start_router(router_for(Some(root_link))).await;
+    for target in ["/", "/index.html"] {
+        assert_eq!(
+            http(addr, "GET", target, None).await.status,
+            404,
+            "symlinked web root must not serve {target}"
+        );
+    }
+    stop(server).await;
+
+    let missing_web = root.join("missing-web");
+    let (addr, server) = start_router(router_for(Some(missing_web))).await;
+    for target in ["/", "/index.html", "/missing.js"] {
+        assert_eq!(
+            http(addr, "GET", target, None).await.status,
+            404,
+            "absent web dir must not serve {target}"
+        );
+    }
+    assert_health_response(&http(addr, "GET", "/api/v1/health", None).await);
+    stop(server).await;
+}
+
 #[test]
 fn export_cli_writes_only_generated_openapi_json_to_stdout() {
     let stdout = export_openapi_stdout();
@@ -508,7 +747,27 @@ fn server_cli_rejects_invalid_flags_and_non_loopback_addresses() {
             "--web-dir 路径不能为空",
         ),
         (
+            vec!["--bind", "127.0.0.1:0", "--db"],
+            "--db 需要提供",
+        ),
+        (
+            vec!["--bind", "127.0.0.1:0", "--db", ""],
+            "--db 路径不能为空",
+        ),
+        (
+            vec!["--bind", "127.0.0.1:0", "--db="],
+            "--db 路径不能为空",
+        ),
+        (
+            vec!["--bind", "127.0.0.1:0", "--db", "a", "--db", "b"],
+            "--db 只能指定一次",
+        ),
+        (
             vec!["--bind", "127.0.0.1:0", "--unknown"],
+            "未知参数",
+        ),
+        (
+            vec!["token", "provision"],
             "未知参数",
         ),
     ];
@@ -518,11 +777,11 @@ fn server_cli_rejects_invalid_flags_and_non_loopback_addresses() {
         assert_eq!(output.status.code(), Some(2), "args={args:?}");
         let stderr = String::from_utf8(output.stderr).expect("stderr UTF-8");
         assert!(
-            stderr.contains(expected),
+            stderr.contains(*expected),
             "args={args:?}, stderr={stderr:?}"
         );
         assert!(
-            stderr.contains("用法：server --bind <loopback:port> [--web-dir <path>]"),
+            stderr.contains(SERVER_USAGE),
             "args={args:?}, stderr={stderr:?}"
         );
         assert!(output.stdout.is_empty(), "args={args:?}");
@@ -543,7 +802,7 @@ fn server_cli_help_prints_usage_and_exits_zero() {
             String::from_utf8(output.stdout)
                 .expect("help stdout UTF-8")
                 .trim_end(),
-            "用法：server --bind <loopback:port> [--web-dir <path>]"
+            SERVER_USAGE
         );
         assert!(output.stderr.is_empty(), "args={args:?}");
     }
@@ -551,18 +810,167 @@ fn server_cli_help_prints_usage_and_exits_zero() {
 
 #[test]
 fn server_cli_exits_nonzero_when_loopback_port_is_already_bound() {
+    let dir = TempDir::new();
+    let db = dir.join("server.sqlite3");
     let listener = StdTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("hold ephemeral loopback port");
     let addr = listener.local_addr().expect("held listener address");
     let bind = addr.to_string();
-    let output = run_server(&["--bind", bind.as_str()]);
+    let output = run_server(&["--bind", bind.as_str(), "--db", db.to_str().unwrap()]);
 
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).expect("stderr UTF-8");
     assert!(stderr.contains("绑定"), "stderr={stderr:?}");
     assert!(stderr.contains(&bind), "stderr={stderr:?}");
     assert!(output.stdout.is_empty());
+    assert!(!db.exists(), "bind failure must not create the database");
     drop(listener);
+}
+
+#[test]
+fn server_cli_rejects_web_dir_overlapping_database_paths_before_initialization() {
+    let root = TempDir::new();
+
+    let web = root.join("web");
+    fs::create_dir_all(&web).expect("create web directory");
+    let db = web.join("server.sqlite3");
+    let db_text = db.to_string_lossy().into_owned();
+    let web_text = web.to_string_lossy().into_owned();
+    let output = run_server(&[
+        "--bind",
+        "127.0.0.1:0",
+        "--db",
+        db_text.as_str(),
+        "--web-dir",
+        web_text.as_str(),
+    ]);
+    assert_web_dir_overlap_rejected(output, &[&db, &adjacent_bootstrap(&db)]);
+
+    let default_dir = TempDir::new();
+    let web_text = default_dir.path().to_string_lossy().into_owned();
+    let output = run_server_in(
+        default_dir.path(),
+        &["--bind", "127.0.0.1:0", "--web-dir", web_text.as_str()],
+    );
+    let default_db = default_dir.join("server.sqlite3");
+    assert_web_dir_overlap_rejected(output, &[&default_db, &adjacent_bootstrap(&default_db)]);
+
+    let root = TempDir::new();
+    let real_web = root.join("real-web");
+    fs::create_dir_all(&real_web).expect("create real web directory");
+    let linked_web = root.join("linked-web");
+    symlink(&real_web, &linked_web).expect("create web directory symlink");
+    let db = real_web.join("server.sqlite3");
+    let db_text = db.to_string_lossy().into_owned();
+    let linked_web_text = linked_web.to_string_lossy().into_owned();
+    let output = run_server(&[
+        "--bind",
+        "127.0.0.1:0",
+        "--db",
+        db_text.as_str(),
+        "--web-dir",
+        linked_web_text.as_str(),
+    ]);
+    assert_web_dir_overlap_rejected(output, &[&db, &adjacent_bootstrap(&db)]);
+
+    let root = TempDir::new();
+    let real_parent = root.join("real-parent");
+    let real_web = real_parent.join("web");
+    fs::create_dir_all(&real_web).expect("create real web directory");
+    let linked_parent = root.join("linked-parent");
+    symlink(&real_parent, &linked_parent).expect("create database parent symlink");
+    let db = linked_parent.join("web").join("server.sqlite3");
+    let real_db = real_web.join("server.sqlite3");
+    let db_text = db.to_string_lossy().into_owned();
+    let web_text = real_web.to_string_lossy().into_owned();
+    let output = run_server(&[
+        "--bind",
+        "127.0.0.1:0",
+        "--db",
+        db_text.as_str(),
+        "--web-dir",
+        web_text.as_str(),
+    ]);
+    assert_web_dir_overlap_rejected(output, &[&real_db, &adjacent_bootstrap(&real_db)]);
+
+    for (index, suffix) in [
+        "-wal",
+        "-shm",
+        "-journal",
+        ".bootstrap",
+        ".bootstrap.owner",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case_name = format!("sidecar-{index}");
+        let case = root.join(case_name.as_str());
+        fs::create_dir_all(&case).expect("create sidecar case directory");
+        let db = case.join("server.sqlite3");
+        let web_name = format!("server.sqlite3{suffix}");
+        let web = case.join(web_name.as_str());
+        fs::create_dir_all(&web).expect("create sidecar web directory");
+        let db_text = db.to_string_lossy().into_owned();
+        let web_text = web.to_string_lossy().into_owned();
+        let output = run_server(&[
+            "--bind",
+            "127.0.0.1:0",
+            "--db",
+            db_text.as_str(),
+            "--web-dir",
+            web_text.as_str(),
+        ]);
+        let bootstrap = adjacent_bootstrap(&db);
+        let forbidden: Vec<&Path> = if suffix == ".bootstrap" {
+            vec![db.as_path()]
+        } else {
+            vec![db.as_path(), bootstrap.as_path()]
+        };
+        assert_web_dir_overlap_rejected(output, &forbidden);
+        if suffix != ".bootstrap" {
+            assert!(!bootstrap.exists());
+        }
+    }
+}
+
+#[test]
+fn server_cli_rejects_invalid_database_paths_without_disclosing_paths() {
+    let dir = TempDir::new();
+    let garbage = dir.join("garbage.sqlite3");
+    fs::write(&garbage, b"not a server database").expect("write garbage database");
+    let dir_text = dir.path().to_string_lossy().into_owned();
+    let garbage_text = garbage.to_string_lossy().into_owned();
+
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["--bind", "127.0.0.1:0", "--db", ":memory:"], ":memory:"),
+        (
+            vec!["--bind", "127.0.0.1:0", "--db", "file:test.sqlite3"],
+            "file:test.sqlite3",
+        ),
+        (
+            vec!["--bind", "127.0.0.1:0", "--db", garbage_text.as_str()],
+            garbage_text.as_str(),
+        ),
+    ];
+
+    for (args, forbidden) in &cases {
+        let output = run_server(args);
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
+        assert!(output.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8(output.stderr).expect("stderr UTF-8");
+        assert!(
+            !stderr.trim().is_empty(),
+            "args={args:?} must report a sanitized failure"
+        );
+        assert!(!stderr.contains("SQL"), "args={args:?}, stderr={stderr:?}");
+        assert!(!stderr.contains("SQLite"), "args={args:?}, stderr={stderr:?}");
+        assert!(!stderr.contains(*forbidden), "args={args:?}, stderr={stderr:?}");
+        assert!(!stderr.contains(dir_text.as_str()), "args={args:?}, stderr={stderr:?}");
+    }
+    assert_eq!(
+        fs::read(&garbage).expect("garbage database remains").as_slice(),
+        &b"not a server database"[..]
+    );
 }
 
 fn parse_startup_addr(line: &str) -> Option<SocketAddr> {
@@ -575,21 +983,16 @@ fn parse_startup_addr(line: &str) -> Option<SocketAddr> {
     })
 }
 
-#[test]
-fn server_cli_binds_ephemeral_loopback_and_serves_live_routes() {
-    let web = TempWebDir::new();
-    fs::write(web.path().join("index.html"), INDEX_HTML).expect("write index.html");
-
-    let mut child = Command::new(server_bin())
-        .arg("--bind")
-        .arg("127.0.0.1:0")
-        .arg("--web-dir")
-        .arg(web.path())
+fn spawn_cli_server(
+    args: &[&std::ffi::OsStr],
+    mut command: Command,
+) -> (ChildGuard, SocketAddr, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+    command
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn server binary");
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn server binary");
     let stderr = child.stderr.take().expect("server stderr piped");
     let mut guard = ChildGuard::new(child);
     let (line_tx, line_rx) = mpsc::channel();
@@ -619,6 +1022,41 @@ fn server_cli_binds_ephemeral_loopback_and_serves_live_routes() {
         .unwrap_or_else(|| panic!("startup line contained no socket address: {line:?}"));
     assert!(addr.ip().is_loopback());
     assert_ne!(addr.port(), 0);
+    (guard, addr, line_rx, reader_handle)
+}
+
+#[test]
+fn server_cli_binds_ephemeral_loopback_and_serves_live_routes() {
+    let dir = TempDir::new();
+    let web = dir.join("web");
+    fs::create_dir_all(&web).expect("create temporary web directory");
+    fs::write(web.join("index.html"), INDEX_HTML).expect("write index.html");
+    let db = dir.join("server.sqlite3");
+    let db_text = db.to_string_lossy().into_owned();
+
+    let (mut guard, addr, line_rx, reader_handle) = spawn_cli_server(
+        &[
+            std::ffi::OsStr::new("--bind"),
+            std::ffi::OsStr::new("127.0.0.1:0"),
+            std::ffi::OsStr::new("--db"),
+            db.as_os_str(),
+            std::ffi::OsStr::new("--web-dir"),
+            web.as_os_str(),
+        ],
+        Command::new(server_bin()),
+    );
+
+    assert!(db.is_file(), "startup must create the database file");
+    let bootstrap_path = PathBuf::from(format!("{db_text}.bootstrap"));
+    let metadata = fs::metadata(&bootstrap_path).expect("bootstrap file exists");
+    assert_eq!(
+        metadata.permissions().mode() & 0o777,
+        0o600,
+        "bootstrap file must be mode 0600"
+    );
+    let password = fs::read_to_string(&bootstrap_path).expect("read bootstrap password");
+    assert!(!password.is_empty());
+    assert!(password.chars().all(|c| !c.is_whitespace()));
 
     let index = raw_request(addr, "GET", "/", None);
     assert_eq!(index.status, 200);
@@ -636,12 +1074,79 @@ fn server_cli_binds_ephemeral_loopback_and_serves_live_routes() {
     assert_eq!(rejected.status, 405);
     assert_eq!(rejected.header("allow"), Some("GET"));
 
+    let unauthenticated = raw_request(addr, "GET", "/api/v1/auth/me", None);
+    assert_eq!(unauthenticated.status, 401);
+    assert!(
+        unauthenticated
+            .header("www-authenticate")
+            .is_some_and(|value| value.starts_with("Bearer")),
+        "401 must carry WWW-Authenticate: {:?}",
+        unauthenticated.header("www-authenticate")
+    );
+
+    let login_body = json!({"username": "admin", "password": password.clone()}).to_string();
+    let login = raw_request(
+        addr,
+        "POST",
+        "/api/v1/auth/login",
+        Some(login_body.as_bytes()),
+    );
+    assert_eq!(
+        login.status,
+        200,
+        "bootstrap login failed: {}",
+        login.body_text()
+    );
+    let parsed: Value = serde_json::from_slice(&login.body).expect("login response JSON");
+    assert_eq!(parsed.get("expires_in").and_then(Value::as_u64), Some(604800));
+    let token = parsed
+        .get("access_token")
+        .and_then(Value::as_str)
+        .expect("access_token string");
+    assert_eq!(token.len(), 64);
+    assert!(token
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    let user = parsed.get("user").and_then(Value::as_object).expect("user");
+    assert_eq!(user.len(), 4);
+    assert_eq!(user.get("role").and_then(Value::as_str), Some("admin"));
+    assert_eq!(user.get("enabled").and_then(Value::as_bool), Some(true));
+
     let unserved = raw_request(addr, "POST", "/api/v1/runs", None);
     assert_eq!(unserved.status, 404);
 
     let api_boundary = raw_request(addr, "GET", "/api/", None);
     assert_eq!(api_boundary.status, 404);
 
+    guard.stop();
+    let _ = reader_handle.join();
+    while let Ok(line) = line_rx.try_recv() {
+        assert!(
+            !line.contains(password.as_str()),
+            "startup output must never contain the bootstrap password"
+        );
+    }
+}
+
+#[test]
+fn server_cli_uses_default_database_in_startup_directory() {
+    let dir = TempDir::new();
+    let (mut guard, _addr, _line_rx, reader_handle) = spawn_cli_server(
+        &[
+            std::ffi::OsStr::new("--bind"),
+            std::ffi::OsStr::new("127.0.0.1:0"),
+        ],
+        {
+            let mut command = Command::new(server_bin());
+            command.current_dir(dir.path());
+            command
+        },
+    );
+    let default_db = dir.join("server.sqlite3");
+    assert!(default_db.is_file(), "default database must be server.sqlite3");
+    let bootstrap = dir.join("server.sqlite3.bootstrap");
+    let metadata = fs::metadata(&bootstrap).expect("default bootstrap file exists");
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     guard.stop();
     let _ = reader_handle.join();
 }

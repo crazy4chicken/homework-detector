@@ -81,6 +81,16 @@ pub enum ExclusionReason {
     Other,
 }
 
+/// 排除账本条目的所属类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionOwnerKind {
+    /// 提交。
+    Submission,
+    /// 共享来源。
+    SharedSource,
+}
+
 /// 提交文件媒体类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -145,34 +155,6 @@ pub enum UncalibratedStatus {
     Uncalibrated,
 }
 
-/// 已完全解释风险评估状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum FullyExplainedStatus {
-    /// 已完全解释。
-    FullyExplained,
-}
-
-/// 审核优先级分带。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskPriorityBand {
-    /// 高。
-    High,
-    /// 中。
-    Medium,
-    /// 低。
-    Low,
-}
-
-/// 已完全解释提交对的优先级分带。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum FullyExplainedPriorityBand {
-    /// 已完全解释，不提供抄袭风险分带。
-    Explained,
-}
-
 /// 队列相对基线类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -191,10 +173,6 @@ pub enum BaselineKind {
 pub enum ExplanationFlag {
     /// 共享来源。
     SharedSource,
-    /// 模板或起始文件。
-    TemplateOrStarter,
-    /// 公共库。
-    CommonLibrary,
     /// 样板代码。
     Boilerplate,
     /// 允许的协作。
@@ -213,6 +191,16 @@ pub enum EvidenceSide {
     Right,
 }
 
+/// 证据跨度来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceProvenance {
+    /// 规范化分块证据。
+    Chunk,
+    /// 字节完全一致的整文件证据。
+    ExactFile,
+}
+
 /// 位置信息可用状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -223,20 +211,32 @@ pub enum LocationStatus {
     Unavailable,
 }
 
-/// 样板或共享来源标注。
+/// 证据标注类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum BoilerplateAnnotation {
-    /// 无标注。
-    None,
+pub enum EvidenceAnnotationKind {
     /// 共享来源。
     SharedSource,
-    /// 模板或起始文件。
-    TemplateOrStarter,
-    /// 公共库。
-    CommonLibrary,
+    /// 允许的协作。
+    PermittedCollaboration,
     /// 样板代码。
     Boilerplate,
+    /// 在队列中重复出现。
+    RepeatedAcrossCohort,
+}
+
+/// 已加载产物角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadedArtifactRole {
+    /// 编码器。
+    Encoder,
+    /// 评分器。
+    Scorer,
+    /// 校准。
+    Calibration,
+    /// 阈值。
+    Threshold,
 }
 
 /// 提交对审核状态。
@@ -309,8 +309,6 @@ pub enum CoverageEnumerationStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateRecallStatus {
-    /// 不适用。
-    NotApplicable,
     /// 已估计。
     Estimated,
     /// 未知。

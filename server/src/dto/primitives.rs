@@ -1,7 +1,6 @@
 use std::borrow::Cow;
-use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use utoipa::openapi::schema::{ObjectBuilder, SchemaType, Type};
 use utoipa::openapi::{KnownFormat, RefOr, Schema, SchemaFormat};
 use utoipa::{PartialSchema, ToSchema};
@@ -42,7 +41,9 @@ pub struct SafePath(pub String);
 impl PartialSchema for Id {
     fn schema() -> RefOr<Schema> {
         string_schema()
-            .description(Some("不透明的非空标识符。"))
+            .description(Some(
+                "不透明的非空标识符。检测请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 422 validation_failed；响应标识符值（包括 Core 生成的 pair_id 与 evidence_id）保留完整输出值，不截断或改写。",
+            ))
             .min_length(Some(1))
             .into()
     }
@@ -139,7 +140,6 @@ impl ToSchema for SafePath {
 pub type RunId = Id;
 pub type PairId = Id;
 pub type SubmissionIdFilter = Id;
-pub type Cursor = Id;
 
 /// 分页大小限制，取值范围 1 到 200，默认 50。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,55 +190,6 @@ impl ToSchema for NonEmptyString {
     }
 }
 
-/// 固定为 null 的字段。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NullValue;
-
-impl Serialize for NullValue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_unit()
-    }
-}
-
-impl<'de> Deserialize<'de> for NullValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct NullVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for NullVisitor {
-            type Value = NullValue;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("null")
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(NullValue)
-            }
-
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(NullValue)
-            }
-        }
-
-        deserializer.deserialize_unit(NullVisitor)
-    }
-}
-
-impl PartialSchema for NullValue {
-    fn schema() -> RefOr<Schema> {
-        ObjectBuilder::new()
-            .schema_type(SchemaType::Type(Type::Null))
-            .description(Some("固定为 null 的字段。"))
-            .into()
-    }
-}
-
-impl ToSchema for NullValue {
-    fn name() -> Cow<'static, str> {
-        Cow::Borrowed("NullValue")
-    }
-}
-
 /// 固定为 true 的字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrueValue;
@@ -263,7 +214,7 @@ pub(crate) fn deserialize_required_nullable<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error>
 where
-    D: Deserializer<'de>,
+    D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer)
@@ -273,7 +224,7 @@ pub(crate) fn deserialize_optional_non_null<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error>
 where
-    D: Deserializer<'de>,
+    D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)

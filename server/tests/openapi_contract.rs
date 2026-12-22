@@ -5,6 +5,22 @@ use serde_json::Value;
 const OPERATIONS: &[(&str, &str, &str, &str, bool)] = &[
     ("/api/v1/health", "get", "getHealth", "live", false),
     ("/api/v1/openapi.json", "get", "getOpenApiDocument", "live", false),
+    ("/api/v1/auth/login", "post", "login", "live", false),
+    ("/api/v1/auth/logout", "post", "logout", "live", true),
+    ("/api/v1/auth/me", "get", "getCurrentUser", "live", true),
+    ("/api/v1/auth/password", "post", "changePassword", "live", true),
+    ("/api/v1/users", "post", "createUser", "live", true),
+    ("/api/v1/users", "get", "listUsers", "live", true),
+    ("/api/v1/users/{user_id}", "get", "getUser", "live", true),
+    ("/api/v1/users/{user_id}", "patch", "updateUser", "live", true),
+    ("/api/v1/users/{user_id}", "delete", "deleteUser", "live", true),
+    (
+        "/api/v1/users/{user_id}/reset-password",
+        "post",
+        "resetPassword",
+        "live",
+        true,
+    ),
     ("/api/v1/runs", "post", "createRun", "contract-only", true),
     ("/api/v1/runs/{run_id}", "get", "getRun", "contract-only", true),
     (
@@ -53,18 +69,19 @@ const REQUIRED_SCHEMAS: &[&str] = &[
     "Disposition",
     "ReasonCode",
     "ExclusionReason",
+    "EvidenceAnnotation",
+    "AnalysisContextProvenance",
+    "LoadedArtifact",
+    "ReplayProvenance",
     "HealthResponse",
     "OpenApiDocument",
     "ErrorResponse",
     "ScalarMap",
-    "ComparisonScope",
-    "RegistryScope",
     "SubmissionFile",
     "SubmissionInput",
     "CandidateIndexSpec",
     "CandidatePolicy",
     "SharedSource",
-    "PermittedCollaboration",
     "RunManifest",
     "SharedSourceSummary",
     "ManifestSummary",
@@ -76,19 +93,11 @@ const REQUIRED_SCHEMAS: &[&str] = &[
     "CoverageInclusion",
     "CandidateRecall",
     "CoverageLedger",
-    "EncoderVersion",
-    "TokenizerVersion",
-    "NormalizationVersion",
-    "ChunkingVersion",
-    "CalibrationVersion",
-    "ThresholdVersion",
-    "RuntimeEnvironment",
     "VersionManifest",
     "SupportScope",
     "RiskAssessment",
     "CalibratedRiskAssessment",
     "UncalibratedRiskAssessment",
-    "FullyExplainedRiskAssessment",
     "RawSimilarity",
     "CohortRelative",
     "AlternativeExplanation",
@@ -102,40 +111,69 @@ const REQUIRED_SCHEMAS: &[&str] = &[
     "PairDetail",
     "PairPage",
     "RunDetail",
+    "User",
+    "LoginRequest",
+    "LoginResponse",
+    "ChangePasswordRequest",
+    "UserCreateRequest",
+    "UserUpdateRequest",
+    "UserListResponse",
+    "ResetPasswordRequest",
 ];
 
 const HELPER_SCHEMAS: &[&str] = &[
+    "Role",
     "ErrorDetail",
     "FieldError",
     "Limit",
     "NonEmptyString",
-    "NullValue",
     "TrueValue",
     "MediaType",
     "SharedSourceProvenance",
     "CandidateSignal",
+    "ExclusionOwnerKind",
+    "EvidenceSide",
+    "EvidenceProvenance",
+    "LocationStatus",
+    "EvidenceAnnotationKind",
+    "ExplanationFlag",
+    "BaselineKind",
     "CopyingPositiveTarget",
     "CalibratedStatus",
     "UncalibratedStatus",
-    "FullyExplainedStatus",
-    "RiskPriorityBand",
-    "FullyExplainedPriorityBand",
-    "BaselineKind",
-    "ExplanationFlag",
-    "EvidenceSide",
-    "LocationStatus",
-    "BoilerplateAnnotation",
     "ReviewStatus",
     "RunState",
     "RunAcceptedStatus",
     "PairOrderingBy",
     "PairOrderingTieBreaker",
+    "PairPageOrdering",
     "CoverageInclusionEndpoint",
     "CoverageEnumerationStatus",
-    "CandidateRecallStatus",
-    "PairPageOrdering",
-    "CoverageEnumeration",
     "CoverageEnumerationQuery",
+    "CoverageEnumeration",
+    "CandidateRecallStatus",
+    "LoadedArtifactRole",
+];
+
+const REMOVED_SCHEMAS: &[&str] = &[
+    "ErrorDiagnostic",
+    "ComparisonScope",
+    "RegistryScope",
+    "PermittedCollaboration",
+    "EncoderVersion",
+    "TokenizerVersion",
+    "NormalizationVersion",
+    "ChunkingVersion",
+    "CalibrationVersion",
+    "ThresholdVersion",
+    "RuntimeEnvironment",
+    "FullyExplainedRiskAssessment",
+    "FullyExplainedStatus",
+    "FullyExplainedPriorityBand",
+    "RiskPriorityBand",
+    "BoilerplateAnnotation",
+    "NullValue",
+    "Cursor",
 ];
 
 fn document() -> Value {
@@ -245,7 +283,7 @@ fn has_type(doc: &Value, node: &Value, expected: &str) -> bool {
     if schema_types(resolved).iter().any(|kind| kind == expected) {
         return true;
     }
-    for key in ["anyOf", "oneOf"] {
+    for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(branches) = resolved.get(key).and_then(Value::as_array) {
             if branches
                 .iter()
@@ -256,6 +294,20 @@ fn has_type(doc: &Value, node: &Value, expected: &str) -> bool {
         }
     }
     false
+}
+
+fn collect_schema_types(doc: &Value, node: &Value, out: &mut BTreeSet<String>) {
+    let resolved = resolve(doc, node);
+    for kind in schema_types(resolved) {
+        out.insert(kind);
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(key).and_then(Value::as_array) {
+            for branch in branches {
+                collect_schema_types(doc, branch, out);
+            }
+        }
+    }
 }
 
 fn prop<'a>(node: &'a Value, field: &str) -> &'a Value {
@@ -390,24 +442,48 @@ fn assert_refs(node: &Value, label: &str, expected: &[&str]) {
     assert_eq!(refs, expected, "{label} references mismatch: {node}");
 }
 
+fn collect_enum_strings(doc: &Value, node: &Value, out: &mut BTreeSet<String>) -> bool {
+    let resolved = resolve(doc, node);
+    if let Some(values) = resolved.get("enum").and_then(Value::as_array) {
+        let mut found = false;
+        for value in values {
+            match value.as_str() {
+                Some(text) => {
+                    out.insert(text.to_owned());
+                    found = true;
+                }
+                None => return false,
+            }
+        }
+        return found;
+    }
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(branches) = resolved.get(key).and_then(Value::as_array) {
+            for branch in branches {
+                let branch_types = schema_types(resolve(doc, branch));
+                if !branch_types.is_empty() && branch_types.iter().all(|kind| kind == "null") {
+                    continue;
+                }
+                if collect_enum_strings(doc, branch, out) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn assert_enum_values(doc: &Value, label: &str, node: &Value, expected: &[&str]) {
     let resolved = resolve(doc, node);
     assert!(
         has_type(doc, node, "string"),
         "{label} must be a string enum: {resolved}"
     );
-    let actual: BTreeSet<String> = resolved
-        .get("enum")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("{label} is missing enum values: {resolved}"))
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .expect("string enum values must be strings")
-                .to_owned()
-        })
-        .collect();
+    let mut actual = BTreeSet::new();
+    assert!(
+        collect_enum_strings(doc, node, &mut actual),
+        "{label} is missing enum values: {resolved}"
+    );
     let expected: BTreeSet<String> = expected.iter().map(|value| (*value).to_owned()).collect();
     assert_eq!(actual, expected, "{label} enum values mismatch");
 }
@@ -421,7 +497,7 @@ fn array_items_node<'a>(doc: &'a Value, label: &str, node: &'a Value) -> &'a Val
     resolved
         .get("items")
         .or_else(|| {
-            ["anyOf", "oneOf"].iter().find_map(|key| {
+            ["anyOf", "oneOf", "allOf"].iter().find_map(|key| {
                 resolved
                     .get(*key)
                     .and_then(Value::as_array)
@@ -471,26 +547,12 @@ fn assert_array_items_string_enum(doc: &Value, label: &str, node: &Value, expect
 
 fn assert_array_items_non_empty_string(doc: &Value, label: &str, node: &Value) {
     let items = array_items_node(doc, label, node);
-    let mut refs = BTreeSet::new();
-    collect_refs(items, &mut refs);
-    if !refs.is_empty() {
-        assert_eq!(
-            refs,
-            BTreeSet::from(["#/components/schemas/NonEmptyString".to_owned()]),
-            "{label} items must reference NonEmptyString"
-        );
-        return;
-    }
-    assert_type(doc, &format!("{label} items"), items, "string");
-    assert_string_bound(doc, &format!("{label} items"), items, "minLength", 1.0);
-}
-
-fn assert_null_only(doc: &Value, label: &str, node: &Value) {
-    let resolved = resolve(doc, node);
-    assert_eq!(
-        schema_types(resolved),
-        vec!["null".to_owned()],
-        "{label} must be null-only: {resolved}"
+    let resolved = resolve(doc, items);
+    assert_type(doc, &format!("{label} items"), resolved, "string");
+    let min = find_number_constraint(doc, resolved, "minLength").unwrap_or(0.0);
+    assert!(
+        min >= 1.0,
+        "{label} items must require non-empty strings: {resolved}"
     );
 }
 
@@ -507,12 +569,26 @@ fn assert_true_only(doc: &Value, label: &str, node: &Value) {
     );
 }
 
-fn assert_string_bound(doc: &Value, label: &str, node: &Value, key: &str, expected: f64) {
+fn find_number_constraint(doc: &Value, node: &Value, key: &str) -> Option<f64> {
     let resolved = resolve(doc, node);
-    let actual = resolved
-        .get(key)
-        .and_then(Value::as_f64)
-        .unwrap_or_else(|| panic!("{label} is missing {key}: {resolved}"));
+    if let Some(value) = resolved.get(key).and_then(Value::as_f64) {
+        return Some(value);
+    }
+    for branch_key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(branches) = resolved.get(branch_key).and_then(Value::as_array) {
+            for branch in branches {
+                if let Some(value) = find_number_constraint(doc, branch, key) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn assert_string_bound(doc: &Value, label: &str, node: &Value, key: &str, expected: f64) {
+    let actual = find_number_constraint(doc, node, key)
+        .unwrap_or_else(|| panic!("{label} is missing {key}: {node}"));
     assert_eq!(actual, expected, "{label} {key} mismatch");
 }
 
@@ -677,11 +753,110 @@ fn assert_no_request_body(op: &Value) {
     );
 }
 
+fn assert_no_content_response(op: &Value, status: &str, label: &str) {
+    let response = response(op, status);
+    assert_chinese(
+        &format!("{label} response {status} description"),
+        response.get("description").and_then(Value::as_str),
+    );
+    match response.get("content") {
+        None => {}
+        Some(Value::Object(content)) => {
+            assert!(
+                content.is_empty(),
+                "{label} response {status} must not declare a body"
+            );
+        }
+        Some(other) => panic!("{label} response {status} content must be absent or empty: {other}"),
+    }
+}
+
 fn operation<'a>(doc: &'a Value, path: &str, method: &str) -> &'a Value {
     doc.get("paths")
         .and_then(|paths| paths.get(path))
         .and_then(|item| item.get(method))
         .unwrap_or_else(|| panic!("missing operation {method} {path}"))
+}
+
+fn contains_property_key(node: &Value, field: &str) -> bool {
+    match node {
+        Value::Object(map) => {
+            if map
+                .get("properties")
+                .and_then(Value::as_object)
+                .map_or(false, |properties| properties.contains_key(field))
+            {
+                return true;
+            }
+            map.values().any(|value| contains_property_key(value, field))
+        }
+        Value::Array(items) => items.iter().any(|item| contains_property_key(item, field)),
+        _ => false,
+    }
+}
+
+fn assert_string_array(doc: &Value, label: &str, node: &Value) {
+    let items = array_items_node(doc, label, node);
+    assert_type(doc, &format!("{label} items"), items, "string");
+}
+
+fn reachable_component_schemas(doc: &Value, root: &str) -> BTreeSet<String> {
+    let mut reachable = BTreeSet::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(name) = stack.pop() {
+        if !reachable.insert(name.clone()) {
+            continue;
+        }
+        let mut refs = BTreeSet::new();
+        collect_refs(schema(doc, &name), &mut refs);
+        for reference in refs {
+            if let Some(target) = reference.strip_prefix("#/components/schemas/") {
+                stack.push(target.to_owned());
+            }
+        }
+    }
+    reachable
+}
+
+const CONTENT_HASH_FIELDS: &[&str] = &[
+    "excerpt_base64",
+    "content_base64",
+    "content_sha256",
+    "excerpt_sha256",
+];
+const NO_VERIFIED_SCHEMAS: &[&str] = &[
+    "VerifiedEvidenceSpan",
+    "VerifiedEvidenceMatch",
+    "PairDetail",
+];
+const LIST_FORBIDDEN_SCHEMAS: &[&str] = &[
+    "EvidenceMatch",
+    "EvidenceSpan",
+    "VerifiedEvidenceSpan",
+    "VerifiedEvidenceMatch",
+    "PairDetail",
+    "PairReview",
+];
+
+fn assert_no_properties_in_reachable(
+    doc: &Value,
+    root: &str,
+    forbidden_fields: &[&str],
+    forbidden_schemas: &[&str],
+) {
+    let reachable = reachable_component_schemas(doc, root);
+    for name in &reachable {
+        assert!(
+            !forbidden_schemas.contains(&name.as_str()),
+            "schema {root} must not reach {name}"
+        );
+        for field in forbidden_fields {
+            assert!(
+                !contains_property_key(schema(doc, name), field),
+                "schema {root} reaches {name}.{field}, which violates the response boundary"
+            );
+        }
+    }
 }
 
 #[test]
@@ -704,11 +879,19 @@ fn document_metadata_and_operation_inventory() {
         "info.description",
         info.get("description").and_then(Value::as_str),
     );
-    assert!(!info
-        .get("version")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .is_empty());
+    assert_eq!(
+        info.get("version").and_then(Value::as_str),
+        Some("0.2.0"),
+        "contract version metadata must be 0.2.0"
+    );
+
+    if let Some(tags) = doc.get("tags").and_then(Value::as_array) {
+        for tag in tags {
+            if let Some(description) = tag.get("description").and_then(Value::as_str) {
+                assert_chinese("tag description", Some(description));
+            }
+        }
+    }
 
     let paths = doc
         .get("paths")
@@ -721,11 +904,15 @@ fn document_metadata_and_operation_inventory() {
     let actual_paths: BTreeSet<String> = paths.keys().cloned().collect();
     assert_eq!(actual_paths, expected_paths, "path inventory mismatch");
 
-    let mut seen_ids = BTreeSet::new();
-    for &(path, method, operation_id, availability, authenticated) in OPERATIONS {
-        let item = paths
-            .get(path)
-            .unwrap_or_else(|| panic!("missing path {path}"));
+    let mut expected_methods: std::collections::BTreeMap<&str, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for &(path, method, ..) in OPERATIONS {
+        expected_methods
+            .entry(path)
+            .or_default()
+            .insert(method.to_owned());
+    }
+    for (path, item) in paths {
         let methods: BTreeSet<String> = item
             .as_object()
             .unwrap_or_else(|| panic!("path item for {path} must be an object"))
@@ -734,13 +921,14 @@ fn document_metadata_and_operation_inventory() {
             .cloned()
             .collect();
         assert_eq!(
-            methods,
-            BTreeSet::from([method.to_owned()]),
-            "path {path} must declare only {method}"
+            &methods, &expected_methods[path.as_str()],
+            "path {path} method inventory mismatch"
         );
-        let op = item
-            .get(method)
-            .unwrap_or_else(|| panic!("missing {method} {path}"));
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    for &(path, method, operation_id, availability, authenticated) in OPERATIONS {
+        let op = operation(&doc, path, method);
         assert!(seen_ids.insert(operation_id), "duplicate operationId");
         assert_eq!(
             op.get("operationId").and_then(Value::as_str),
@@ -795,7 +983,8 @@ fn document_metadata_and_operation_inventory() {
         .iter()
         .filter(|(_, _, _, availability, _)| *availability == "contract-only")
         .count();
-    assert_eq!((live_count, contract_only_count), (2, 6));
+    assert_eq!(OPERATIONS.len(), 18);
+    assert_eq!((live_count, contract_only_count), (12, 6));
 }
 
 #[test]
@@ -814,16 +1003,173 @@ fn operations_declare_exact_requests_responses_and_statuses() {
     assert_response_statuses(openapi, &["200"]);
     assert_response_schema_ref(openapi, "200", "OpenApiDocument");
 
+    let login = operation(&doc, "/api/v1/auth/login", "post");
+    assert_no_parameters(login);
+    assert_request_body(login, "LoginRequest");
+    assert_response_statuses(login, &["200", "400", "401", "413", "422", "500"]);
+    assert_response_schema_ref(login, "200", "LoginResponse");
+    for status in ["400", "401", "413", "422", "500"] {
+        assert_error_response(&doc, login, status, "login", false);
+    }
+
+    let logout = operation(&doc, "/api/v1/auth/logout", "post");
+    assert_no_parameters(logout);
+    assert_no_request_body(logout);
+    assert_response_statuses(logout, &["204", "401", "500"]);
+    assert_no_content_response(logout, "204", "logout");
+    for status in ["401", "500"] {
+        assert_error_response(&doc, logout, status, "logout", status == "401");
+    }
+
+    let current_user = operation(&doc, "/api/v1/auth/me", "get");
+    assert_no_parameters(current_user);
+    assert_no_request_body(current_user);
+    assert_response_statuses(current_user, &["200", "401", "500"]);
+    assert_response_schema_ref(current_user, "200", "User");
+    for status in ["401", "500"] {
+        assert_error_response(
+            &doc,
+            current_user,
+            status,
+            "getCurrentUser",
+            status == "401",
+        );
+    }
+
+    let change_password = operation(&doc, "/api/v1/auth/password", "post");
+    assert_no_parameters(change_password);
+    assert_request_body(change_password, "ChangePasswordRequest");
+    assert_response_statuses(
+        change_password,
+        &["204", "400", "401", "413", "422", "500"],
+    );
+    assert_no_content_response(change_password, "204", "changePassword");
+    for status in ["400", "401", "413", "422", "500"] {
+        assert_error_response(
+            &doc,
+            change_password,
+            status,
+            "changePassword",
+            status == "401",
+        );
+    }
+
+    let create_user = operation(&doc, "/api/v1/users", "post");
+    assert_no_parameters(create_user);
+    assert_request_body(create_user, "UserCreateRequest");
+    assert_response_statuses(
+        create_user,
+        &["201", "400", "401", "403", "409", "413", "422", "500"],
+    );
+    assert_response_schema_ref(create_user, "201", "User");
+    for status in ["400", "401", "403", "409", "413", "422", "500"] {
+        assert_error_response(&doc, create_user, status, "createUser", status == "401");
+    }
+
+    let list_users = operation(&doc, "/api/v1/users", "get");
+    assert_no_parameters(list_users);
+    assert_no_request_body(list_users);
+    assert_response_statuses(list_users, &["200", "401", "403", "500"]);
+    assert_response_schema_ref(list_users, "200", "UserListResponse");
+    for status in ["401", "403", "500"] {
+        assert_error_response(&doc, list_users, status, "listUsers", status == "401");
+    }
+
+    let get_user = operation(&doc, "/api/v1/users/{user_id}", "get");
+    assert_no_request_body(get_user);
+    assert_parameter(get_user, "user_id", "path", true, Some("Id"));
+    assert_eq!(
+        get_user
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "getUser parameters"
+    );
+    assert_response_statuses(get_user, &["200", "401", "403", "404", "500"]);
+    assert_response_schema_ref(get_user, "200", "User");
+    for status in ["401", "403", "404", "500"] {
+        assert_error_response(&doc, get_user, status, "getUser", status == "401");
+    }
+
+    let update_user = operation(&doc, "/api/v1/users/{user_id}", "patch");
+    assert_parameter(update_user, "user_id", "path", true, Some("Id"));
+    assert_eq!(
+        update_user
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "updateUser parameters"
+    );
+    assert_request_body(update_user, "UserUpdateRequest");
+    assert_response_statuses(
+        update_user,
+        &[
+            "200", "400", "401", "403", "404", "409", "413", "422", "500",
+        ],
+    );
+    assert_response_schema_ref(update_user, "200", "User");
+    for status in ["400", "401", "403", "404", "409", "413", "422", "500"] {
+        assert_error_response(&doc, update_user, status, "updateUser", status == "401");
+    }
+
+    let delete_user = operation(&doc, "/api/v1/users/{user_id}", "delete");
+    assert_parameter(delete_user, "user_id", "path", true, Some("Id"));
+    assert_eq!(
+        delete_user
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "deleteUser parameters"
+    );
+    assert_no_request_body(delete_user);
+    assert_response_statuses(
+        delete_user,
+        &["204", "401", "403", "404", "409", "500"],
+    );
+    assert_no_content_response(delete_user, "204", "deleteUser");
+    for status in ["401", "403", "404", "409", "500"] {
+        assert_error_response(&doc, delete_user, status, "deleteUser", status == "401");
+    }
+
+    let reset_password = operation(&doc, "/api/v1/users/{user_id}/reset-password", "post");
+    assert_parameter(reset_password, "user_id", "path", true, Some("Id"));
+    assert_eq!(
+        reset_password
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "resetPassword parameters"
+    );
+    assert_request_body(reset_password, "ResetPasswordRequest");
+    assert_response_statuses(
+        reset_password,
+        &["204", "400", "401", "403", "404", "413", "422", "500"],
+    );
+    assert_no_content_response(reset_password, "204", "resetPassword");
+    for status in ["400", "401", "403", "404", "413", "422", "500"] {
+        assert_error_response(
+            &doc,
+            reset_password,
+            status,
+            "resetPassword",
+            status == "401",
+        );
+    }
+
     let create_run = operation(&doc, "/api/v1/runs", "post");
     assert_no_parameters(create_run);
     assert_request_body(create_run, "RunCreateRequest");
     assert_response_statuses(
         create_run,
-        &["202", "400", "401", "403", "409", "422", "500"],
+        &["202", "400", "401", "409", "413", "422", "429", "500"],
     );
     assert_response_schema_ref(create_run, "202", "RunAccepted");
     assert_header_string(&doc, create_run, "202", "Location", "createRun");
-    for status in ["400", "401", "403", "409", "422", "500"] {
+    for status in ["400", "401", "409", "413", "422", "429", "500"] {
         assert_error_response(
             &doc,
             create_run,
@@ -844,9 +1190,9 @@ fn operations_declare_exact_requests_responses_and_statuses() {
         Some(1),
         "getRun parameters"
     );
-    assert_response_statuses(get_run, &["200", "401", "403", "404", "500"]);
+    assert_response_statuses(get_run, &["200", "401", "404", "422", "500"]);
     assert_response_schema_ref(get_run, "200", "RunDetail");
-    for status in ["401", "403", "404", "500"] {
+    for status in ["401", "404", "422", "500"] {
         assert_error_response(&doc, get_run, status, "getRun", status == "401");
     }
 
@@ -860,9 +1206,9 @@ fn operations_declare_exact_requests_responses_and_statuses() {
             .map(Vec::len),
         Some(1)
     );
-    assert_response_statuses(coverage, &["200", "401", "403", "404", "500"]);
+    assert_response_statuses(coverage, &["200", "401", "404", "409", "422", "500"]);
     assert_response_schema_ref(coverage, "200", "CoverageLedger");
-    for status in ["401", "403", "404", "500"] {
+    for status in ["401", "404", "409", "422", "500"] {
         assert_error_response(&doc, coverage, status, "getRunCoverage", status == "401");
     }
 
@@ -878,21 +1224,25 @@ fn operations_declare_exact_requests_responses_and_statuses() {
         .collect();
     assert_eq!(
         pair_parameter_names,
-        BTreeSet::from([
-            "run_id",
-            "view",
-            "status",
-            "submission_id",
-            "cursor",
-            "limit"
-        ])
+        BTreeSet::from(["run_id", "view", "status", "submission_id", "page", "limit"])
     );
     assert_parameter(pairs, "run_id", "path", true, Some("Id"));
     assert_parameter(pairs, "view", "query", false, Some("View"));
     assert_parameter(pairs, "status", "query", false, Some("PairStatus"));
     assert_parameter(pairs, "submission_id", "query", false, Some("Id"));
-    assert_parameter(pairs, "cursor", "query", false, Some("Id"));
+    assert_parameter(pairs, "page", "query", false, None);
     assert_parameter(pairs, "limit", "query", false, None);
+    let page_schema = parameter(pairs, "page")
+        .get("schema")
+        .expect("page schema");
+    assert_type(&doc, "page schema", page_schema, "integer");
+    assert_string_bound(&doc, "page schema", page_schema, "minimum", 1.0);
+    assert_eq!(
+        resolve(&doc, page_schema)
+            .get("default")
+            .and_then(Value::as_f64),
+        Some(1.0)
+    );
     let limit_schema = parameter(pairs, "limit")
         .get("schema")
         .expect("limit schema");
@@ -900,12 +1250,14 @@ fn operations_declare_exact_requests_responses_and_statuses() {
     assert_string_bound(&doc, "limit schema", limit_schema, "minimum", 1.0);
     assert_string_bound(&doc, "limit schema", limit_schema, "maximum", 200.0);
     assert_eq!(
-        resolve(&doc, limit_schema).get("default").and_then(Value::as_f64),
+        resolve(&doc, limit_schema)
+            .get("default")
+            .and_then(Value::as_f64),
         Some(50.0)
     );
-    assert_response_statuses(pairs, &["200", "400", "401", "403", "404", "500"]);
+    assert_response_statuses(pairs, &["200", "400", "401", "404", "409", "422", "500"]);
     assert_response_schema_ref(pairs, "200", "PairPage");
-    for status in ["400", "401", "403", "404", "500"] {
+    for status in ["400", "401", "404", "409", "422", "500"] {
         assert_error_response(&doc, pairs, status, "listRunPairs", status == "401");
     }
 
@@ -917,9 +1269,9 @@ fn operations_declare_exact_requests_responses_and_statuses() {
         pair.get("parameters").and_then(Value::as_array).map(Vec::len),
         Some(2)
     );
-    assert_response_statuses(pair, &["200", "401", "403", "404", "500"]);
+    assert_response_statuses(pair, &["200", "401", "404", "409", "422", "500"]);
     assert_response_schema_ref(pair, "200", "PairDetail");
-    for status in ["401", "403", "404", "500"] {
+    for status in ["401", "404", "409", "422", "500"] {
         assert_error_response(&doc, pair, status, "getRunPair", status == "401");
     }
 
@@ -936,11 +1288,17 @@ fn operations_declare_exact_requests_responses_and_statuses() {
     assert_request_body(review, "PairReviewRequest");
     assert_response_statuses(
         review,
-        &["201", "400", "401", "403", "404", "422", "500"],
+        &["201", "400", "401", "404", "409", "413", "422", "500"],
     );
     assert_response_schema_ref(review, "201", "PairReview");
-    for status in ["400", "401", "403", "404", "422", "500"] {
-        assert_error_response(&doc, review, status, "createPairReview", status == "401");
+    for status in ["400", "401", "404", "409", "413", "422", "500"] {
+        assert_error_response(
+            &doc,
+            review,
+            status,
+            "createPairReview",
+            status == "401",
+        );
     }
 }
 
@@ -982,18 +1340,13 @@ fn component_security_scheme_and_schema_inventory() {
     for &name in &actual {
         assert!(
             allowed.contains(name),
-            "unexpected component schema outside the scaffold contract: {name}"
+            "unexpected component schema outside the 0.2.0 contract: {name}"
         );
     }
-    for future in [
-        "ErrorDiagnostic",
-        "AnalysisContextProvenance",
-        "LoadedArtifact",
-        "ReplayProvenance",
-    ] {
+    for removed in REMOVED_SCHEMAS {
         assert!(
-            !actual.contains(future),
-            "future protocol-delta schema {future} must not be emitted in the current scaffold"
+            !actual.contains(removed),
+            "superseded or future schema {removed} must not be emitted in 0.2.0"
         );
     }
 }
@@ -1016,106 +1369,6 @@ fn every_reference_is_internal_and_resolves() {
             doc.pointer(pointer).is_some(),
             "unresolved $ref: {reference}"
         );
-    }
-}
-
-const CONTENT_HASH_FIELDS: &[&str] = &[
-    "excerpt_base64",
-    "content_base64",
-    "content_sha256",
-    "excerpt_sha256",
-];
-const NO_VERIFIED_SCHEMAS: &[&str] = &[
-    "VerifiedEvidenceSpan",
-    "VerifiedEvidenceMatch",
-    "PairDetail",
-];
-const LIST_FORBIDDEN_SCHEMAS: &[&str] = &[
-    "EvidenceMatch",
-    "EvidenceSpan",
-    "VerifiedEvidenceSpan",
-    "VerifiedEvidenceMatch",
-    "PairDetail",
-    "PairReview",
-];
-
-fn contains_property_key(node: &Value, field: &str) -> bool {
-    match node {
-        Value::Object(map) => {
-            if map
-                .get("properties")
-                .and_then(Value::as_object)
-                .map_or(false, |properties| properties.contains_key(field))
-            {
-                return true;
-            }
-            map.values().any(|value| contains_property_key(value, field))
-        }
-        Value::Array(items) => items.iter().any(|item| contains_property_key(item, field)),
-        _ => false,
-    }
-}
-
-fn assert_string_array(doc: &Value, label: &str, node: &Value) {
-    assert!(
-        has_type(doc, node, "array"),
-        "{label} must be an array schema: {node}"
-    );
-    let resolved = resolve(doc, node);
-    let items = resolved
-        .get("items")
-        .or_else(|| {
-            ["anyOf", "oneOf"].iter().find_map(|key| {
-                resolved
-                    .get(*key)
-                    .and_then(Value::as_array)
-                    .and_then(|branches| {
-                        branches
-                            .iter()
-                            .find_map(|branch| resolve(doc, branch).get("items"))
-                    })
-            })
-        })
-        .unwrap_or_else(|| panic!("{label} array is missing items"));
-    assert_type(doc, &format!("{label} items"), items, "string");
-}
-
-fn reachable_component_schemas(doc: &Value, root: &str) -> BTreeSet<String> {
-    let mut reachable = BTreeSet::new();
-    let mut stack = vec![root.to_owned()];
-    while let Some(name) = stack.pop() {
-        if !reachable.insert(name.clone()) {
-            continue;
-        }
-        let mut refs = BTreeSet::new();
-        collect_refs(schema(doc, &name), &mut refs);
-        for reference in refs {
-            if let Some(target) = reference.strip_prefix("#/components/schemas/") {
-                stack.push(target.to_owned());
-            }
-        }
-    }
-    reachable
-}
-
-fn assert_no_properties_in_reachable(
-    doc: &Value,
-    root: &str,
-    forbidden_fields: &[&str],
-    forbidden_schemas: &[&str],
-) {
-    let reachable = reachable_component_schemas(doc, root);
-    for name in &reachable {
-        assert!(
-            !forbidden_schemas.contains(&name.as_str()),
-            "schema {root} must not reach {name}"
-        );
-        for field in forbidden_fields {
-            assert!(
-                !contains_property_key(schema(doc, name), field),
-                "schema {root} reaches {name}.{field}, which violates the response boundary"
-            );
-        }
     }
 }
 
@@ -1223,7 +1476,13 @@ fn shared_types_and_live_schemas_match_contract() {
     assert_refs(prop(interval, "upper"), "UncertaintyInterval.upper", &["Unit"]);
     let level = prop(interval, "level");
     assert_type(&doc, "UncertaintyInterval.level", level, "number");
-    assert_string_bound(&doc, "UncertaintyInterval.level", level, "exclusiveMinimum", 0.0);
+    assert_string_bound(
+        &doc,
+        "UncertaintyInterval.level",
+        level,
+        "exclusiveMinimum",
+        0.0,
+    );
     assert_string_bound(&doc, "UncertaintyInterval.level", level, "maximum", 1.0);
 
     assert_closed_object(&doc, "UncertaintyBand", &["label"], &[], &[], &[]);
@@ -1254,7 +1513,8 @@ fn shared_types_and_live_schemas_match_contract() {
     let additional = scalar_map
         .get("additionalProperties")
         .expect("ScalarMap additionalProperties");
-    let additional_types: BTreeSet<String> = schema_types(additional).into_iter().collect();
+    let mut additional_types = BTreeSet::new();
+    collect_schema_types(&doc, additional, &mut additional_types);
     assert_eq!(
         additional_types,
         BTreeSet::from([
@@ -1262,7 +1522,8 @@ fn shared_types_and_live_schemas_match_contract() {
             "number".to_owned(),
             "integer".to_owned(),
             "boolean".to_owned()
-        ])
+        ]),
+        "ScalarMap additionalProperties types"
     );
 
     let health = resolve(&doc, schema(&doc, "HealthResponse"));
@@ -1322,7 +1583,9 @@ fn shared_types_and_live_schemas_match_contract() {
     let paths = resolve(&doc, prop(openapi_doc, "paths"));
     assert_type(&doc, "OpenApiDocument.paths", paths, "object");
     assert!(
-        paths.get("additionalProperties").map_or(false, |value| value.is_object()),
+        paths
+            .get("additionalProperties")
+            .map_or(false, |value| value.is_object()),
         "OpenApiDocument.paths must be an open map of path item schemas"
     );
 
@@ -1358,7 +1621,7 @@ fn error_envelope_is_redacted_and_closed() {
             .get("properties")
             .and_then(Value::as_object)
             .map_or(false, |properties| properties.contains_key("diagnostic")),
-        "current scaffold ErrorResponse must not declare diagnostic"
+        "current 0.2.0 ErrorResponse must not declare diagnostic"
     );
     assert_refs(prop(error, "code"), "ErrorResponse.error.code", &["Code"]);
     let message = prop(error, "message");
@@ -1372,26 +1635,37 @@ fn error_envelope_is_redacted_and_closed() {
     let field_errors = prop(error, "field_errors");
     let field_error_items =
         array_items_node(&doc, "ErrorResponse.error.field_errors", field_errors);
-    let field_error_schema = match field_error_items.get("$ref").and_then(Value::as_str) {
-        Some("#/components/schemas/FieldError") => schema(&doc, "FieldError"),
-        None => field_error_items,
-        Some(other) => panic!("unexpected field_errors item $ref: {other}"),
-    };
     assert_closed_object_node(
         &doc,
         "FieldError",
-        field_error_schema,
+        field_error_items,
         &["field", "code"],
         &[],
         &["message"],
         &[],
     );
-    let field_error = resolve(&doc, field_error_schema);
+    let field_error = resolve(&doc, field_error_items);
     assert_refs(prop(field_error, "field"), "FieldError.field", &["Id"]);
     assert_refs(prop(field_error, "code"), "FieldError.code", &["Code"]);
     let field_message = prop(field_error, "message");
     assert_type(&doc, "FieldError.message", field_message, "string");
     assert_string_bound(&doc, "FieldError.message", field_message, "maxLength", 256.0);
+
+    let schemas = doc
+        .get("components")
+        .and_then(|components| components.get("schemas"))
+        .and_then(Value::as_object)
+        .expect("components.schemas");
+    assert!(
+        !schemas.contains_key("ErrorDiagnostic"),
+        "current 0.2.0 schema must not define ErrorDiagnostic"
+    );
+    for (name, node) in schemas {
+        assert!(
+            !contains_property_key(node, "diagnostic"),
+            "current 0.2.0 schema {name} must not declare diagnostic"
+        );
+    }
 }
 
 #[test]
@@ -1401,16 +1675,8 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
     assert_closed_object(
         &doc,
         "SupportScope",
-        &[
-            "in_domain",
-            "support_count",
-            "modality",
-            "language",
-            "length_regime",
-            "cohort_size_regime",
-            "assignment_family",
-        ],
-        &[],
+        &["in_domain", "support_count", "modality", "languages"],
+        &["length_regime", "cohort_size_regime", "assignment_family"],
         &[],
         &[],
     );
@@ -1422,13 +1688,18 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         prop(scope, "support_count"),
         "integer",
     );
-    for field in [
-        "modality",
-        "language",
-        "length_regime",
-        "cohort_size_regime",
-        "assignment_family",
-    ] {
+    assert_array_items_string_enum(
+        &doc,
+        "SupportScope.modality",
+        prop(scope, "modality"),
+        &["text", "code", "mixed"],
+    );
+    assert_array_items_non_empty_string(
+        &doc,
+        "SupportScope.languages",
+        prop(scope, "languages"),
+    );
+    for field in ["length_regime", "cohort_size_regime", "assignment_family"] {
         assert_refs(
             prop(scope, field),
             &format!("SupportScope.{field}"),
@@ -1457,25 +1728,17 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         mapping.get("uncalibrated").and_then(Value::as_str),
         Some("#/components/schemas/UncalibratedRiskAssessment")
     );
-    assert_eq!(
-        mapping.get("fully_explained").and_then(Value::as_str),
-        Some("#/components/schemas/FullyExplainedRiskAssessment")
-    );
-    assert_eq!(mapping.len(), 3);
+    assert_eq!(mapping.len(), 2);
     let branches = risk
         .get("oneOf")
         .or_else(|| risk.get("anyOf"))
         .and_then(Value::as_array)
         .expect("RiskAssessment must have oneOf/anyOf variants");
-    assert_eq!(branches.len(), 3);
+    assert_eq!(branches.len(), 2);
     assert_refs(
         risk,
         "RiskAssessment",
-        &[
-            "CalibratedRiskAssessment",
-            "UncalibratedRiskAssessment",
-            "FullyExplainedRiskAssessment",
-        ],
+        &["CalibratedRiskAssessment", "UncalibratedRiskAssessment"],
     );
 
     assert_closed_object(
@@ -1484,7 +1747,6 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         &[
             "status",
             "ordinal_score",
-            "review_priority_band",
             "calibration_version",
             "threshold_version",
             "copying_positive_likelihood",
@@ -1493,11 +1755,10 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
             "reference_population",
             "base_rate",
             "support_scope",
-            "caveats",
         ],
         &[],
         &[],
-        &[],
+        &["review_priority_band"],
     );
     let calibrated = schema(&doc, "CalibratedRiskAssessment");
     assert_enum_values(
@@ -1506,22 +1767,36 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         prop(calibrated, "status"),
         &["calibrated"],
     );
-    for field in [
-        "ordinal_score",
-        "copying_positive_likelihood",
-        "base_rate",
-    ] {
-        assert_refs(
-            prop(calibrated, field),
-            &format!("CalibratedRiskAssessment.{field}"),
-            &["Unit"],
-        );
-    }
-    assert_enum_values(
+    assert_type(
         &doc,
-        "CalibratedRiskAssessment.review_priority_band",
+        "CalibratedRiskAssessment.ordinal_score",
+        prop(calibrated, "ordinal_score"),
+        "number",
+    );
+    assert_refs(
         prop(calibrated, "review_priority_band"),
-        &["high", "medium", "low"],
+        "CalibratedRiskAssessment.review_priority_band",
+        &["Id"],
+    );
+    let calibration_version = prop(calibrated, "calibration_version");
+    assert_refs(
+        calibration_version,
+        "CalibratedRiskAssessment.calibration_version",
+        &["Id"],
+    );
+    assert!(
+        !allows_null(&doc, calibration_version),
+        "calibrated calibration_version must be non-null"
+    );
+    assert_refs(
+        prop(calibrated, "threshold_version"),
+        "CalibratedRiskAssessment.threshold_version",
+        &["Id"],
+    );
+    assert_refs(
+        prop(calibrated, "copying_positive_likelihood"),
+        "CalibratedRiskAssessment.copying_positive_likelihood",
+        &["Unit"],
     );
     assert_refs(
         prop(calibrated, "uncertainty"),
@@ -1534,64 +1809,29 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         prop(calibrated, "target"),
         &["copying_positive"],
     );
-    let calibrated_scope = prop(calibrated, "support_scope");
     assert_refs(
-        calibrated_scope,
+        prop(calibrated, "reference_population"),
+        "CalibratedRiskAssessment.reference_population",
+        &["Id"],
+    );
+    assert_refs(
+        prop(calibrated, "base_rate"),
+        "CalibratedRiskAssessment.base_rate",
+        &["Unit"],
+    );
+    assert_refs(
+        prop(calibrated, "support_scope"),
         "CalibratedRiskAssessment.support_scope",
         &["SupportScope"],
     );
-    let calibrated_all_of = calibrated_scope
-        .get("allOf")
-        .and_then(Value::as_array)
-        .expect("calibrated support_scope must inline contextual constraints");
-    assert_eq!(calibrated_all_of.len(), 2);
-    assert_eq!(
-        calibrated_all_of[0].get("$ref").and_then(Value::as_str),
-        Some("#/components/schemas/SupportScope")
-    );
-    let calibrated_constraint = &calibrated_all_of[1];
-    assert_true_only(
-        &doc,
-        "CalibratedRiskAssessment.support_scope.in_domain constraint",
-        prop(calibrated_constraint, "in_domain"),
-    );
-    let calibrated_support_count = prop(calibrated_constraint, "support_count");
-    assert_type(
-        &doc,
-        "CalibratedRiskAssessment.support_scope.support_count constraint",
-        calibrated_support_count,
-        "integer",
-    );
-    assert_string_bound(
-        &doc,
-        "CalibratedRiskAssessment.support_scope.support_count constraint",
-        calibrated_support_count,
-        "minimum",
-        1.0,
-    );
-    assert_string_array(&doc, "CalibratedRiskAssessment.caveats", prop(calibrated, "caveats"));
 
     assert_closed_object(
         &doc,
         "UncalibratedRiskAssessment",
-        &[
-            "status",
-            "ordinal_score",
-            "review_priority_band",
-            "calibration_version",
-            "threshold_version",
-            "support_scope",
-            "caveats",
-        ],
-        &[
-            "copying_positive_likelihood",
-            "uncertainty",
-            "target",
-            "reference_population",
-            "base_rate",
-        ],
+        &["status", "ordinal_score", "threshold_version", "caveats"],
+        &["calibration_version"],
         &[],
-        &[],
+        &["review_priority_band"],
     );
     let uncalibrated = schema(&doc, "UncalibratedRiskAssessment");
     assert_enum_values(
@@ -1600,91 +1840,26 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         prop(uncalibrated, "status"),
         &["uncalibrated"],
     );
-    assert_refs(
-        prop(uncalibrated, "ordinal_score"),
+    assert_type(
+        &doc,
         "UncalibratedRiskAssessment.ordinal_score",
-        &["Unit"],
+        prop(uncalibrated, "ordinal_score"),
+        "number",
     );
-    assert_enum_values(
-        &doc,
-        "UncalibratedRiskAssessment.review_priority_band",
-        prop(uncalibrated, "review_priority_band"),
-        &["high", "medium", "low"],
-    );
-    for field in [
-        "copying_positive_likelihood",
-        "uncertainty",
-        "target",
-        "reference_population",
-        "base_rate",
-    ] {
-        assert_null_only(
-            &doc,
-            &format!("UncalibratedRiskAssessment.{field}"),
-            prop(uncalibrated, field),
-        );
-    }
-    let uncalibrated_scope = prop(uncalibrated, "support_scope");
     assert_refs(
-        uncalibrated_scope,
-        "UncalibratedRiskAssessment.support_scope",
-        &["SupportScope"],
+        prop(uncalibrated, "review_priority_band"),
+        "UncalibratedRiskAssessment.review_priority_band",
+        &["Id"],
     );
-    let uncalibrated_all_of = uncalibrated_scope
-        .get("allOf")
-        .and_then(Value::as_array)
-        .expect("uncalibrated support_scope must inline contextual constraints");
-    assert_eq!(uncalibrated_all_of.len(), 2);
-    assert_eq!(
-        uncalibrated_all_of[0].get("$ref").and_then(Value::as_str),
-        Some("#/components/schemas/SupportScope")
+    assert_refs(
+        prop(uncalibrated, "calibration_version"),
+        "UncalibratedRiskAssessment.calibration_version",
+        &["Id"],
     );
-    let uncalibrated_any_of = uncalibrated_all_of[1]
-        .get("anyOf")
-        .and_then(Value::as_array)
-        .expect("uncalibrated support constraint must use anyOf");
-    assert_eq!(uncalibrated_any_of.len(), 2);
-    let out_of_domain_branch = uncalibrated_any_of
-        .iter()
-        .find(|branch| {
-            branch
-                .get("properties")
-                .and_then(Value::as_object)
-                .map_or(false, |properties| properties.contains_key("in_domain"))
-        })
-        .expect("uncalibrated support constraint must include out-of-domain branch");
-    let zero_support_branch = uncalibrated_any_of
-        .iter()
-        .find(|branch| {
-            branch
-                .get("properties")
-                .and_then(Value::as_object)
-                .map_or(false, |properties| properties.contains_key("support_count"))
-        })
-        .expect("uncalibrated support constraint must include zero-support branch");
-    let out_of_domain = prop(out_of_domain_branch, "in_domain");
-    assert_type(
-        &doc,
-        "UncalibratedRiskAssessment.support_scope.in_domain constraint",
-        out_of_domain,
-        "boolean",
-    );
-    assert_eq!(
-        resolve(&doc, out_of_domain).get("enum"),
-        Some(&serde_json::json!([false])),
-        "uncalibrated support constraint must allow in_domain only false"
-    );
-    let zero_support = prop(zero_support_branch, "support_count");
-    assert_type(
-        &doc,
-        "UncalibratedRiskAssessment.support_scope.support_count constraint",
-        zero_support,
-        "integer",
-    );
-    assert_eq!(
-        resolve(&doc, zero_support).get("enum"),
-        Some(&serde_json::json!([0])),
-        "uncalibrated support constraint must allow support_count only 0"
+    assert_refs(
+        prop(uncalibrated, "threshold_version"),
+        "UncalibratedRiskAssessment.threshold_version",
+        &["Id"],
     );
     let caveats = prop(uncalibrated, "caveats");
     assert_min_items(&doc, "UncalibratedRiskAssessment.caveats", caveats, 1);
@@ -1692,94 +1867,22 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
 
     assert_closed_object(
         &doc,
-        "FullyExplainedRiskAssessment",
-        &[
-            "status",
-            "review_priority_band",
-            "calibration_version",
-            "threshold_version",
-            "caveats",
-        ],
-        &[
-            "ordinal_score",
-            "copying_positive_likelihood",
-            "uncertainty",
-            "target",
-            "reference_population",
-            "base_rate",
-            "support_scope",
-        ],
-        &[],
-        &[],
-    );
-    let explained = schema(&doc, "FullyExplainedRiskAssessment");
-    assert_enum_values(
-        &doc,
-        "FullyExplainedRiskAssessment.status",
-        prop(explained, "status"),
-        &["fully_explained"],
-    );
-    assert_null_only(
-        &doc,
-        "FullyExplainedRiskAssessment.ordinal_score",
-        prop(explained, "ordinal_score"),
-    );
-    assert_enum_values(
-        &doc,
-        "FullyExplainedRiskAssessment.review_priority_band",
-        prop(explained, "review_priority_band"),
-        &["explained"],
-    );
-    for field in [
-        "copying_positive_likelihood",
-        "uncertainty",
-        "target",
-        "reference_population",
-        "base_rate",
-    ] {
-        assert_null_only(
-            &doc,
-            &format!("FullyExplainedRiskAssessment.{field}"),
-            prop(explained, field),
-        );
-    }
-    assert_refs(
-        prop(explained, "support_scope"),
-        "FullyExplainedRiskAssessment.support_scope",
-        &["SupportScope"],
-    );
-    let caveats = prop(explained, "caveats");
-    assert_min_items(&doc, "FullyExplainedRiskAssessment.caveats", caveats, 1);
-    assert_string_array(&doc, "FullyExplainedRiskAssessment.caveats", caveats);
-
-    assert_closed_object(
-        &doc,
         "RawSimilarity",
-        &[
-            "overall",
-            "localized_strength",
-            "matched_coverage_left",
-            "matched_coverage_right",
-            "measure_version",
-        ],
-        &[],
+        &["localized_strength"],
+        &["matched_coverage_left", "matched_coverage_right"],
         &[],
         &[],
     );
     let raw = schema(&doc, "RawSimilarity");
     for field in [
-        "overall",
         "localized_strength",
         "matched_coverage_left",
         "matched_coverage_right",
     ] {
         assert_refs(prop(raw, field), &format!("RawSimilarity.{field}"), &["Unit"]);
     }
-    assert_refs(
-        prop(raw, "measure_version"),
-        "RawSimilarity.measure_version",
-        &["Id"],
-    );
+    assert!(!contains_property_key(raw, "overall"));
+    assert!(!contains_property_key(raw, "measure_version"));
 
     assert_closed_object(
         &doc,
@@ -1789,7 +1892,6 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
             "baseline_kind",
             "small_cohort_caveat",
             "contaminated_fallback",
-            "caveats",
         ],
         &["robust_z", "percentile"],
         &[],
@@ -1812,7 +1914,7 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
     assert_type(&doc, "CohortRelative.percentile", percentile, "number");
     assert_string_bound(&doc, "CohortRelative.percentile", percentile, "minimum", 0.0);
     assert_string_bound(&doc, "CohortRelative.percentile", percentile, "maximum", 100.0);
-    assert_string_array(&doc, "CohortRelative.caveats", prop(relative, "caveats"));
+    assert!(!contains_property_key(relative, "caveats"));
 
     assert_closed_object(
         &doc,
@@ -1829,8 +1931,6 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         prop(explanation, "flag"),
         &[
             "shared_source",
-            "template_or_starter",
-            "common_library",
             "boilerplate",
             "permitted_collaboration",
             "repeated_across_cohort",
@@ -1850,120 +1950,6 @@ fn risk_assessment_schemas_enforce_variant_constraints() {
         prop(explanation, "summary"),
         "AlternativeExplanation.summary",
         &["Id"],
-    );
-}
-
-#[test]
-fn calibrated_risk_assessment_rejects_invalid_support_scope() {
-    let valid = serde_json::json!({
-        "status": "calibrated",
-        "ordinal_score": 0.5,
-        "review_priority_band": "high",
-        "calibration_version": "cal-v1",
-        "threshold_version": "threshold-v1",
-        "copying_positive_likelihood": 0.8,
-        "uncertainty": {"lower": 0.5, "upper": 0.95, "level": 0.9},
-        "target": "copying_positive",
-        "reference_population": "reference-v1",
-        "base_rate": 0.1,
-        "support_scope": {
-            "in_domain": true,
-            "support_count": 1,
-            "modality": "text",
-            "language": "en",
-            "length_regime": "medium",
-            "cohort_size_regime": "medium",
-            "assignment_family": "essay"
-        },
-        "caveats": ["calibrated on reference population"]
-    });
-
-    let parsed: homework_server::dto::CalibratedRiskAssessment =
-        serde_json::from_value(valid.clone()).expect("valid calibrated assessment must deserialize");
-    assert_eq!(parsed.support_scope.support_count, 1);
-    assert!(serde_json::to_value(&parsed).is_ok());
-
-    let mut serialized_out_of_domain = parsed.clone();
-    serialized_out_of_domain.support_scope.in_domain = false;
-    assert!(
-        serde_json::to_value(&serialized_out_of_domain).is_err(),
-        "calibrated risk serialization must reject support_scope.in_domain = false"
-    );
-    let mut serialized_zero_support = parsed.clone();
-    serialized_zero_support.support_scope.support_count = 0;
-    assert!(
-        serde_json::to_value(&serialized_zero_support).is_err(),
-        "calibrated risk serialization must reject support_scope.support_count = 0"
-    );
-
-    let mut out_of_domain = valid.clone();
-    out_of_domain["support_scope"]["in_domain"] = serde_json::json!(false);
-    assert!(
-        serde_json::from_value::<homework_server::dto::CalibratedRiskAssessment>(out_of_domain)
-            .is_err(),
-        "calibrated risk must reject support_scope.in_domain = false"
-    );
-
-    let mut zero_support = valid;
-    zero_support["support_scope"]["support_count"] = serde_json::json!(0);
-    assert!(
-        serde_json::from_value::<homework_server::dto::CalibratedRiskAssessment>(zero_support)
-            .is_err(),
-        "calibrated risk must reject support_scope.support_count = 0"
-    );
-}
-
-#[test]
-fn uncalibrated_risk_assessment_enforces_support_scope() {
-    let valid = serde_json::json!({
-        "status": "uncalibrated",
-        "ordinal_score": 0.5,
-        "review_priority_band": "medium",
-        "calibration_version": "cal-v1",
-        "threshold_version": "threshold-v1",
-        "copying_positive_likelihood": null,
-        "uncertainty": null,
-        "target": null,
-        "reference_population": null,
-        "base_rate": null,
-        "support_scope": {
-            "in_domain": true,
-            "support_count": 0,
-            "modality": "text",
-            "language": "en",
-            "length_regime": "medium",
-            "cohort_size_regime": "medium",
-            "assignment_family": "essay"
-        },
-        "caveats": ["no positive calibration support"]
-    });
-
-    let parsed: homework_server::dto::UncalibratedRiskAssessment =
-        serde_json::from_value(valid.clone()).expect("valid uncalibrated assessment must deserialize");
-    assert!(serde_json::to_value(&parsed).is_ok());
-
-    let mut out_of_domain = valid.clone();
-    out_of_domain["support_scope"]["in_domain"] = serde_json::json!(false);
-    out_of_domain["support_scope"]["support_count"] = serde_json::json!(5);
-    assert!(
-        serde_json::from_value::<homework_server::dto::UncalibratedRiskAssessment>(out_of_domain)
-            .is_ok(),
-        "uncalibrated risk must accept out-of-domain support with positive count"
-    );
-
-    let mut invalid = valid;
-    invalid["support_scope"]["support_count"] = serde_json::json!(1);
-    assert!(
-        serde_json::from_value::<homework_server::dto::UncalibratedRiskAssessment>(invalid)
-            .is_err(),
-        "uncalibrated risk must reject in-domain positive support"
-    );
-
-    let mut serialized_invalid = parsed;
-    serialized_invalid.support_scope.support_count = 1;
-    assert!(
-        serde_json::to_value(&serialized_invalid).is_err(),
-        "uncalibrated risk serialization must reject in-domain positive support"
     );
 }
 
@@ -2059,8 +2045,8 @@ fn coverage_schemas_enforce_ledger_constraints() {
     assert_closed_object(
         &doc,
         "CandidateRecall",
-        &["status", "method_version", "blind_spots"],
-        &["estimate", "uncertainty"],
+        &["status"],
+        &["method_version", "estimate", "uncertainty", "blind_spots"],
         &[],
         &[],
     );
@@ -2069,7 +2055,7 @@ fn coverage_schemas_enforce_ledger_constraints() {
         &doc,
         "CandidateRecall.status",
         prop(recall, "status"),
-        &["not_applicable", "estimated", "unknown"],
+        &["estimated", "unknown"],
     );
     assert_refs(
         prop(recall, "method_version"),
@@ -2093,7 +2079,6 @@ fn coverage_schemas_enforce_ledger_constraints() {
         "CoverageLedger",
         &[
             "mode",
-            "scope",
             "coverage_complete",
             "incomplete_coverage",
             "eligible_pairs",
@@ -2111,11 +2096,6 @@ fn coverage_schemas_enforce_ledger_constraints() {
     );
     let ledger = schema(&doc, "CoverageLedger");
     assert_refs(prop(ledger, "mode"), "CoverageLedger.mode", &["Mode"]);
-    assert_refs(
-        prop(ledger, "scope"),
-        "CoverageLedger.scope",
-        &["ComparisonScope"],
-    );
     for field in ["coverage_complete", "incomplete_coverage"] {
         assert_type(
             &doc,
@@ -2158,6 +2138,7 @@ fn coverage_schemas_enforce_ledger_constraints() {
         "CoverageLedger.approximate_index",
         &["CandidateIndexSpec"],
     );
+    assert!(!contains_property_key(ledger, "scope"));
 }
 
 #[test]
@@ -2166,6 +2147,7 @@ fn evidence_and_response_boundary_constraints() {
 
     let evidence_span_required = [
         "side",
+        "provenance",
         "file_id",
         "content_sha256",
         "start_byte",
@@ -2175,9 +2157,14 @@ fn evidence_and_response_boundary_constraints() {
         "excerpt_length",
         "location_status",
         "view_id",
+    ];
+    let evidence_span_nullable = [
+        "line_start",
+        "column_start",
+        "line_end",
+        "column_end",
         "chunk_id",
     ];
-    let evidence_span_nullable = ["line_start", "column_start", "line_end", "column_end"];
     assert_closed_object(
         &doc,
         "EvidenceSpan",
@@ -2192,6 +2179,12 @@ fn evidence_and_response_boundary_constraints() {
         "EvidenceSpan.side",
         prop(span, "side"),
         &["left", "right"],
+    );
+    assert_enum_values(
+        &doc,
+        "EvidenceSpan.provenance",
+        prop(span, "provenance"),
+        &["chunk", "exact_file"],
     );
     assert_enum_values(
         &doc,
@@ -2228,56 +2221,75 @@ fn evidence_and_response_boundary_constraints() {
         assert_type(&doc, &format!("EvidenceSpan.{field}"), node, "integer");
         assert_string_bound(&doc, &format!("EvidenceSpan.{field}"), node, "minimum", 1.0);
     }
-    assert!(
-        !contains_property_key(span, "provenance"),
-        "current scaffold EvidenceSpan must not emit future provenance"
+
+    assert_closed_object(
+        &doc,
+        "EvidenceAnnotation",
+        &["kind"],
+        &[],
+        &["registry_id", "collaboration_id"],
+        &[],
+    );
+    let annotation = schema(&doc, "EvidenceAnnotation");
+    assert_enum_values(
+        &doc,
+        "EvidenceAnnotation.kind",
+        prop(annotation, "kind"),
+        &[
+            "shared_source",
+            "permitted_collaboration",
+            "boilerplate",
+            "repeated_across_cohort",
+        ],
+    );
+    assert_refs(
+        prop(annotation, "registry_id"),
+        "EvidenceAnnotation.registry_id",
+        &["Id"],
+    );
+    assert_refs(
+        prop(annotation, "collaboration_id"),
+        "EvidenceAnnotation.collaboration_id",
+        &["Id"],
     );
 
     assert_closed_object(
         &doc,
         "EvidenceMatch",
-        &[
-            "evidence_id",
-            "left",
-            "right",
-            "match_strength",
-            "boilerplate_annotation",
-            "is_top_evidence",
-        ],
-        &["cited_registry_id"],
+        &["evidence_id", "left", "right", "annotations"],
+        &[],
         &[],
         &[],
     );
     let evidence_match = schema(&doc, "EvidenceMatch");
+    assert_refs(
+        prop(evidence_match, "evidence_id"),
+        "EvidenceMatch.evidence_id",
+        &["Id"],
+    );
     assert_refs(prop(evidence_match, "left"), "EvidenceMatch.left", &["EvidenceSpan"]);
     assert_refs(
         prop(evidence_match, "right"),
         "EvidenceMatch.right",
         &["EvidenceSpan"],
     );
-    assert_refs(
-        prop(evidence_match, "match_strength"),
-        "EvidenceMatch.match_strength",
-        &["Unit"],
-    );
-    assert_enum_values(
+    assert_array_items(
         &doc,
-        "EvidenceMatch.boilerplate_annotation",
-        prop(evidence_match, "boilerplate_annotation"),
-        &[
-            "none",
-            "shared_source",
-            "template_or_starter",
-            "common_library",
-            "boilerplate",
-        ],
+        "EvidenceMatch.annotations",
+        prop(evidence_match, "annotations"),
+        "EvidenceAnnotation",
     );
-    assert_type(
-        &doc,
-        "EvidenceMatch.is_top_evidence",
-        prop(evidence_match, "is_top_evidence"),
-        "boolean",
-    );
+    for forbidden in [
+        "match_strength",
+        "boilerplate_annotation",
+        "cited_registry_id",
+        "is_top_evidence",
+    ] {
+        assert!(
+            !contains_property_key(evidence_match, forbidden),
+            "EvidenceMatch must not declare {forbidden}"
+        );
+    }
 
     let mut verified_span_fields: Vec<&str> = evidence_span_required.to_vec();
     verified_span_fields.push("excerpt_base64");
@@ -2296,6 +2308,12 @@ fn evidence_and_response_boundary_constraints() {
         prop(verified, "side"),
         &["left", "right"],
     );
+    assert_enum_values(
+        &doc,
+        "VerifiedEvidenceSpan.provenance",
+        prop(verified, "provenance"),
+        &["chunk", "exact_file"],
+    );
     let excerpt = prop(verified, "excerpt_base64");
     assert_type(&doc, "VerifiedEvidenceSpan.excerpt_base64", excerpt, "string");
     assert_string_bound(
@@ -2305,27 +2323,21 @@ fn evidence_and_response_boundary_constraints() {
         "minLength",
         1.0,
     );
-    assert!(
-        !contains_property_key(verified, "provenance"),
-        "current scaffold VerifiedEvidenceSpan must not emit future provenance"
-    );
 
     assert_closed_object(
         &doc,
         "VerifiedEvidenceMatch",
-        &[
-            "evidence_id",
-            "left",
-            "right",
-            "match_strength",
-            "boilerplate_annotation",
-            "is_top_evidence",
-        ],
-        &["cited_registry_id"],
+        &["evidence_id", "left", "right", "annotations"],
+        &[],
         &[],
         &[],
     );
     let verified_match = schema(&doc, "VerifiedEvidenceMatch");
+    assert_refs(
+        prop(verified_match, "evidence_id"),
+        "VerifiedEvidenceMatch.evidence_id",
+        &["Id"],
+    );
     assert_refs(
         prop(verified_match, "left"),
         "VerifiedEvidenceMatch.left",
@@ -2336,17 +2348,28 @@ fn evidence_and_response_boundary_constraints() {
         "VerifiedEvidenceMatch.right",
         &["VerifiedEvidenceSpan"],
     );
-    assert_refs(
-        prop(verified_match, "match_strength"),
-        "VerifiedEvidenceMatch.match_strength",
-        &["Unit"],
+    assert_array_items(
+        &doc,
+        "VerifiedEvidenceMatch.annotations",
+        prop(verified_match, "annotations"),
+        "EvidenceAnnotation",
     );
+    for forbidden in [
+        "match_strength",
+        "boilerplate_annotation",
+        "cited_registry_id",
+        "is_top_evidence",
+    ] {
+        assert!(
+            !contains_property_key(verified_match, forbidden),
+            "VerifiedEvidenceMatch must not declare {forbidden}"
+        );
+    }
 
     let pair_record_fields = [
         "pair_id",
         "left_submission_id",
         "right_submission_id",
-        "scope",
         "mode",
         "status",
         "reason_codes",
@@ -2365,7 +2388,17 @@ fn evidence_and_response_boundary_constraints() {
         &[],
     );
     let record = schema(&doc, "PairRecord");
-    assert_refs(prop(record, "scope"), "PairRecord.scope", &["ComparisonScope"]);
+    assert_refs(prop(record, "pair_id"), "PairRecord.pair_id", &["Id"]);
+    assert_refs(
+        prop(record, "left_submission_id"),
+        "PairRecord.left_submission_id",
+        &["Id"],
+    );
+    assert_refs(
+        prop(record, "right_submission_id"),
+        "PairRecord.right_submission_id",
+        &["Id"],
+    );
     assert_refs(prop(record, "mode"), "PairRecord.mode", &["Mode"]);
     assert_refs(prop(record, "status"), "PairRecord.status", &["PairStatus"]);
     assert_array_items(&doc, "PairRecord.reason_codes", prop(record, "reason_codes"), "ReasonCode");
@@ -2413,6 +2446,7 @@ fn evidence_and_response_boundary_constraints() {
         "PairRecord.versions",
         &["VersionManifest"],
     );
+    assert!(!contains_property_key(record, "scope"));
 
     assert_closed_object(
         &doc,
@@ -2421,7 +2455,6 @@ fn evidence_and_response_boundary_constraints() {
             "pair_id",
             "left_submission_id",
             "right_submission_id",
-            "scope",
             "mode",
             "status",
             "reason_codes",
@@ -2491,19 +2524,19 @@ fn evidence_and_response_boundary_constraints() {
 
     let mut excerpt_owners = BTreeSet::new();
     let mut content_base64_owners = BTreeSet::new();
-    for name in REQUIRED_SCHEMAS.iter().chain(HELPER_SCHEMAS).copied() {
-        let Some(node) = doc
-            .get("components")
-            .and_then(|components| components.get("schemas"))
-            .and_then(|schemas| schemas.get(name))
-        else {
-            continue;
-        };
+    for name in doc
+        .get("components")
+        .and_then(|components| components.get("schemas"))
+        .and_then(Value::as_object)
+        .expect("components.schemas")
+        .keys()
+    {
+        let node = schema(&doc, name);
         if contains_property_key(node, "excerpt_base64") {
-            excerpt_owners.insert(name.to_owned());
+            excerpt_owners.insert(name.clone());
         }
         if contains_property_key(node, "content_base64") {
-            content_base64_owners.insert(name.to_owned());
+            content_base64_owners.insert(name.clone());
         }
     }
     assert_eq!(
@@ -2532,18 +2565,35 @@ fn evidence_and_response_boundary_constraints() {
     assert_closed_object(
         &doc,
         "ManifestSummary",
-        &[
-            "schema_version",
-            "policy_version",
-            "run_id",
-            "cohort_id",
-            "assignment_id",
-            "scope",
-            "mode",
-        ],
+        &["schema_version", "policy_version", "run_id", "mode"],
         &["candidate_policy"],
-        &["languages", "shared_sources", "permitted_collaboration"],
+        &["languages", "shared_sources"],
         &[],
+    );
+    assert_refs(
+        prop(manifest_summary, "schema_version"),
+        "ManifestSummary.schema_version",
+        &["Id"],
+    );
+    assert_refs(
+        prop(manifest_summary, "policy_version"),
+        "ManifestSummary.policy_version",
+        &["Id"],
+    );
+    assert_refs(
+        prop(manifest_summary, "run_id"),
+        "ManifestSummary.run_id",
+        &["Id"],
+    );
+    assert_refs(
+        prop(manifest_summary, "mode"),
+        "ManifestSummary.mode",
+        &["Mode"],
+    );
+    assert_refs(
+        prop(manifest_summary, "candidate_policy"),
+        "ManifestSummary.candidate_policy",
+        &["CandidatePolicy"],
     );
     assert_array_items_non_empty_string(
         &doc,
@@ -2556,24 +2606,35 @@ fn evidence_and_response_boundary_constraints() {
         prop(manifest_summary, "shared_sources"),
         "SharedSourceSummary",
     );
-    assert_array_items(
-        &doc,
-        "ManifestSummary.permitted_collaboration",
-        prop(manifest_summary, "permitted_collaboration"),
-        "PermittedCollaboration",
-    );
     assert!(!contains_property_key(manifest_summary, "files"));
     assert!(!contains_property_key(manifest_summary, "content_base64"));
 
     assert_closed_object(
         &doc,
         "SharedSourceSummary",
-        &["registry_id", "provenance", "scope", "file_count"],
+        &["registry_id", "provenance", "file_count"],
         &[],
         &[],
         &[],
     );
     let source_summary = schema(&doc, "SharedSourceSummary");
+    assert_refs(
+        prop(source_summary, "registry_id"),
+        "SharedSourceSummary.registry_id",
+        &["Id"],
+    );
+    assert_enum_values(
+        &doc,
+        "SharedSourceSummary.provenance",
+        prop(source_summary, "provenance"),
+        &[
+            "starter_file",
+            "template",
+            "licensed_snippet",
+            "common_library",
+            "approved_prior_example",
+        ],
+    );
     let file_count = prop(source_summary, "file_count");
     assert_type(&doc, "SharedSourceSummary.file_count", file_count, "integer");
     assert_string_bound(
@@ -2590,20 +2651,21 @@ fn evidence_and_response_boundary_constraints() {
     assert_closed_object(
         &doc,
         "ExclusionEntry",
-        &["submission_id", "reason", "code"],
+        &["owner_kind", "owner_id", "reason", "code"],
         &["file_id", "path"],
         &[],
         &[],
     );
     let exclusion = schema(&doc, "ExclusionEntry");
-    assert!(
-        !contains_property_key(exclusion, "owner_kind")
-            && !contains_property_key(exclusion, "owner_id"),
-        "current scaffold ExclusionEntry must not emit future typed owners"
+    assert_enum_values(
+        &doc,
+        "ExclusionEntry.owner_kind",
+        prop(exclusion, "owner_kind"),
+        &["submission", "shared_source"],
     );
     assert_refs(
-        prop(exclusion, "submission_id"),
-        "ExclusionEntry.submission_id",
+        prop(exclusion, "owner_id"),
+        "ExclusionEntry.owner_id",
         &["Id"],
     );
     assert_refs(prop(exclusion, "file_id"), "ExclusionEntry.file_id", &["Id"]);
@@ -2614,6 +2676,7 @@ fn evidence_and_response_boundary_constraints() {
         &["ExclusionReason"],
     );
     assert_refs(prop(exclusion, "code"), "ExclusionEntry.code", &["Code"]);
+    assert!(!contains_property_key(exclusion, "submission_id"));
 
     assert_closed_object(
         &doc,
@@ -2673,7 +2736,7 @@ fn review_and_pagination_schemas_match_contract() {
     );
     assert!(
         !contains_property_key(request, "reviewer_id"),
-        "reviewer identity must come from the token, not the request"
+        "reviewer identity must come from the authenticated session, not the request"
     );
     assert!(
         !contains_property_key(request, "advisory_only"),
@@ -2733,22 +2796,29 @@ fn review_and_pagination_schemas_match_contract() {
     assert_closed_object(
         &doc,
         "PairPage",
-        &["items", "page_size", "view", "ordering", "coverage_caveats"],
-        &["next_cursor"],
+        &[
+            "items",
+            "page",
+            "limit",
+            "total",
+            "view",
+            "ordering",
+            "coverage_caveats",
+        ],
+        &[],
         &[],
         &[],
     );
     let page = schema(&doc, "PairPage");
     assert_array_items(&doc, "PairPage.items", prop(page, "items"), "PairRecord");
-    assert_refs(
-        prop(page, "next_cursor"),
-        "PairPage.next_cursor",
-        &["Id"],
-    );
-    let page_size = prop(page, "page_size");
-    assert_type(&doc, "PairPage.page_size", page_size, "integer");
-    assert_string_bound(&doc, "PairPage.page_size", page_size, "minimum", 1.0);
-    assert_string_bound(&doc, "PairPage.page_size", page_size, "maximum", 200.0);
+    let page_number = prop(page, "page");
+    assert_type(&doc, "PairPage.page", page_number, "integer");
+    assert_string_bound(&doc, "PairPage.page", page_number, "minimum", 1.0);
+    let limit = prop(page, "limit");
+    assert_type(&doc, "PairPage.limit", limit, "integer");
+    assert_string_bound(&doc, "PairPage.limit", limit, "minimum", 1.0);
+    assert_string_bound(&doc, "PairPage.limit", limit, "maximum", 200.0);
+    assert_type(&doc, "PairPage.total", prop(page, "total"), "integer");
     assert_refs(prop(page, "view"), "PairPage.view", &["View"]);
 
     let ordering_node = prop(page, "ordering");
@@ -2779,6 +2849,8 @@ fn review_and_pagination_schemas_match_contract() {
         "PairPage.coverage_caveats",
         prop(page, "coverage_caveats"),
     );
+    assert!(!contains_property_key(page, "next_cursor"));
+    assert!(!contains_property_key(page, "page_size"));
 
     let pair_page_refs = reachable_component_schemas(&doc, "PairPage");
     assert!(
@@ -2790,40 +2862,6 @@ fn review_and_pagination_schemas_match_contract() {
 #[test]
 fn manifest_input_and_version_schemas_match_contract() {
     let doc = document();
-
-    assert_closed_object(
-        &doc,
-        "ComparisonScope",
-        &["cohort_ids", "cross_cohort_authorized"],
-        &[],
-        &[],
-        &[],
-    );
-    let comparison_scope = schema(&doc, "ComparisonScope");
-    let cohort_ids = prop(comparison_scope, "cohort_ids");
-    assert_min_items(&doc, "ComparisonScope.cohort_ids", cohort_ids, 1);
-    assert_array_items(&doc, "ComparisonScope.cohort_ids", cohort_ids, "Id");
-    assert_type(
-        &doc,
-        "ComparisonScope.cross_cohort_authorized",
-        prop(comparison_scope, "cross_cohort_authorized"),
-        "boolean",
-    );
-
-    assert_closed_object(
-        &doc,
-        "RegistryScope",
-        &["assignment_ids", "cohort_ids"],
-        &[],
-        &[],
-        &[],
-    );
-    let registry_scope = schema(&doc, "RegistryScope");
-    for field in ["assignment_ids", "cohort_ids"] {
-        let node = prop(registry_scope, field);
-        assert_min_items(&doc, &format!("RegistryScope.{field}"), node, 1);
-        assert_array_items(&doc, &format!("RegistryScope.{field}"), node, "Id");
-    }
 
     assert_closed_object(
         &doc,
@@ -2896,6 +2934,11 @@ fn manifest_input_and_version_schemas_match_contract() {
     );
     let index_spec = schema(&doc, "CandidateIndexSpec");
     assert_refs(
+        prop(index_spec, "version"),
+        "CandidateIndexSpec.version",
+        &["Id"],
+    );
+    assert_refs(
         prop(index_spec, "parameters"),
         "CandidateIndexSpec.parameters",
         &["ScalarMap"],
@@ -2938,12 +2981,17 @@ fn manifest_input_and_version_schemas_match_contract() {
     assert_closed_object(
         &doc,
         "SharedSource",
-        &["registry_id", "provenance", "scope", "files"],
+        &["registry_id", "provenance", "files"],
         &[],
         &[],
         &[],
     );
     let source = schema(&doc, "SharedSource");
+    assert_refs(
+        prop(source, "registry_id"),
+        "SharedSource.registry_id",
+        &["Id"],
+    );
     assert_enum_values(
         &doc,
         "SharedSource.provenance",
@@ -2956,52 +3004,21 @@ fn manifest_input_and_version_schemas_match_contract() {
             "approved_prior_example",
         ],
     );
-    assert_refs(prop(source, "scope"), "SharedSource.scope", &["RegistryScope"]);
     let files = prop(source, "files");
     assert_min_items(&doc, "SharedSource.files", files, 1);
     assert_array_items(&doc, "SharedSource.files", files, "SubmissionFile");
-
-    assert_closed_object(
-        &doc,
-        "PermittedCollaboration",
-        &["group_id", "submission_ids"],
-        &[],
-        &[],
-        &[],
-    );
-    let collaboration = schema(&doc, "PermittedCollaboration");
-    let submit_ids = prop(collaboration, "submission_ids");
-    assert_min_items(
-        &doc,
-        "PermittedCollaboration.submission_ids",
-        submit_ids,
-        2,
-    );
-    assert_array_items(
-        &doc,
-        "PermittedCollaboration.submission_ids",
-        submit_ids,
-        "Id",
-    );
+    assert!(!contains_property_key(source, "scope"));
 
     assert_closed_object(
         &doc,
         "RunManifest",
-        &[
-            "schema_version",
-            "policy_version",
-            "run_id",
-            "cohort_id",
-            "assignment_id",
-            "scope",
-            "mode",
-        ],
+        &["run_id", "mode"],
         &["candidate_policy"],
-        &["languages", "shared_sources", "permitted_collaboration"],
+        &["languages", "shared_sources"],
         &[],
     );
     let manifest = schema(&doc, "RunManifest");
-    assert_refs(prop(manifest, "scope"), "RunManifest.scope", &["ComparisonScope"]);
+    assert_refs(prop(manifest, "run_id"), "RunManifest.run_id", &["Id"]);
     assert_refs(prop(manifest, "mode"), "RunManifest.mode", &["Mode"]);
     assert_refs(
         prop(manifest, "candidate_policy"),
@@ -3019,12 +3036,19 @@ fn manifest_input_and_version_schemas_match_contract() {
         prop(manifest, "shared_sources"),
         "SharedSource",
     );
-    assert_array_items(
-        &doc,
-        "RunManifest.permitted_collaboration",
-        prop(manifest, "permitted_collaboration"),
-        "PermittedCollaboration",
-    );
+    for removed in [
+        "schema_version",
+        "policy_version",
+        "cohort_id",
+        "assignment_id",
+        "scope",
+        "permitted_collaboration",
+    ] {
+        assert!(
+            !contains_property_key(manifest, removed),
+            "RunManifest must not declare {removed}"
+        );
+    }
 
     assert_closed_object(
         &doc,
@@ -3061,103 +3085,85 @@ fn manifest_input_and_version_schemas_match_contract() {
 
     assert_closed_object(
         &doc,
-        "EncoderVersion",
-        &[
-            "encoder_id",
-            "preprocessing_version",
-            "pooling",
-            "version",
-        ],
-        &["artifact_id", "artifact_sha256"],
+        "AnalysisContextProvenance",
+        &["version", "sha256"],
+        &[],
         &[],
         &[],
     );
-    let encoder = schema(&doc, "EncoderVersion");
+    let context = schema(&doc, "AnalysisContextProvenance");
     assert_refs(
-        prop(encoder, "artifact_id"),
-        "EncoderVersion.artifact_id",
+        prop(context, "version"),
+        "AnalysisContextProvenance.version",
         &["Id"],
     );
     assert_refs(
-        prop(encoder, "artifact_sha256"),
-        "EncoderVersion.artifact_sha256",
+        prop(context, "sha256"),
+        "AnalysisContextProvenance.sha256",
         &["Sha256"],
     );
 
     assert_closed_object(
         &doc,
-        "TokenizerVersion",
-        &["tokenizer_id", "revision"],
+        "LoadedArtifact",
+        &["role", "artifact_id", "artifact_sha256", "version"],
         &[],
         &[],
         &[],
     );
-    assert_closed_object(
-        &doc,
-        "NormalizationVersion",
-        &["view_id", "version"],
-        &[],
-        &[],
-        &[],
-    );
-    assert_closed_object(
-        &doc,
-        "ChunkingVersion",
-        &["version", "filter_version", "parameters"],
-        &[],
-        &[],
-        &[],
-    );
-    assert_refs(
-        prop(schema(&doc, "ChunkingVersion"), "parameters"),
-        "ChunkingVersion.parameters",
-        &["ScalarMap"],
-    );
-    assert_closed_object(
-        &doc,
-        "CalibrationVersion",
-        &["calibration_id", "version", "target", "reference_population"],
-        &["base_rate"],
-        &[],
-        &[],
-    );
-    let calibration = schema(&doc, "CalibrationVersion");
+    let artifact = schema(&doc, "LoadedArtifact");
     assert_enum_values(
         &doc,
-        "CalibrationVersion.target",
-        prop(calibration, "target"),
-        &["copying_positive"],
+        "LoadedArtifact.role",
+        prop(artifact, "role"),
+        &["encoder", "scorer", "calibration", "threshold"],
     );
     assert_refs(
-        prop(calibration, "base_rate"),
-        "CalibrationVersion.base_rate",
-        &["Unit"],
+        prop(artifact, "artifact_id"),
+        "LoadedArtifact.artifact_id",
+        &["Id"],
     );
+    assert_refs(
+        prop(artifact, "artifact_sha256"),
+        "LoadedArtifact.artifact_sha256",
+        &["Sha256"],
+    );
+    assert_refs(
+        prop(artifact, "version"),
+        "LoadedArtifact.version",
+        &["Id"],
+    );
+
     assert_closed_object(
         &doc,
-        "ThresholdVersion",
-        &["policy_id", "version"],
-        &[],
+        "ReplayProvenance",
+        &["context", "artifacts", "replay_provenance_sha256"],
+        &["runtime"],
         &[],
         &[],
     );
-    assert_closed_object(
+    let replay = schema(&doc, "ReplayProvenance");
+    assert_refs(
+        prop(replay, "context"),
+        "ReplayProvenance.context",
+        &["AnalysisContextProvenance"],
+    );
+    assert_array_items(
         &doc,
-        "RuntimeEnvironment",
-        &["summary", "offline", "external_processing_authorized"],
-        &[],
-        &[],
-        &[],
+        "ReplayProvenance.artifacts",
+        prop(replay, "artifacts"),
+        "LoadedArtifact",
     );
-    let environment = schema(&doc, "RuntimeEnvironment");
-    for field in ["offline", "external_processing_authorized"] {
-        assert_type(
-            &doc,
-            &format!("RuntimeEnvironment.{field}"),
-            prop(environment, field),
-            "boolean",
-        );
-    }
+    assert_refs(
+        prop(replay, "replay_provenance_sha256"),
+        "ReplayProvenance.replay_provenance_sha256",
+        &["Sha256"],
+    );
+    assert_refs(
+        prop(replay, "runtime"),
+        "ReplayProvenance.runtime",
+        &["Id"],
+    );
 
     assert_closed_object(
         &doc,
@@ -3165,39 +3171,32 @@ fn manifest_input_and_version_schemas_match_contract() {
         &[
             "input_snapshot_sha256",
             "pipeline_version",
-            "encoder",
-            "tokenizer",
             "normalization_versions",
             "chunking_version",
-            "calibration_version",
-            "threshold_version",
-            "config_version",
+            "candidate_index_parameters",
+            "encoder_artifact_id",
+            "encoder_artifact_sha256",
+            "tokenizer_revision",
+            "threshold_policy_version",
+            "configuration_version",
             "random_seed",
-            "runtime_environment",
+            "runtime_version",
+            "handoff_version",
         ],
-        &["candidate_index"],
+        &["candidate_index_version", "calibration_version", "replay_provenance"],
         &[],
         &[],
     );
     let versions = schema(&doc, "VersionManifest");
-    assert!(
-        !contains_property_key(versions, "replay_provenance"),
-        "current scaffold VersionManifest must not emit future replay_provenance"
-    );
     assert_refs(
         prop(versions, "input_snapshot_sha256"),
         "VersionManifest.input_snapshot_sha256",
         &["Sha256"],
     );
     assert_refs(
-        prop(versions, "encoder"),
-        "VersionManifest.encoder",
-        &["EncoderVersion"],
-    );
-    assert_refs(
-        prop(versions, "tokenizer"),
-        "VersionManifest.tokenizer",
-        &["TokenizerVersion"],
+        prop(versions, "pipeline_version"),
+        "VersionManifest.pipeline_version",
+        &["Id"],
     );
     let normalization = prop(versions, "normalization_versions");
     assert_min_items(
@@ -3210,22 +3209,52 @@ fn manifest_input_and_version_schemas_match_contract() {
         &doc,
         "VersionManifest.normalization_versions",
         normalization,
-        "NormalizationVersion",
+        "Id",
     );
     assert_refs(
-        prop(versions, "candidate_index"),
-        "VersionManifest.candidate_index",
-        &["CandidateIndexSpec"],
+        prop(versions, "chunking_version"),
+        "VersionManifest.chunking_version",
+        &["Id"],
+    );
+    assert_refs(
+        prop(versions, "candidate_index_version"),
+        "VersionManifest.candidate_index_version",
+        &["Id"],
+    );
+    assert_refs(
+        prop(versions, "candidate_index_parameters"),
+        "VersionManifest.candidate_index_parameters",
+        &["ScalarMap"],
+    );
+    assert_refs(
+        prop(versions, "encoder_artifact_id"),
+        "VersionManifest.encoder_artifact_id",
+        &["Id"],
+    );
+    assert_refs(
+        prop(versions, "encoder_artifact_sha256"),
+        "VersionManifest.encoder_artifact_sha256",
+        &["Sha256"],
+    );
+    assert_refs(
+        prop(versions, "tokenizer_revision"),
+        "VersionManifest.tokenizer_revision",
+        &["Id"],
     );
     assert_refs(
         prop(versions, "calibration_version"),
         "VersionManifest.calibration_version",
-        &["CalibrationVersion"],
+        &["Id"],
     );
     assert_refs(
-        prop(versions, "threshold_version"),
-        "VersionManifest.threshold_version",
-        &["ThresholdVersion"],
+        prop(versions, "threshold_policy_version"),
+        "VersionManifest.threshold_policy_version",
+        &["Id"],
+    );
+    assert_refs(
+        prop(versions, "configuration_version"),
+        "VersionManifest.configuration_version",
+        &["Id"],
     );
     assert_type(
         &doc,
@@ -3234,10 +3263,26 @@ fn manifest_input_and_version_schemas_match_contract() {
         "integer",
     );
     assert_refs(
-        prop(versions, "runtime_environment"),
-        "VersionManifest.runtime_environment",
-        &["RuntimeEnvironment"],
+        prop(versions, "runtime_version"),
+        "VersionManifest.runtime_version",
+        &["Id"],
     );
+    assert_refs(
+        prop(versions, "handoff_version"),
+        "VersionManifest.handoff_version",
+        &["Id"],
+    );
+    assert_refs(
+        prop(versions, "replay_provenance"),
+        "VersionManifest.replay_provenance",
+        &["ReplayProvenance"],
+    );
+    for removed in ["encoder", "tokenizer", "threshold_version", "runtime_environment"] {
+        assert!(
+            !contains_property_key(versions, removed),
+            "VersionManifest must not declare nested legacy field {removed}"
+        );
+    }
 }
 
 #[test]
@@ -3301,5 +3346,193 @@ fn run_detail_schema_models_pending_and_failure_states() {
         prop(detail, "updated_at"),
         "RunDetail.updated_at",
         &["Timestamp"],
+    );
+}
+
+#[test]
+fn account_dto_schemas_match_contract() {
+    let doc = document();
+
+    assert_closed_object(
+        &doc,
+        "User",
+        &["user_id", "username", "role", "enabled"],
+        &[],
+        &[],
+        &[],
+    );
+    let user = schema(&doc, "User");
+    assert_refs(prop(user, "user_id"), "User.user_id", &["Id"]);
+    assert_type(&doc, "User.username", prop(user, "username"), "string");
+    assert_enum_values(
+        &doc,
+        "User.role",
+        prop(user, "role"),
+        &["admin", "member"],
+    );
+    assert_type(&doc, "User.enabled", prop(user, "enabled"), "boolean");
+    for forbidden in [
+        "password",
+        "password_hash",
+        "token",
+        "token_digest",
+        "session",
+        "created_at",
+    ] {
+        assert!(
+            !contains_property_key(user, forbidden),
+            "User must not expose {forbidden}"
+        );
+    }
+
+    assert_closed_object(
+        &doc,
+        "LoginRequest",
+        &["username", "password"],
+        &[],
+        &[],
+        &[],
+    );
+    let login_request = schema(&doc, "LoginRequest");
+    assert_type(
+        &doc,
+        "LoginRequest.username",
+        prop(login_request, "username"),
+        "string",
+    );
+    assert_type(
+        &doc,
+        "LoginRequest.password",
+        prop(login_request, "password"),
+        "string",
+    );
+
+    assert_closed_object(
+        &doc,
+        "LoginResponse",
+        &["access_token", "expires_in", "user"],
+        &[],
+        &[],
+        &[],
+    );
+    let login_response = schema(&doc, "LoginResponse");
+    assert_type(
+        &doc,
+        "LoginResponse.access_token",
+        prop(login_response, "access_token"),
+        "string",
+    );
+    assert_type(
+        &doc,
+        "LoginResponse.expires_in",
+        prop(login_response, "expires_in"),
+        "integer",
+    );
+    assert_refs(
+        prop(login_response, "user"),
+        "LoginResponse.user",
+        &["User"],
+    );
+    for forbidden in ["expires_at", "session_id", "token_digest"] {
+        assert!(
+            !contains_property_key(login_response, forbidden),
+            "LoginResponse must not expose {forbidden}"
+        );
+    }
+
+    assert_closed_object(
+        &doc,
+        "ChangePasswordRequest",
+        &["current_password", "new_password"],
+        &[],
+        &[],
+        &[],
+    );
+    let change_password = schema(&doc, "ChangePasswordRequest");
+    assert_type(
+        &doc,
+        "ChangePasswordRequest.current_password",
+        prop(change_password, "current_password"),
+        "string",
+    );
+    assert_type(
+        &doc,
+        "ChangePasswordRequest.new_password",
+        prop(change_password, "new_password"),
+        "string",
+    );
+
+    assert_closed_object(
+        &doc,
+        "UserCreateRequest",
+        &["username", "password", "role"],
+        &[],
+        &[],
+        &[],
+    );
+    let create_request = schema(&doc, "UserCreateRequest");
+    assert_type(
+        &doc,
+        "UserCreateRequest.username",
+        prop(create_request, "username"),
+        "string",
+    );
+    assert_type(
+        &doc,
+        "UserCreateRequest.password",
+        prop(create_request, "password"),
+        "string",
+    );
+    assert_enum_values(
+        &doc,
+        "UserCreateRequest.role",
+        prop(create_request, "role"),
+        &["admin", "member"],
+    );
+
+    assert_closed_object(
+        &doc,
+        "UserUpdateRequest",
+        &[],
+        &[],
+        &["role", "enabled"],
+        &[],
+    );
+    let update_request = schema(&doc, "UserUpdateRequest");
+    assert_enum_values(
+        &doc,
+        "UserUpdateRequest.role",
+        prop(update_request, "role"),
+        &["admin", "member"],
+    );
+    assert_type(
+        &doc,
+        "UserUpdateRequest.enabled",
+        prop(update_request, "enabled"),
+        "boolean",
+    );
+
+    assert_closed_object(&doc, "UserListResponse", &["users"], &[], &[], &[]);
+    let list_response = schema(&doc, "UserListResponse");
+    assert_array_items(
+        &doc,
+        "UserListResponse.users",
+        prop(list_response, "users"),
+        "User",
+    );
+
+    assert_closed_object(
+        &doc,
+        "ResetPasswordRequest",
+        &["new_password"],
+        &[],
+        &[],
+        &[],
+    );
+    assert_type(
+        &doc,
+        "ResetPasswordRequest.new_password",
+        prop(schema(&doc, "ResetPasswordRequest"), "new_password"),
+        "string",
     );
 }

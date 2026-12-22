@@ -1,9 +1,11 @@
-//! Durable bounded run queue and startup recovery.
+//! Durable bounded single-worker run queue and startup recovery.
 //!
-//! This module is an internal server library boundary, not HTTP. Acceptance
-//! authenticates and authorizes the submitting token in the same immediate
-//! transaction as the queue mutation and audit record. Run payloads, manifest
-//! summaries, and scopes are opaque validated data and are stored immutably.
+//! This module is an internal server library boundary, not HTTP. A run is one
+//! comparison batch owned by the authenticated account that created it. The
+//! queue record stores the immutable submitted request payload, the response
+//! manifest summary, the pending Core-prepared version manifest, the prepared
+//! exclusion ledger, the verified input snapshot hash, and the exact accepted
+//! context bound to the native Core effective analysis context in a single row.
 //!
 //! # Scheduler exclusivity precondition
 //!
@@ -15,37 +17,70 @@
 //! recover a live claim and then claim another job. No lock file is used;
 //! enforcing the exclusive single scheduler is the caller's responsibility.
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 
+use crate::dto::accounts::{Role, User};
+use crate::dto::{
+    CandidatePolicy, ExclusionLedger, ManifestSummary, MediaType, Mode, NonEmptyString,
+    RunCreateRequest, RunState, ScalarValue, SharedSource, SharedSourceSummary, SubmissionInput,
+    VersionManifest,
+};
 use crate::foundation::{self, Error, Store};
-use crate::identity::{self, Action, Scope};
 use crate::policy::Rejection;
 
 /// Maximum number of accepted runs waiting for the single worker.
 pub const MAX_WAITING: i64 = 8;
 
-const RUN_STATE_ACCEPTED: &str = "accepted";
-const RUN_STATE_RUNNING: &str = "running";
-const RUN_STATE_FAILED: &str = "failed";
+const STATE_ACCEPTED: &str = "accepted";
+const STATE_RUNNING: &str = "running";
+const STATE_COMPLETED: &str = "completed";
+const STATE_FAILED: &str = "failed";
+
+/// Redacted message emitted for persisted run failures.
+const FAILURE_INTERNAL_MESSAGE: &str = "internal error";
+/// Redacted message emitted for persisted Core-output invariant failures.
+const FAILURE_CORE_OUTPUT_MESSAGE: &str = "core output invalid";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueState {
     Accepted,
     Running,
+    Completed,
     Failed,
 }
 
 impl QueueState {
-    fn parse(value: &str) -> Result<Self, Error> {
+    pub fn parse(value: &str) -> Result<Self, Error> {
         match value {
-            RUN_STATE_ACCEPTED => Ok(Self::Accepted),
-            RUN_STATE_RUNNING => Ok(Self::Running),
-            RUN_STATE_FAILED => Ok(Self::Failed),
+            STATE_ACCEPTED => Ok(Self::Accepted),
+            STATE_RUNNING => Ok(Self::Running),
+            STATE_COMPLETED => Ok(Self::Completed),
+            STATE_FAILED => Ok(Self::Failed),
             _ => Err(Error::Storage),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => STATE_ACCEPTED,
+            Self::Running => STATE_RUNNING,
+            Self::Completed => STATE_COMPLETED,
+            Self::Failed => STATE_FAILED,
+        }
+    }
+
+    pub const fn wire_state(self) -> RunState {
+        match self {
+            Self::Accepted => RunState::Accepted,
+            Self::Running => RunState::Running,
+            Self::Completed => RunState::Completed,
+            Self::Failed => RunState::Failed,
         }
     }
 }
 
+/// Persisted lifecycle failure of a run, including correlation metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunFailure {
     pub code: String,
@@ -57,34 +92,157 @@ pub struct RunFailure {
     pub at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunSnapshot {
+/// Exact immutable accepted context persisted at acceptance and compared
+/// against the native Core handoff at result ingestion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AcceptedContext {
+    pub schema_version: String,
+    pub policy_version: String,
     pub run_id: String,
-    pub state: QueueState,
-    pub manifest: Vec<u8>,
-    pub scopes: Vec<Scope>,
-    pub accepted_at: i64,
-    pub started_at: Option<i64>,
-    pub finished_at: Option<i64>,
-    pub failure: Option<RunFailure>,
+    pub cohort_id: String,
+    pub assignment_id: String,
+    pub included_cohort_ids: Vec<String>,
+    pub cross_cohort_authorization_id: Option<String>,
+    pub mode: Mode,
+    pub candidate_policy: Option<CandidatePolicy>,
+    pub languages: Option<Vec<String>>,
+    pub submissions: Vec<AcceptedSubmission>,
+    pub shared_sources: Option<Vec<AcceptedSharedSource>>,
+    pub versions: AcceptedVersionManifest,
+    pub input_snapshot_sha256: String,
+    pub analysis_context: AcceptedAnalysisContext,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcceptedSubmission {
+    pub submission_id: String,
+    pub author_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcceptedSharedSource {
+    pub registry_id: String,
+    pub provenance: String,
+    pub files: Vec<AcceptedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcceptedFile {
+    pub file_id: String,
+    pub path: String,
+    pub media_type: MediaType,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcceptedNamedParameter {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcceptedAnalysisContext {
+    pub version: String,
+    pub sha256: String,
+}
+
+/// Serializer-friendly mirror of the trusted Core version manifest bound to
+/// acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcceptedVersionManifest {
+    pub input_snapshot_sha256: String,
+    pub pipeline_version: String,
+    pub normalization_versions: Vec<String>,
+    pub chunking_version: String,
+    pub candidate_index_version: Option<String>,
+    pub candidate_index_parameters: Vec<AcceptedNamedParameter>,
+    pub encoder_artifact_id: String,
+    pub encoder_artifact_sha256: String,
+    pub tokenizer_revision: String,
+    pub calibration_version: Option<String>,
+    pub threshold_policy_version: String,
+    pub configuration_version: String,
+    pub random_seed: u64,
+    pub runtime_version: String,
+    pub handoff_version: String,
+}
+
+impl AcceptedVersionManifest {
+    pub(crate) fn from_core(versions: &homework_core::VersionManifest) -> Self {
+        Self {
+            input_snapshot_sha256: versions.input_snapshot_sha256.clone(),
+            pipeline_version: versions.pipeline_version.clone(),
+            normalization_versions: versions.normalization_versions.clone(),
+            chunking_version: versions.chunking_version.clone(),
+            candidate_index_version: versions.candidate_index_version.clone(),
+            candidate_index_parameters: versions
+                .candidate_index_parameters
+                .iter()
+                .map(|parameter| AcceptedNamedParameter {
+                    name: parameter.name.clone(),
+                    value: parameter.value.clone(),
+                })
+                .collect(),
+            encoder_artifact_id: versions.encoder_artifact_id.clone(),
+            encoder_artifact_sha256: versions.encoder_artifact_sha256.clone(),
+            tokenizer_revision: versions.tokenizer_revision.clone(),
+            calibration_version: versions.calibration_version.clone(),
+            threshold_policy_version: versions.threshold_policy_version.clone(),
+            configuration_version: versions.configuration_version.clone(),
+            random_seed: versions.random_seed,
+            runtime_version: versions.runtime_version.clone(),
+            handoff_version: versions.handoff_version.clone(),
+        }
+    }
+
+    pub(crate) fn matches_core(&self, versions: &homework_core::VersionManifest) -> bool {
+        self.input_snapshot_sha256 == versions.input_snapshot_sha256
+            && self.pipeline_version == versions.pipeline_version
+            && self.normalization_versions == versions.normalization_versions
+            && self.chunking_version == versions.chunking_version
+            && self.candidate_index_version == versions.candidate_index_version
+            && self.candidate_index_parameters.len() == versions.candidate_index_parameters.len()
+            && self
+                .candidate_index_parameters
+                .iter()
+                .zip(&versions.candidate_index_parameters)
+                .all(|(accepted, core)| {
+                    accepted.name == core.name && accepted.value == core.value
+                })
+            && self.encoder_artifact_id == versions.encoder_artifact_id
+            && self.encoder_artifact_sha256 == versions.encoder_artifact_sha256
+            && self.tokenizer_revision == versions.tokenizer_revision
+            && self.calibration_version == versions.calibration_version
+            && self.threshold_policy_version == versions.threshold_policy_version
+            && self.configuration_version == versions.configuration_version
+            && self.random_seed == versions.random_seed
+            && self.runtime_version == versions.runtime_version
+            && self.handoff_version == versions.handoff_version
+    }
+}
+
+/// Accepted queue record summary returned by acceptance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedRun {
     pub run_id: String,
     pub acceptance_seq: i64,
 }
 
+/// Job claimed by the single worker for execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedJob {
     pub run_id: String,
+    pub owner_id: String,
     pub payload: Vec<u8>,
     pub manifest: Vec<u8>,
-    pub scopes: Vec<Scope>,
+    pub versions: Vec<u8>,
+    pub exclusions: Vec<u8>,
+    pub input_snapshot_sha256: String,
     pub accepted_at: i64,
     pub started_at: i64,
 }
 
+/// Run interrupted by restart recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterruptedRun {
     pub run_id: String,
@@ -96,28 +254,58 @@ pub struct RecoveryReport {
     pub interrupted: Vec<InterruptedRun>,
 }
 
-pub struct AcceptRequest<'a> {
+/// Immutable data required to accept one run into the queue.
+pub(crate) struct NewRun<'a> {
     pub run_id: &'a str,
-    pub payload: &'a [u8],
+    pub owner_id: &'a str,
     pub manifest: &'a [u8],
-    pub scopes: &'a [Scope],
-    pub token: &'a str,
+    pub payload: &'a [u8],
+    pub versions: &'a [u8],
+    pub exclusions: &'a [u8],
+    pub input_snapshot_sha256: &'a str,
+    pub accepted_context: &'a [u8],
     pub request_id: &'a str,
     pub at: i64,
 }
 
-/// Create the queue tables, constraints, and immutability protections.
+/// Stored run row needed for run detail reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredRun {
+    pub run_id: String,
+    pub state: QueueState,
+    pub manifest: Vec<u8>,
+    pub versions: Vec<u8>,
+    pub exclusions: Vec<u8>,
+    pub accepted_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub failure: Option<RunFailure>,
+}
+
+/// Minimal run state snapshot needed by result commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommitContext {
+    pub state: QueueState,
+    pub input_snapshot_sha256: String,
+    pub accepted_context: Vec<u8>,
+}
+
+/// Create the queue table, constraints, and immutability protections.
 pub(crate) fn init(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS queue_runs (
-            run_id TEXT PRIMARY KEY NOT NULL,
+            run_id TEXT PRIMARY KEY NOT NULL CHECK (length(run_id) > 0),
             acceptance_seq INTEGER NOT NULL UNIQUE,
-            state TEXT NOT NULL CHECK (state IN ('accepted', 'running', 'failed')),
-            payload BLOB NOT NULL,
+            owner_id TEXT NOT NULL CHECK (length(owner_id) > 0),
+            state TEXT NOT NULL CHECK (state IN ('accepted', 'running', 'completed', 'failed')),
             manifest BLOB NOT NULL,
+            payload BLOB NOT NULL,
+            versions BLOB NOT NULL,
+            exclusions BLOB NOT NULL,
+            input_snapshot_sha256 TEXT NOT NULL CHECK (length(input_snapshot_sha256) = 64),
+            accepted_context BLOB NOT NULL CHECK (length(accepted_context) > 0),
             request_id TEXT NOT NULL,
-            principal_id TEXT NOT NULL,
             accepted_at INTEGER NOT NULL,
             started_at INTEGER,
             finished_at INTEGER,
@@ -151,6 +339,17 @@ pub(crate) fn init(tx: &Transaction<'_>) -> Result<(), Error> {
                     AND failure_request_id IS NULL
                     AND failure_at IS NULL)
                 OR
+                (state = 'completed'
+                    AND started_at IS NOT NULL
+                    AND finished_at IS NOT NULL
+                    AND failure_code IS NULL
+                    AND failure_stage IS NULL
+                    AND failure_cause IS NULL
+                    AND failure_invariant IS NULL
+                    AND failure_retryable IS NULL
+                    AND failure_request_id IS NULL
+                    AND failure_at IS NULL)
+                OR
                 (state = 'failed'
                     AND finished_at IS NOT NULL
                     AND failure_code IS NOT NULL
@@ -160,15 +359,6 @@ pub(crate) fn init(tx: &Transaction<'_>) -> Result<(), Error> {
                     AND failure_request_id IS NOT NULL
                     AND failure_at = finished_at)
             )
-        );
-
-        CREATE TABLE IF NOT EXISTS queue_run_scopes (
-            run_id TEXT NOT NULL,
-            position INTEGER NOT NULL,
-            assignment_id TEXT NOT NULL,
-            cohort_id TEXT NOT NULL,
-            PRIMARY KEY (run_id, position),
-            FOREIGN KEY (run_id) REFERENCES queue_runs (run_id)
         );
 
         CREATE UNIQUE INDEX IF NOT EXISTS queue_runs_one_running
@@ -182,10 +372,14 @@ pub(crate) fn init(tx: &Transaction<'_>) -> Result<(), Error> {
         BEFORE UPDATE OF
             run_id,
             acceptance_seq,
-            payload,
+            owner_id,
             manifest,
+            payload,
+            versions,
+            exclusions,
+            input_snapshot_sha256,
+            accepted_context,
             request_id,
-            principal_id,
             accepted_at
         ON queue_runs
         BEGIN
@@ -195,11 +389,36 @@ pub(crate) fn init(tx: &Transaction<'_>) -> Result<(), Error> {
         CREATE TRIGGER IF NOT EXISTS queue_runs_state_transitions
         BEFORE UPDATE OF state ON queue_runs
         WHEN NOT (
-            (OLD.state = 'accepted' AND NEW.state = 'running')
-            OR (OLD.state = 'running' AND NEW.state = 'failed')
+            (OLD.state = 'accepted' AND NEW.state IN ('running', 'failed'))
+            OR (OLD.state = 'running' AND NEW.state IN ('completed', 'failed'))
         )
         BEGIN
             SELECT RAISE(ABORT, 'queue run state transition');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS queue_runs_lifecycle_preserve
+        BEFORE UPDATE OF
+            started_at,
+            finished_at,
+            failure_code,
+            failure_stage,
+            failure_cause,
+            failure_invariant,
+            failure_retryable,
+            failure_request_id,
+            failure_at
+        ON queue_runs
+        WHEN (OLD.started_at IS NOT NULL AND NEW.started_at IS NOT OLD.started_at)
+            OR (OLD.finished_at IS NOT NULL AND NEW.finished_at IS NOT OLD.finished_at)
+            OR (OLD.failure_code IS NOT NULL AND NEW.failure_code IS NOT OLD.failure_code)
+            OR (OLD.failure_stage IS NOT NULL AND NEW.failure_stage IS NOT OLD.failure_stage)
+            OR (OLD.failure_cause IS NOT NULL AND NEW.failure_cause IS NOT OLD.failure_cause)
+            OR (OLD.failure_invariant IS NOT NULL AND NEW.failure_invariant IS NOT OLD.failure_invariant)
+            OR (OLD.failure_retryable IS NOT NULL AND NEW.failure_retryable IS NOT OLD.failure_retryable)
+            OR (OLD.failure_request_id IS NOT NULL AND NEW.failure_request_id IS NOT OLD.failure_request_id)
+            OR (OLD.failure_at IS NOT NULL AND NEW.failure_at IS NOT OLD.failure_at)
+        BEGIN
+            SELECT RAISE(ABORT, 'queue run lifecycle field');
         END;
 
         CREATE TRIGGER IF NOT EXISTS queue_runs_retained
@@ -207,54 +426,45 @@ pub(crate) fn init(tx: &Transaction<'_>) -> Result<(), Error> {
         BEGIN
             SELECT RAISE(ABORT, 'queue run retained');
         END;
-
-        CREATE TRIGGER IF NOT EXISTS queue_run_scopes_preserve
-        BEFORE UPDATE ON queue_run_scopes
-        BEGIN
-            SELECT RAISE(ABORT, 'queue run scopes immutable');
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS queue_run_scopes_retained
-        BEFORE DELETE ON queue_run_scopes
-        BEGIN
-            SELECT RAISE(ABORT, 'queue run scopes retained');
-        END;
         "#,
     )?;
     Ok(())
 }
 
-/// Authenticate a submission and durably accept it into the bounded queue.
+/// Authenticate a request token and record authentication failure audit rows.
 ///
-/// Authorization, duplicate and capacity checks, the immutable run record, its
-/// scopes, and the audit entry all live in one immediate transaction. A denial
-/// audit failure aborts the whole operation as a storage failure instead of
-/// fabricating a denial.
-pub fn accept_run(store: &mut Store, request: AcceptRequest<'_>) -> Result<AcceptedRun, Error> {
-    let tx = store
-        .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    let principal = match identity::authorize(&tx, request.token, Action::Submit, request.scopes) {
-        Ok(principal) => principal,
-        Err(Error::Denied(rejection)) => {
-            audit_denial(
-                &tx,
-                request.token,
-                rejection,
-                request.request_id,
-                None,
-                request.at,
-            )?;
-            tx.commit()?;
-            return Err(Error::Denied(rejection));
+/// Returns `Error::Denied(Rejection::Unauthenticated)` on failure after
+/// writing the correlated audit record inside `tx`. The caller MUST commit the
+/// transaction to preserve that audit record.
+pub(crate) fn authenticate_audited(
+    tx: &Transaction<'_>,
+    token: &str,
+    request_id: &str,
+    at: i64,
+) -> Result<User, Error> {
+    match crate::identity::authenticate(tx, token) {
+        Ok(user) => Ok(user),
+        Err(error @ Error::Denied(Rejection::Unauthenticated)) => {
+            crate::identity::audit_auth_failure(tx, token, request_id, None, at)?;
+            Err(error)
         }
-        Err(other) => return Err(other),
-    };
+        Err(other) => Err(other),
+    }
+}
 
+/// Accept one validated run inside the caller's immediate transaction.
+///
+/// Duplicate `run_id` wins over queue capacity. When capacity is exhausted the
+/// saturation audit is written in the same transaction and the caller must
+/// commit it before returning the denial. A duplicate writes nothing and is
+/// not audited.
+pub(crate) fn accept_in_tx(
+    tx: &Transaction<'_>,
+    run: &NewRun<'_>,
+) -> Result<AcceptedRun, Error> {
     let duplicate: i64 = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM queue_runs WHERE run_id = ?1)",
-        params![request.run_id],
+        params![run.run_id],
         |row| row.get(0),
     )?;
     if duplicate != 0 {
@@ -263,19 +473,18 @@ pub fn accept_run(store: &mut Store, request: AcceptRequest<'_>) -> Result<Accep
 
     let waiting: i64 = tx.query_row(
         "SELECT COUNT(*) FROM queue_runs WHERE state = ?1",
-        params![RUN_STATE_ACCEPTED],
+        params![STATE_ACCEPTED],
         |row| row.get(0),
     )?;
     if waiting >= MAX_WAITING {
         foundation::audit(
-            &tx,
+            tx,
             "queue_saturated",
-            request.request_id,
-            Some(principal.as_str()),
-            Some(request.run_id),
-            request.at,
+            run.request_id,
+            Some(run.owner_id),
+            Some(run.run_id),
+            run.at,
         )?;
-        tx.commit()?;
         return Err(Error::Denied(Rejection::QueueSaturated));
     }
 
@@ -288,64 +497,347 @@ pub fn accept_run(store: &mut Store, request: AcceptRequest<'_>) -> Result<Accep
         "INSERT INTO queue_runs (
             run_id,
             acceptance_seq,
+            owner_id,
             state,
-            payload,
             manifest,
+            payload,
+            versions,
+            exclusions,
+            input_snapshot_sha256,
+            accepted_context,
             request_id,
-            principal_id,
             accepted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
-            request.run_id,
+            run.run_id,
             acceptance_seq,
-            RUN_STATE_ACCEPTED,
-            request.payload,
-            request.manifest,
-            request.request_id,
-            principal.as_str(),
-            request.at,
+            run.owner_id,
+            STATE_ACCEPTED,
+            run.manifest,
+            run.payload,
+            run.versions,
+            run.exclusions,
+            run.input_snapshot_sha256,
+            run.accepted_context,
+            run.request_id,
+            run.at,
         ],
     )?;
-    for (position, scope) in request.scopes.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO queue_run_scopes (run_id, position, assignment_id, cohort_id)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                request.run_id,
-                position as i64,
-                scope.assignment_id.as_str(),
-                scope.cohort_id.as_str(),
-            ],
-        )?;
-    }
     foundation::audit(
-        &tx,
+        tx,
         "run_accepted",
-        request.request_id,
-        Some(principal.as_str()),
-        Some(request.run_id),
-        request.at,
+        run.request_id,
+        Some(run.owner_id),
+        Some(run.run_id),
+        run.at,
     )?;
-    tx.commit()?;
 
     Ok(AcceptedRun {
-        run_id: request.run_id.to_owned(),
+        run_id: run.run_id.to_owned(),
         acceptance_seq,
     })
 }
 
+fn stored_blob(value: rusqlite::types::Value) -> Option<Vec<u8>> {
+    match value {
+        rusqlite::types::Value::Blob(bytes) => Some(bytes),
+        rusqlite::types::Value::Text(text) => Some(text.into_bytes()),
+        _ => None,
+    }
+}
+
+fn stored_text(value: rusqlite::types::Value) -> Option<String> {
+    match value {
+        rusqlite::types::Value::Text(text) => Some(text),
+        rusqlite::types::Value::Blob(bytes) => String::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn is_lowercase_sha256_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn languages_match(
+    request_languages: &Option<Vec<NonEmptyString>>,
+    accepted: &Option<Vec<String>>,
+) -> bool {
+    match (request_languages, accepted) {
+        (None, None) => true,
+        (Some(request), Some(accepted)) => {
+            request.len() == accepted.len()
+                && request
+                    .iter()
+                    .zip(accepted)
+                    .all(|(left, right)| left.0 == *right)
+        }
+        _ => false,
+    }
+}
+
+fn shared_sources_match_request(
+    request_sources: &Option<Vec<SharedSource>>,
+    accepted_sources: &Option<Vec<AcceptedSharedSource>>,
+) -> bool {
+    match (request_sources, accepted_sources) {
+        (None, None) => true,
+        (Some(request), Some(accepted)) => {
+            request.len() == accepted.len()
+                && request.iter().zip(accepted).all(|(left, right)| {
+                    left.registry_id.0 == right.registry_id
+                        && crate::runs::provenance_literal(left.provenance) == right.provenance
+                        && left.files.len() == right.files.len()
+                        && left.files.iter().zip(&right.files).all(|(file, accepted)| {
+                            file.file_id.0 == accepted.file_id
+                                && file.path.0 == accepted.path
+                                && file.media_type == accepted.media_type
+                                && file.content_sha256.0 == accepted.content_sha256
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn shared_sources_match_summary(
+    summary_sources: &Option<Vec<SharedSourceSummary>>,
+    accepted_sources: &Option<Vec<AcceptedSharedSource>>,
+) -> bool {
+    match (summary_sources, accepted_sources) {
+        (None, None) => true,
+        (Some(summary), Some(accepted)) => {
+            summary.len() == accepted.len()
+                && summary.iter().zip(accepted).all(|(left, right)| {
+                    left.registry_id.0 == right.registry_id
+                        && crate::runs::provenance_literal(left.provenance) == right.provenance
+                        && left.file_count == right.files.len() as u64
+                })
+        }
+        _ => false,
+    }
+}
+
+fn request_submissions_match(
+    request_submissions: &[SubmissionInput],
+    accepted_submissions: &[AcceptedSubmission],
+) -> bool {
+    if request_submissions.len() != accepted_submissions.len() {
+        return false;
+    }
+    let mut accepted_by_id = std::collections::BTreeMap::new();
+    for submission in accepted_submissions {
+        if accepted_by_id
+            .insert(
+                submission.submission_id.as_str(),
+                submission.author_key.as_deref(),
+            )
+            .is_some()
+        {
+            return false;
+        }
+    }
+    request_submissions.iter().all(|submission| {
+        accepted_by_id
+            .get(submission.submission_id.0.as_str())
+            .is_some_and(|author_key| {
+                *author_key == submission.author_key.as_ref().map(|key| key.0.as_str())
+            })
+    })
+}
+
+fn pending_versions_match(
+    pending: &VersionManifest,
+    accepted: &AcceptedVersionManifest,
+) -> bool {
+    pending.input_snapshot_sha256.0 == accepted.input_snapshot_sha256
+        && pending.pipeline_version.0 == accepted.pipeline_version
+        && pending.normalization_versions.len() == accepted.normalization_versions.len()
+        && pending
+            .normalization_versions
+            .iter()
+            .zip(&accepted.normalization_versions)
+            .all(|(left, right)| left.0 == *right)
+        && pending.chunking_version.0 == accepted.chunking_version
+        && pending.candidate_index_version.as_ref().map(|id| id.0.as_str())
+            == accepted.candidate_index_version.as_deref()
+        && pending.candidate_index_parameters.0.len()
+            == accepted.candidate_index_parameters.len()
+        && accepted.candidate_index_parameters.iter().all(|parameter| {
+            matches!(
+                pending.candidate_index_parameters.0.get(&parameter.name),
+                Some(ScalarValue::String(value)) if value == &parameter.value
+            )
+        })
+        && pending.encoder_artifact_id.0 == accepted.encoder_artifact_id
+        && pending.encoder_artifact_sha256.0 == accepted.encoder_artifact_sha256
+        && pending.tokenizer_revision.0 == accepted.tokenizer_revision
+        && pending.calibration_version.as_ref().map(|id| id.0.as_str())
+            == accepted.calibration_version.as_deref()
+        && pending.threshold_policy_version.0 == accepted.threshold_policy_version
+        && pending.configuration_version.0 == accepted.configuration_version
+        && pending.random_seed == accepted.random_seed
+        && pending.runtime_version.0 == accepted.runtime_version
+        && pending.handoff_version.0 == accepted.handoff_version
+        && pending.replay_provenance.is_none()
+}
+
+/// Decode and validate all persisted blobs for an accepted job before it is
+/// handed to the worker. Any malformed or internally inconsistent record is
+/// nonrecoverable and must be failed terminally rather than claimed.
+#[allow(clippy::too_many_arguments)]
+fn claim_record_is_valid(
+    run_id: &str,
+    manifest: &[u8],
+    payload: &[u8],
+    versions: &[u8],
+    exclusions: &[u8],
+    input_snapshot_sha256: &str,
+    accepted_context: &[u8],
+) -> bool {
+    let Ok(request) = serde_json::from_slice::<RunCreateRequest>(payload) else {
+        return false;
+    };
+    let Ok(accepted) = serde_json::from_slice::<AcceptedContext>(accepted_context) else {
+        return false;
+    };
+    let Ok(summary) = serde_json::from_slice::<ManifestSummary>(manifest) else {
+        return false;
+    };
+    let Ok(pending_versions) = serde_json::from_slice::<VersionManifest>(versions) else {
+        return false;
+    };
+    let Ok(ledger) = serde_json::from_slice::<ExclusionLedger>(exclusions) else {
+        return false;
+    };
+
+    if !is_lowercase_sha256_id(input_snapshot_sha256)
+        || request.manifest.run_id.0 != run_id
+        || summary.run_id.0 != run_id
+        || accepted.run_id != run_id
+        || accepted.cohort_id != run_id
+        || accepted.assignment_id != run_id
+        || accepted.included_cohort_ids.len() != 1
+        || accepted.included_cohort_ids[0] != run_id
+        || accepted.cross_cohort_authorization_id.is_some()
+    {
+        return false;
+    }
+    if accepted.schema_version.is_empty()
+        || accepted.policy_version.is_empty()
+        || summary.schema_version.0 != accepted.schema_version
+        || summary.policy_version.0 != accepted.policy_version
+        || accepted.analysis_context.version.is_empty()
+        || !is_lowercase_sha256_id(&accepted.analysis_context.sha256)
+        || accepted.versions.normalization_versions.is_empty()
+        || !is_lowercase_sha256_id(&accepted.versions.encoder_artifact_sha256)
+        || !is_lowercase_sha256_id(&accepted.input_snapshot_sha256)
+        || accepted.input_snapshot_sha256 != input_snapshot_sha256
+        || accepted.versions.input_snapshot_sha256 != input_snapshot_sha256
+        || pending_versions.input_snapshot_sha256.0 != input_snapshot_sha256
+    {
+        return false;
+    }
+    if summary.mode != accepted.mode
+        || request.manifest.mode != accepted.mode
+        || summary.candidate_policy != accepted.candidate_policy
+        || request.manifest.candidate_policy != accepted.candidate_policy
+        || !languages_match(&summary.languages, &accepted.languages)
+        || !languages_match(&request.manifest.languages, &accepted.languages)
+        || !shared_sources_match_summary(&summary.shared_sources, &accepted.shared_sources)
+        || !shared_sources_match_request(&request.manifest.shared_sources, &accepted.shared_sources)
+        || !request_submissions_match(&request.submissions, &accepted.submissions)
+        || !pending_versions_match(&pending_versions, &accepted.versions)
+    {
+        return false;
+    }
+    ledger.total == ledger.items.len() as u64
+}
+
+/// Terminally fail an `accepted` job whose persisted payload or accepted
+/// context is malformed/nonrecoverable, with the same redacted
+/// `persistence`/`storage_corrupt` failure and correlated audit used for
+/// running-job failures.
+fn fail_accepted_persisted_corrupt(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    at: i64,
+) -> Result<(), Error> {
+    let owner_id = tx
+        .query_row(
+            "SELECT owner_id FROM queue_runs WHERE run_id = ?1 AND state = ?2",
+            params![run_id, STATE_ACCEPTED],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(owner_id) = owner_id else {
+        return Err(Error::Storage);
+    };
+    let failure = RunFailure {
+        code: "internal_error".to_owned(),
+        stage: "persistence".to_owned(),
+        cause: "storage_corrupt".to_owned(),
+        invariant: None,
+        retryable: false,
+        request_id: new_request_id(tx)?,
+        at,
+    };
+    let changed = tx.execute(
+        "UPDATE queue_runs
+         SET state = ?1,
+             finished_at = ?2,
+             failure_code = ?3,
+             failure_stage = ?4,
+             failure_cause = ?5,
+             failure_invariant = ?6,
+             failure_retryable = ?7,
+             failure_request_id = ?8,
+             failure_at = ?9
+         WHERE run_id = ?10 AND state = ?11",
+        params![
+            STATE_FAILED,
+            failure.at,
+            failure.code.as_str(),
+            failure.stage.as_str(),
+            failure.cause.as_str(),
+            failure.invariant.as_deref(),
+            0_i64,
+            failure.request_id.as_str(),
+            failure.at,
+            run_id,
+            STATE_ACCEPTED,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(Error::Storage);
+    }
+    foundation::audit_failure(
+        tx,
+        "run_failed",
+        &failure.request_id,
+        Some(owner_id.as_str()),
+        Some(run_id),
+        failure.at,
+        &failure,
+    )?;
+    Ok(())
+}
+
 /// Claim the next accepted run, preserving acceptance order.
 ///
-/// Claiming while a run is already `running` returns `None`.
+/// Claiming while a run is already `running` returns `None`. Each candidate's
+/// persisted payload, summary, pending versions, exclusions, and accepted
+/// context are decoded and cross-checked before the job is returned; a
+/// malformed nonrecoverable accepted job is terminally failed with a correlated
+/// `persistence`/`storage_corrupt` failure audit and the claim continues to the
+/// next accepted job, so a corrupt record never stalls the queue.
 ///
 /// # Scheduler exclusivity precondition
 ///
 /// The caller MUST hold single-scheduler exclusivity across startup recovery,
-/// this claim, and the entire execution of the returned job. The immediate
-/// transaction only serializes state changes; it does not prevent another
-/// connection from calling [`recover_on_startup`] while the claimed job is
-/// still executing. No lock file is used; enforcing exclusivity is the caller's
-/// responsibility.
+/// this claim, and the entire execution of the returned job.
 pub fn claim_next(store: &mut Store, at: i64) -> Result<Option<ClaimedJob>, Error> {
     let tx = store
         .conn
@@ -353,7 +845,7 @@ pub fn claim_next(store: &mut Store, at: i64) -> Result<Option<ClaimedJob>, Erro
 
     let running: i64 = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM queue_runs WHERE state = ?1)",
-        params![RUN_STATE_RUNNING],
+        params![STATE_RUNNING],
         |row| row.get(0),
     )?;
     if running != 0 {
@@ -361,60 +853,133 @@ pub fn claim_next(store: &mut Store, at: i64) -> Result<Option<ClaimedJob>, Erro
         return Ok(None);
     }
 
-    let next = tx
-        .query_row(
-            "SELECT run_id, payload, manifest, request_id, principal_id, accepted_at
-             FROM queue_runs
-             WHERE state = ?1
-             ORDER BY acceptance_seq ASC, run_id ASC
-             LIMIT 1",
-            params![RUN_STATE_ACCEPTED],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            },
-        )
-        .optional()?;
+    loop {
+        let next = tx
+            .query_row(
+                "SELECT run_id, owner_id, manifest, payload, versions, exclusions, \
+                        input_snapshot_sha256, accepted_context, request_id, accepted_at
+                 FROM queue_runs
+                 WHERE state = ?1
+                 ORDER BY acceptance_seq ASC, run_id ASC
+                 LIMIT 1",
+                params![STATE_ACCEPTED],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, rusqlite::types::Value>(2)?,
+                        row.get::<_, rusqlite::types::Value>(3)?,
+                        row.get::<_, rusqlite::types::Value>(4)?,
+                        row.get::<_, rusqlite::types::Value>(5)?,
+                        row.get::<_, rusqlite::types::Value>(6)?,
+                        row.get::<_, rusqlite::types::Value>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
 
-    let Some((run_id, payload, manifest, request_id, principal_id, accepted_at)) = next else {
+        let Some((
+            run_id,
+            owner_id,
+            manifest_value,
+            payload_value,
+            versions_value,
+            exclusions_value,
+            snapshot_value,
+            accepted_value,
+            request_id,
+            accepted_at,
+        )) = next
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let decoded = match (
+            stored_blob(manifest_value),
+            stored_blob(payload_value),
+            stored_blob(versions_value),
+            stored_blob(exclusions_value),
+            stored_text(snapshot_value),
+            stored_blob(accepted_value),
+        ) {
+            (
+                Some(manifest),
+                Some(payload),
+                Some(versions),
+                Some(exclusions),
+                Some(input_snapshot_sha256),
+                Some(accepted_context),
+            ) => Some((
+                manifest,
+                payload,
+                versions,
+                exclusions,
+                input_snapshot_sha256,
+                accepted_context,
+            )),
+            _ => None,
+        };
+
+        let Some((
+            manifest,
+            payload,
+            versions,
+            exclusions,
+            input_snapshot_sha256,
+            accepted_context,
+        )) = decoded
+        else {
+            fail_accepted_persisted_corrupt(&tx, &run_id, at)?;
+            continue;
+        };
+
+        if !claim_record_is_valid(
+            &run_id,
+            &manifest,
+            &payload,
+            &versions,
+            &exclusions,
+            &input_snapshot_sha256,
+            &accepted_context,
+        ) {
+            fail_accepted_persisted_corrupt(&tx, &run_id, at)?;
+            continue;
+        }
+
+        let changed = tx.execute(
+            "UPDATE queue_runs
+             SET state = ?1, started_at = ?2
+             WHERE run_id = ?3 AND state = ?4",
+            params![STATE_RUNNING, at, run_id, STATE_ACCEPTED],
+        )?;
+        if changed != 1 {
+            return Err(Error::Storage);
+        }
+        foundation::audit(
+            &tx,
+            "run_started",
+            &request_id,
+            Some(owner_id.as_str()),
+            Some(run_id.as_str()),
+            at,
+        )?;
         tx.commit()?;
-        return Ok(None);
-    };
 
-    let scopes = load_scopes(&tx, &run_id)?;
-    let changed = tx.execute(
-        "UPDATE queue_runs
-         SET state = ?1, started_at = ?2
-         WHERE run_id = ?3 AND state = ?4",
-        params![RUN_STATE_RUNNING, at, run_id, RUN_STATE_ACCEPTED],
-    )?;
-    if changed != 1 {
-        return Err(Error::Storage);
+        return Ok(Some(ClaimedJob {
+            run_id,
+            owner_id,
+            payload,
+            manifest,
+            versions,
+            exclusions,
+            input_snapshot_sha256,
+            accepted_at,
+            started_at: at,
+        }));
     }
-    foundation::audit(
-        &tx,
-        "run_started",
-        &request_id,
-        Some(principal_id.as_str()),
-        Some(run_id.as_str()),
-        at,
-    )?;
-    tx.commit()?;
-
-    Ok(Some(ClaimedJob {
-        run_id,
-        payload,
-        manifest,
-        scopes,
-        accepted_at,
-        started_at: at,
-    }))
 }
 
 /// Mark any run left `running` by a previous process as failed.
@@ -427,9 +992,7 @@ pub fn claim_next(store: &mut Store, at: i64) -> Result<Option<ClaimedJob>, Erro
 ///
 /// Call this only at startup, under the same caller-owned single-scheduler
 /// exclusivity as [`claim_next`], and only when no live scheduler owns a
-/// claimed job. The immediate transaction does not prevent recovering a job
-/// that another live worker still owns after its claim committed; no lock file
-/// is used, so enforcing exclusivity is the caller's responsibility.
+/// claimed job.
 pub fn recover_on_startup(store: &mut Store, at: i64) -> Result<RecoveryReport, Error> {
     let tx = store
         .conn
@@ -443,7 +1006,7 @@ pub fn recover_on_startup(store: &mut Store, at: i64) -> Result<RecoveryReport, 
              ORDER BY acceptance_seq ASC, run_id ASC",
         )?;
         let rows = statement
-            .query_map(params![RUN_STATE_RUNNING], |row| row.get::<_, String>(0))?
+            .query_map(params![STATE_RUNNING], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
@@ -472,7 +1035,7 @@ pub fn recover_on_startup(store: &mut Store, at: i64) -> Result<RecoveryReport, 
                  failure_at = ?9
              WHERE run_id = ?10 AND state = ?11",
             params![
-                RUN_STATE_FAILED,
+                STATE_FAILED,
                 failure.at,
                 failure.code.as_str(),
                 failure.stage.as_str(),
@@ -482,7 +1045,7 @@ pub fn recover_on_startup(store: &mut Store, at: i64) -> Result<RecoveryReport, 
                 failure.request_id.as_str(),
                 failure.at,
                 run_id,
-                RUN_STATE_RUNNING,
+                STATE_RUNNING,
             ],
         )?;
         if changed != 1 {
@@ -498,74 +1061,278 @@ pub fn recover_on_startup(store: &mut Store, at: i64) -> Result<RecoveryReport, 
     Ok(RecoveryReport { interrupted })
 }
 
-/// Read a run after authenticating `token` against the run's stored scopes.
+/// Authorize an already-authenticated account for `run_id`.
 ///
-/// Authentication and role precede resource lookup so an unauthenticated token
-/// or wrong role is never concealed as `not_found`. Absent runs and runs
-/// outside the token's explicit scope tuples both return concealed
-/// `Error::Denied(Rejection::NotFound)`; a recognized denial is audited.
-pub fn read_run(
-    store: &mut Store,
-    token: &str,
+/// Absent runs and runs the member does not own return concealed
+/// `Error::Denied(Rejection::NotFound)`; a recognized ownership denial writes
+/// an `ownership_denied` audit record inside `tx`. Administrators may access
+/// any run, including runs orphaned by account deletion. `ready = true`
+/// additionally requires the run to be completed, else
+/// `Error::Denied(Rejection::RunNotReady)` is returned after ownership.
+///
+/// The caller MUST commit `tx` on `Err(Error::Denied(_))` so a written denial
+/// audit is preserved. Callers MUST authenticate and enforce the detection
+/// identifier length bound before calling this helper.
+pub(crate) fn authorize_run_audited(
+    tx: &Transaction<'_>,
+    user: &User,
     run_id: &str,
+    ready: bool,
     request_id: &str,
     at: i64,
-) -> Result<RunSnapshot, Error> {
-    let tx = store
-        .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    // A permitted role fails this empty-scope probe with NotFound; it only
-    // establishes authentication and role before any run lookup and is not
-    // itself audited.
-    match identity::authorize(&tx, token, Action::Read, &[]) {
-        Ok(_) | Err(Error::Denied(Rejection::NotFound)) => {}
-        Err(Error::Denied(rejection)) => {
-            audit_denial(&tx, token, rejection, request_id, None, at)?;
-            tx.commit()?;
-            return Err(Error::Denied(rejection));
-        }
-        Err(other) => return Err(other),
-    }
-
-    // Check stored scope tuples before any run data is read; an absent run has
-    // no stored tuples and is concealed as not_found without a denial audit.
-    let scopes = load_scopes(&tx, run_id)?;
-    if scopes.is_empty() {
-        return Err(Error::Denied(Rejection::NotFound));
-    }
-
-    match identity::authorize(&tx, token, Action::Read, &scopes) {
-        Ok(_) => {}
-        Err(Error::Denied(rejection)) => {
-            let concealed = match rejection {
-                Rejection::NotFound | Rejection::ScopeDenied => Rejection::NotFound,
-                other => other,
-            };
-            audit_denial(&tx, token, concealed, request_id, Some(run_id), at)?;
-            tx.commit()?;
-            return Err(Error::Denied(concealed));
-        }
-        Err(other) => return Err(other),
-    }
-
-    let Some(snapshot) = load_run_metadata(&tx, run_id, scopes)? else {
+) -> Result<(), Error> {
+    let Some((owner_id, state)) = load_owner_state(tx, run_id)? else {
         return Err(Error::Denied(Rejection::NotFound));
     };
-    tx.commit()?;
-    Ok(snapshot)
+    if !may_access(user, &owner_id) {
+        foundation::audit(
+            tx,
+            "ownership_denied",
+            request_id,
+            Some(user.user_id.as_str()),
+            Some(run_id),
+            at,
+        )?;
+        return Err(Error::Denied(Rejection::NotFound));
+    }
+    if ready && state != QueueState::Completed {
+        return Err(Error::Denied(Rejection::RunNotReady));
+    }
+    Ok(())
 }
 
-fn load_run_metadata(
-    conn: &rusqlite::Connection,
+/// Authenticate the caller, enforce the 128-byte `run_id` bound, and
+/// authorize access to the run inside `tx`.
+///
+/// Authentication precedes the identifier length check; the length check
+/// precedes any resource lookup. The caller MUST commit `tx` when this returns
+/// `Err(Error::Denied(_))` so written authentication/ownership audit rows are
+/// preserved.
+pub(crate) fn guard_audited(
+    tx: &Transaction<'_>,
+    token: &str,
     run_id: &str,
-    scopes: Vec<Scope>,
-) -> Result<Option<RunSnapshot>, Error> {
+    ready: bool,
+    request_id: &str,
+    at: i64,
+) -> Result<User, Error> {
+    let user = authenticate_audited(tx, token, request_id, at)?;
+    crate::runs::ensure_detection_id(run_id)?;
+    authorize_run_audited(tx, &user, run_id, ready, request_id, at)?;
+    Ok(user)
+}
+
+fn may_access(user: &User, owner_id: &str) -> bool {
+    user.role == Role::Admin || user.user_id == owner_id
+}
+
+fn load_owner_state(
+    tx: &Transaction<'_>,
+    run_id: &str,
+) -> Result<Option<(String, QueueState)>, Error> {
+    let row = tx
+        .query_row(
+            "SELECT owner_id, state FROM queue_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((owner_id, state)) => Ok(Some((owner_id, QueueState::parse(&state)?))),
+        None => Ok(None),
+    }
+}
+
+/// Transition a `running` run to `completed` inside the caller's transaction.
+///
+/// The transition is immutable: it fails with `Error::Storage` unless the row
+/// is currently `running`. A correlated `run_completed` audit record is added
+/// in the same transaction.
+pub(crate) fn complete(tx: &Transaction<'_>, run_id: &str, at: i64) -> Result<(), Error> {
+    let owner_and_request = tx
+        .query_row(
+            "SELECT owner_id, request_id FROM queue_runs
+             WHERE run_id = ?1 AND state = ?2",
+            params![run_id, STATE_RUNNING],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((owner_id, request_id)) = owner_and_request else {
+        return Err(Error::Storage);
+    };
+    let changed = tx.execute(
+        "UPDATE queue_runs
+         SET state = ?1, finished_at = ?2
+         WHERE run_id = ?3 AND state = ?4",
+        params![STATE_COMPLETED, at, run_id, STATE_RUNNING],
+    )?;
+    if changed != 1 {
+        return Err(Error::Storage);
+    }
+    foundation::audit(
+        tx,
+        "run_completed",
+        &request_id,
+        Some(owner_id.as_str()),
+        Some(run_id),
+        at,
+    )?;
+    Ok(())
+}
+
+/// Transition a `running` run to `failed` with persisted failure metadata and
+/// a correlated failure audit record inside the caller's transaction.
+pub(crate) fn fail(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    failure: &RunFailure,
+) -> Result<(), Error> {
+    let owner_id = tx
+        .query_row(
+            "SELECT owner_id FROM queue_runs WHERE run_id = ?1 AND state = ?2",
+            params![run_id, STATE_RUNNING],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(owner_id) = owner_id else {
+        return Err(Error::Storage);
+    };
+    let changed = tx.execute(
+        "UPDATE queue_runs
+         SET state = ?1,
+             finished_at = ?2,
+             failure_code = ?3,
+             failure_stage = ?4,
+             failure_cause = ?5,
+             failure_invariant = ?6,
+             failure_retryable = ?7,
+             failure_request_id = ?8,
+             failure_at = ?9
+         WHERE run_id = ?10 AND state = ?11",
+        params![
+            STATE_FAILED,
+            failure.at,
+            failure.code.as_str(),
+            failure.stage.as_str(),
+            failure.cause.as_str(),
+            failure.invariant.as_deref(),
+            if failure.retryable { 1_i64 } else { 0_i64 },
+            failure.request_id.as_str(),
+            failure.at,
+            run_id,
+            STATE_RUNNING,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(Error::Storage);
+    }
+    foundation::audit_failure(
+        tx,
+        "run_failed",
+        &failure.request_id,
+        Some(owner_id.as_str()),
+        Some(run_id),
+        failure.at,
+        failure,
+    )?;
+    Ok(())
+}
+
+/// Persist a `core_output_invalid` failure for a running run and return the
+/// stored failure record. The caller owns and must commit the transaction.
+pub(crate) fn fail_core_output(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    at: i64,
+    invariant: Option<&str>,
+) -> Result<RunFailure, Error> {
+    let failure = RunFailure {
+        code: "core_output_invalid".to_owned(),
+        stage: "core_output_validation".to_owned(),
+        cause: "core_output_invariant_failed".to_owned(),
+        invariant: invariant.map(str::to_owned),
+        retryable: false,
+        request_id: new_request_id(tx)?,
+        at,
+    };
+    fail(tx, run_id, &failure)?;
+    Ok(failure)
+}
+
+/// Persist an `internal_error` failure for a running run and return the stored
+/// failure record. The caller owns and must commit the transaction.
+pub(crate) fn fail_internal(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    at: i64,
+    stage: &str,
+    cause: &str,
+) -> Result<RunFailure, Error> {
+    let failure = RunFailure {
+        code: "internal_error".to_owned(),
+        stage: stage.to_owned(),
+        cause: cause.to_owned(),
+        invariant: None,
+        retryable: false,
+        request_id: new_request_id(tx)?,
+        at,
+    };
+    fail(tx, run_id, &failure)?;
+    Ok(failure)
+}
+
+/// Load the identity, state, and verified input snapshot hash for result
+/// commit validation.
+pub(crate) fn commit_context(
+    tx: &Transaction<'_>,
+    run_id: &str,
+) -> Result<Option<CommitContext>, Error> {
+    let row = tx
+        .query_row(
+            "SELECT state, input_snapshot_sha256, accepted_context
+             FROM queue_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| {
+                // Read the accepted context as a generic SQLite value so a
+                // corrupt/NULL/wrong-type persisted value is surfaced to the
+                // caller as malformed persisted context (terminal failure)
+                // rather than a transient storage read error.
+                let value: rusqlite::types::Value = row.get(2)?;
+                let accepted_context = match value {
+                    rusqlite::types::Value::Blob(bytes) => bytes,
+                    rusqlite::types::Value::Text(text) => text.into_bytes(),
+                    _ => Vec::new(),
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    accepted_context,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((state, input_snapshot_sha256, accepted_context)) => Ok(Some(CommitContext {
+            state: QueueState::parse(&state)?,
+            input_snapshot_sha256,
+            accepted_context,
+        })),
+        None => Ok(None),
+    }
+}
+
+/// Load one stored run row for detail projection.
+pub(crate) fn load_run(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<StoredRun>, Error> {
     let row = conn
         .query_row(
             "SELECT run_id,
                     state,
                     manifest,
+                    versions,
+                    exclusions,
                     accepted_at,
                     started_at,
                     finished_at,
@@ -584,16 +1351,18 @@ fn load_run_metadata(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
                     row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<i64>>(14)?,
                 ))
             },
         )
@@ -603,6 +1372,8 @@ fn load_run_metadata(
         run_id,
         state,
         manifest,
+        versions,
+        exclusions,
         accepted_at,
         started_at,
         finished_at,
@@ -619,37 +1390,25 @@ fn load_run_metadata(
     };
 
     let state = QueueState::parse(&state)?;
-    let failure = match (
+    let failure = decode_failure(
         failure_code,
         failure_stage,
         failure_cause,
+        failure_invariant,
         failure_retryable,
         failure_request_id,
         failure_at,
-    ) {
-        (Some(code), Some(stage), Some(cause), Some(retryable), Some(request_id), Some(at)) => {
-            Some(RunFailure {
-                code,
-                stage,
-                cause,
-                invariant: failure_invariant,
-                retryable: retryable != 0,
-                request_id,
-                at,
-            })
-        }
-        (None, None, None, None, None, None) if failure_invariant.is_none() => None,
-        _ => return Err(Error::Storage),
-    };
+    )?;
     if (state == QueueState::Failed) != failure.is_some() {
         return Err(Error::Storage);
     }
 
-    Ok(Some(RunSnapshot {
+    Ok(Some(StoredRun {
         run_id,
         state,
         manifest,
-        scopes,
+        versions,
+        exclusions,
         accepted_at,
         started_at,
         finished_at,
@@ -657,50 +1416,48 @@ fn load_run_metadata(
     }))
 }
 
-fn audit_denial(
-    tx: &Transaction<'_>,
-    token: &str,
-    rejection: Rejection,
-    request_id: &str,
-    run_id: Option<&str>,
-    at: i64,
-) -> Result<(), Error> {
-    let resolved = if token.is_empty() {
-        None
-    } else {
-        identity::principal(tx, token)?
-    };
-    let event = denial_event(token, rejection, resolved.is_some());
-    foundation::audit(tx, event, request_id, resolved.as_deref(), run_id, at)
-}
-
-fn denial_event(token: &str, rejection: Rejection, principal_known: bool) -> &'static str {
-    match rejection {
-        Rejection::Unauthenticated if token.is_empty() => "auth_missing",
-        Rejection::Unauthenticated if !principal_known => "auth_invalid",
-        Rejection::Unauthenticated => "auth_revoked",
-        Rejection::InsufficientRole => "auth_role_denied",
-        Rejection::ScopeDenied | Rejection::NotFound => "auth_scope_denied",
-        _ => "auth_denied",
+fn decode_failure(
+    code: Option<String>,
+    stage: Option<String>,
+    cause: Option<String>,
+    invariant: Option<String>,
+    retryable: Option<i64>,
+    request_id: Option<String>,
+    at: Option<i64>,
+) -> Result<Option<RunFailure>, Error> {
+    match (code, stage, cause, retryable, request_id, at) {
+        (Some(code), Some(stage), Some(cause), Some(retryable), Some(request_id), Some(at)) => {
+            Ok(Some(RunFailure {
+                code,
+                stage,
+                cause,
+                invariant,
+                retryable: retryable != 0,
+                request_id,
+                at,
+            }))
+        }
+        (None, None, None, None, None, None) if invariant.is_none() => Ok(None),
+        _ => Err(Error::Storage),
     }
 }
 
-fn load_scopes(conn: &rusqlite::Connection, run_id: &str) -> Result<Vec<Scope>, Error> {
-    let mut statement = conn.prepare(
-        "SELECT assignment_id, cohort_id
-         FROM queue_run_scopes
-         WHERE run_id = ?1
-         ORDER BY position ASC",
-    )?;
-    let scopes = statement
-        .query_map(params![run_id], |row| {
-            Ok(Scope {
-                assignment_id: row.get(0)?,
-                cohort_id: row.get(1)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(scopes)
+/// Redacted `ErrorResponse` for a persisted failed run.
+pub(crate) fn failure_response(failure: &RunFailure) -> crate::dto::ErrorResponse {
+    use crate::dto::{Code, ErrorDetail, ErrorResponse, Id};
+    let message = if failure.code == "core_output_invalid" {
+        FAILURE_CORE_OUTPUT_MESSAGE
+    } else {
+        FAILURE_INTERNAL_MESSAGE
+    };
+    ErrorResponse {
+        error: ErrorDetail {
+            code: Code(failure.code.clone()),
+            message: message.to_owned(),
+            request_id: Id(failure.request_id.clone()),
+            field_errors: None,
+        },
+    }
 }
 
 fn new_request_id(tx: &Transaction<'_>) -> Result<String, Error> {
@@ -713,10 +1470,125 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rusqlite::params;
-    use serde_json::json;
-
     use super::*;
+    use crate::dto::{
+        Id, LoginRequest, RunManifest, SafePath, ScalarMap, Sha256, SubmissionFile,
+        UserCreateRequest,
+    };
+    use crate::identity::Actor;
+
+    const SNAPSHOT_SHA: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const CONTENT_SHA: &str =
+        "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+
+    struct StoredFixture {
+        manifest: Vec<u8>,
+        payload: Vec<u8>,
+        versions: Vec<u8>,
+        exclusions: Vec<u8>,
+        accepted_context: Vec<u8>,
+    }
+
+    fn stored_fixture(run_id: &str) -> StoredFixture {
+        let request = RunCreateRequest {
+            manifest: RunManifest {
+                run_id: Id(run_id.to_owned()),
+                mode: Mode::Exhaustive,
+                candidate_policy: None,
+                languages: None,
+                shared_sources: None,
+            },
+            submissions: vec![SubmissionInput {
+                submission_id: Id("sub-a".to_owned()),
+                author_key: None,
+                files: vec![SubmissionFile {
+                    file_id: Id("f1".to_owned()),
+                    path: SafePath("a.txt".to_owned()),
+                    media_type: MediaType::Text,
+                    content_base64: "YQ==".to_owned(),
+                    content_sha256: Sha256(CONTENT_SHA.to_owned()),
+                }],
+            }],
+        };
+        let versions = VersionManifest {
+            input_snapshot_sha256: Sha256(SNAPSHOT_SHA.to_owned()),
+            pipeline_version: Id("pipeline-1".to_owned()),
+            normalization_versions: vec![Id("normalization-1".to_owned())],
+            chunking_version: Id("chunking-1".to_owned()),
+            candidate_index_version: None,
+            candidate_index_parameters: ScalarMap::default(),
+            encoder_artifact_id: Id("encoder-1".to_owned()),
+            encoder_artifact_sha256: Sha256(SNAPSHOT_SHA.to_owned()),
+            tokenizer_revision: Id("tokenizer-1".to_owned()),
+            calibration_version: None,
+            threshold_policy_version: Id("threshold-1".to_owned()),
+            configuration_version: Id("configuration-1".to_owned()),
+            random_seed: 7,
+            runtime_version: Id("runtime-1".to_owned()),
+            handoff_version: Id("handoff-1".to_owned()),
+            replay_provenance: None,
+        };
+        let accepted = AcceptedContext {
+            schema_version: "schema-1".to_owned(),
+            policy_version: "policy-1".to_owned(),
+            run_id: run_id.to_owned(),
+            cohort_id: run_id.to_owned(),
+            assignment_id: run_id.to_owned(),
+            included_cohort_ids: vec![run_id.to_owned()],
+            cross_cohort_authorization_id: None,
+            mode: Mode::Exhaustive,
+            candidate_policy: None,
+            languages: None,
+            submissions: vec![AcceptedSubmission {
+                submission_id: "sub-a".to_owned(),
+                author_key: None,
+            }],
+            shared_sources: None,
+            versions: AcceptedVersionManifest {
+                input_snapshot_sha256: SNAPSHOT_SHA.to_owned(),
+                pipeline_version: "pipeline-1".to_owned(),
+                normalization_versions: vec!["normalization-1".to_owned()],
+                chunking_version: "chunking-1".to_owned(),
+                candidate_index_version: None,
+                candidate_index_parameters: Vec::new(),
+                encoder_artifact_id: "encoder-1".to_owned(),
+                encoder_artifact_sha256: SNAPSHOT_SHA.to_owned(),
+                tokenizer_revision: "tokenizer-1".to_owned(),
+                calibration_version: None,
+                threshold_policy_version: "threshold-1".to_owned(),
+                configuration_version: "configuration-1".to_owned(),
+                random_seed: 7,
+                runtime_version: "runtime-1".to_owned(),
+                handoff_version: "handoff-1".to_owned(),
+            },
+            input_snapshot_sha256: SNAPSHOT_SHA.to_owned(),
+            analysis_context: AcceptedAnalysisContext {
+                version: "homework-detector/analysis-context/v1".to_owned(),
+                sha256: SNAPSHOT_SHA.to_owned(),
+            },
+        };
+        let summary = ManifestSummary {
+            schema_version: Id("schema-1".to_owned()),
+            policy_version: Id("policy-1".to_owned()),
+            run_id: Id(run_id.to_owned()),
+            mode: Mode::Exhaustive,
+            candidate_policy: None,
+            languages: None,
+            shared_sources: None,
+        };
+        let exclusions = ExclusionLedger {
+            items: Vec::new(),
+            total: 0,
+        };
+        StoredFixture {
+            manifest: serde_json::to_vec(&summary).unwrap(),
+            payload: serde_json::to_vec(&request).unwrap(),
+            versions: serde_json::to_vec(&versions).unwrap(),
+            exclusions: serde_json::to_vec(&exclusions).unwrap(),
+            accepted_context: serde_json::to_vec(&accepted).unwrap(),
+        }
+    }
 
     struct TempDb {
         path: PathBuf,
@@ -733,6 +1605,7 @@ mod tests {
                 unique
             ));
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(bootstrap_path(&path));
             Self { path }
         }
     }
@@ -740,12 +1613,17 @@ mod tests {
     impl Drop for TempDb {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(bootstrap_path(&self.path));
             for suffix in ["-journal", "-wal", "-shm"] {
                 let mut sidecar = self.path.as_os_str().to_os_string();
                 sidecar.push(suffix);
                 let _ = std::fs::remove_file(PathBuf::from(sidecar));
             }
         }
+    }
+
+    fn bootstrap_path(path: &std::path::Path) -> PathBuf {
+        PathBuf::from(format!("{}.bootstrap", path.to_string_lossy()))
     }
 
     struct AuditRow {
@@ -759,61 +1637,77 @@ mod tests {
         cause: Option<String>,
     }
 
-    fn token(ch: char) -> String {
-        ch.to_string().repeat(64)
-    }
-
-    fn scope(assignment_id: &str, cohort_id: &str) -> Scope {
-        Scope {
-            assignment_id: assignment_id.to_owned(),
-            cohort_id: cohort_id.to_owned(),
-        }
-    }
-
-    fn provision(
-        store: &mut Store,
-        token_value: &str,
-        principal: &str,
-        roles: &[&str],
-        scopes: &[(&str, &str)],
-    ) {
-        let input = json!({
-            "token": token_value,
-            "principal_id": principal,
-            "roles": roles,
-            "scopes": scopes
-                .iter()
-                .map(|(assignment_id, cohort_id)| json!({
-                    "assignment_id": assignment_id,
-                    "cohort_id": cohort_id,
-                }))
-                .collect::<Vec<_>>(),
-        });
-        store.provision(input.to_string().as_bytes()).unwrap();
-    }
-
-    fn revoke(store: &mut Store, token_value: &str) {
-        let input = json!({ "token": token_value });
-        store.revoke(input.to_string().as_bytes()).unwrap();
+    fn provision(store: &mut Store, username: &str, role: Role) -> (String, String) {
+        let password = format!("{username}-pass");
+        let user = store
+            .create_user(
+                Actor::Local,
+                UserCreateRequest {
+                    username: username.to_owned(),
+                    password: password.clone(),
+                    role,
+                },
+                "test-setup",
+            )
+            .unwrap();
+        let token = store
+            .login(LoginRequest {
+                username: username.to_owned(),
+                password,
+            })
+            .unwrap()
+            .access_token;
+        (user.user_id, token)
     }
 
     fn accept_request<'a>(
+        fixture: &'a StoredFixture,
         run_id: &'a str,
-        payload: &'a [u8],
-        manifest: &'a [u8],
-        scopes: &'a [Scope],
-        token_value: &'a str,
+        owner_id: &'a str,
         request_id: &'a str,
         at: i64,
-    ) -> AcceptRequest<'a> {
-        AcceptRequest {
+    ) -> NewRun<'a> {
+        NewRun {
             run_id,
-            payload,
-            manifest,
-            scopes,
-            token: token_value,
+            owner_id,
+            manifest: &fixture.manifest,
+            payload: &fixture.payload,
+            versions: &fixture.versions,
+            exclusions: &fixture.exclusions,
+            input_snapshot_sha256: SNAPSHOT_SHA,
+            accepted_context: &fixture.accepted_context,
             request_id,
             at,
+        }
+    }
+
+    fn accept(
+        store: &mut Store,
+        run_id: &str,
+        owner_id: &str,
+        request_id: &str,
+        at: i64,
+    ) -> Result<AcceptedRun, Error> {
+        let fixture = stored_fixture(run_id);
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let result = accept_in_tx(
+            &tx,
+            &accept_request(&fixture, run_id, owner_id, request_id, at),
+        );
+        match result {
+            Ok(accepted) => {
+                tx.commit().unwrap();
+                Ok(accepted)
+            }
+            Err(error) => {
+                if matches!(&error, Error::Denied(Rejection::QueueSaturated)) {
+                    tx.commit().unwrap();
+                }
+                Err(error)
+            }
         }
     }
 
@@ -856,53 +1750,14 @@ mod tests {
         store.conn.query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
-    fn read_as(store: &mut Store, token: &str, run_id: &str) -> Result<RunSnapshot, Error> {
-        read_run(store, token, run_id, "req-test-read", 1)
-    }
-
-    fn stored_payload(store: &Store, run_id: &str) -> Vec<u8> {
-        store
-            .conn
-            .query_row(
-                "SELECT payload FROM queue_runs WHERE run_id = ?1",
-                params![run_id],
-                |row| row.get(0),
-            )
-            .unwrap()
+    fn stored(store: &Store, run_id: &str) -> StoredRun {
+        load_run(&store.conn, run_id).unwrap().unwrap()
     }
 
     #[test]
-    fn accepts_immutable_job_and_preserves_scopes_and_manifest() {
+    fn accepts_immutable_record_and_rejects_mutation() {
         let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1"), ("assignment-2", "cohort-2")],
-        );
-
-        let payload = vec![0x00, 0xff, b'o', b'p', b'a', b'q', b'u', b'e'];
-        let manifest = br#"{"manifest":"summary","count":3}"#.to_vec();
-        let scopes = vec![
-            scope("assignment-2", "cohort-2"),
-            scope("assignment-1", "cohort-1"),
-        ];
-
-        let accepted = accept_run(
-            &mut store,
-            accept_request(
-                "run-1",
-                &payload,
-                &manifest,
-                &scopes,
-                &submitter,
-                "req-accept",
-                1_000,
-            ),
-        )
-        .unwrap();
+        let accepted = accept(&mut store, "run-1", "owner-1", "req-accept", 1_000).unwrap();
         assert_eq!(
             accepted,
             AcceptedRun {
@@ -911,816 +1766,312 @@ mod tests {
             }
         );
 
-        let snapshot = read_as(&mut store, &submitter, "run-1").unwrap();
-        assert_eq!(snapshot.state, QueueState::Accepted);
-        assert_eq!(stored_payload(&store, "run-1"), payload);
-        assert_eq!(snapshot.manifest, manifest);
-        assert_eq!(snapshot.scopes, scopes);
-        assert_eq!(snapshot.accepted_at, 1_000);
-        assert_eq!(snapshot.started_at, None);
-        assert_eq!(snapshot.finished_at, None);
-        assert_eq!(snapshot.failure, None);
+        let fixture = stored_fixture("run-1");
+        let row = stored(&store, "run-1");
+        assert_eq!(row.state, QueueState::Accepted);
+        assert_eq!(row.manifest, fixture.manifest);
+        assert_eq!(row.versions, fixture.versions);
+        assert_eq!(row.exclusions, fixture.exclusions);
+        let (owner_id, snapshot_sha, accepted_context): (String, String, Vec<u8>) = store
+            .conn
+            .query_row(
+                "SELECT owner_id, input_snapshot_sha256, accepted_context \
+                 FROM queue_runs WHERE run_id = 'run-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(owner_id, "owner-1");
+        assert_eq!(snapshot_sha, SNAPSHOT_SHA);
+        assert_eq!(accepted_context, fixture.accepted_context);
+        assert_eq!(row.accepted_at, 1_000);
+        assert_eq!(row.started_at, None);
+        assert_eq!(row.finished_at, None);
+        assert_eq!(row.failure, None);
 
-        let accepted_audits = audit_for_request(&store, "req-accept");
-        assert_eq!(accepted_audits.len(), 1);
-        assert_eq!(accepted_audits[0].event, "run_accepted");
-        assert_eq!(
-            accepted_audits[0].principal_id.as_deref(),
-            Some("submitter-1")
-        );
-        assert_eq!(accepted_audits[0].run_id.as_deref(), Some("run-1"));
-        assert_eq!(accepted_audits[0].at, 1_000);
+        let audit = audit_for_request(&store, "req-accept");
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].event, "run_accepted");
+        assert_eq!(audit[0].principal_id.as_deref(), Some("owner-1"));
+        assert_eq!(audit[0].run_id.as_deref(), Some("run-1"));
+        assert_eq!(audit[0].at, 1_000);
 
-        assert!(
-            store
-                .conn
-                .execute(
-                    "UPDATE queue_runs SET payload = ?1 WHERE run_id = ?2",
-                    params![b"tampered".as_slice(), "run-1"],
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conn
-                .execute(
-                    "UPDATE queue_runs SET manifest = ?1 WHERE run_id = ?2",
-                    params![b"tampered".as_slice(), "run-1"],
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conn
-                .execute(
-                    "UPDATE queue_runs SET acceptance_seq = 99 WHERE run_id = ?1",
-                    params!["run-1"],
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conn
-                .execute(
-                    "UPDATE queue_runs SET run_id = 'run-other' WHERE run_id = ?1",
-                    params!["run-1"],
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conn
-                .execute("DELETE FROM queue_runs WHERE run_id = ?1", params!["run-1"],)
-                .is_err()
-        );
-        assert!(
-            store
-                .conn
-                .execute(
-                    "UPDATE queue_run_scopes SET assignment_id = 'tampered' WHERE run_id = ?1",
-                    params!["run-1"],
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conn
-                .execute(
-                    "DELETE FROM queue_run_scopes WHERE run_id = ?1",
-                    params!["run-1"],
-                )
-                .is_err()
-        );
+        for sql in [
+            "UPDATE queue_runs SET payload = 'tampered' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET manifest = 'tampered' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET versions = 'tampered' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET exclusions = 'tampered' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET owner_id = 'other' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET input_snapshot_sha256 = 'tampered' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET accepted_context = 'tampered' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET acceptance_seq = 99 WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET run_id = 'run-other' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET state = 'completed' WHERE run_id = 'run-1'",
+            "UPDATE queue_runs SET state = 'failed' WHERE run_id = 'run-1'",
+            "DELETE FROM queue_runs WHERE run_id = 'run-1'",
+        ] {
+            assert!(store.conn.execute(sql, []).is_err(), "{sql}");
+        }
 
-        let unchanged = read_as(&mut store, &submitter, "run-1").unwrap();
-        assert_eq!(stored_payload(&store, "run-1"), payload);
-        assert_eq!(unchanged.manifest, manifest);
-        assert_eq!(unchanged.scopes, scopes);
-
-        let claimed = claim_next(&mut store, 2_000).unwrap().unwrap();
-        assert_eq!(claimed.run_id, "run-1");
-        assert_eq!(claimed.payload, payload);
-        assert_eq!(claimed.manifest, manifest);
-        assert_eq!(claimed.scopes, scopes);
-        assert_eq!(claimed.accepted_at, 1_000);
-        assert_eq!(claimed.started_at, 2_000);
-
-        let running = read_as(&mut store, &submitter, "run-1").unwrap();
-        assert_eq!(running.state, QueueState::Running);
-        assert_eq!(running.started_at, Some(2_000));
-        assert_eq!(running.failure, None);
-
-        let started_audits = audit_rows(&store)
-            .into_iter()
-            .filter(|row| row.event == "run_started")
-            .collect::<Vec<_>>();
-        assert_eq!(started_audits.len(), 1);
-        assert_eq!(started_audits[0].request_id, "req-accept");
-        assert_eq!(
-            started_audits[0].principal_id.as_deref(),
-            Some("submitter-1")
-        );
-        assert_eq!(started_audits[0].run_id.as_deref(), Some("run-1"));
-        assert_eq!(started_audits[0].at, 2_000);
-
-        assert!(claim_next(&mut store, 2_001).unwrap().is_none());
-        assert!(
-            store
-                .conn
-                .execute(
-                    "UPDATE queue_runs SET state = 'accepted', started_at = NULL WHERE run_id = ?1",
-                    params!["run-1"],
-                )
-                .is_err()
-        );
-        assert_eq!(
-            read_as(&mut store, &submitter, "run-1").unwrap().state,
-            QueueState::Running
-        );
+        let unchanged = stored(&store, "run-1");
+        assert_eq!(unchanged.state, QueueState::Accepted);
+        assert_eq!(unchanged.manifest, fixture.manifest);
     }
 
     #[test]
     fn duplicate_wins_over_capacity_and_is_not_audited() {
         let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1")],
-        );
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-
-        let accepted = accept_run(
-            &mut store,
-            accept_request(
-                "run-1",
-                b"original",
-                b"original-manifest",
-                &scopes,
-                &submitter,
-                "req-1",
-                100,
-            ),
-        )
-        .unwrap();
-        assert_eq!(accepted.acceptance_seq, 1);
-        let audit_before = audit_rows(&store).len();
-
-        let duplicate = accept_run(
-            &mut store,
-            accept_request(
-                "run-1",
-                b"replacement",
-                b"replacement-manifest",
-                &scopes,
-                &submitter,
-                "req-duplicate",
-                101,
-            ),
-        );
-        assert_eq!(duplicate, Err(Error::Denied(Rejection::DuplicateRunId)));
-        assert_eq!(audit_rows(&store).len(), audit_before);
-        assert!(audit_for_request(&store, "req-duplicate").is_empty());
-
-        let snapshot = read_as(&mut store, &submitter, "run-1").unwrap();
-        assert_eq!(
-            stored_payload(&store, "run-1").as_slice(),
-            b"original".as_slice()
-        );
-        assert_eq!(
-            snapshot.manifest.as_slice(),
-            b"original-manifest".as_slice()
-        );
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_runs"), 1);
-
-        let unauthenticated_duplicate = accept_run(
-            &mut store,
-            accept_request(
-                "run-1",
-                b"replacement",
-                b"replacement-manifest",
-                &scopes,
-                "not-a-token",
-                "req-unauth-duplicate",
-                102,
-            ),
-        );
-        assert_eq!(
-            unauthenticated_duplicate,
-            Err(Error::Denied(Rejection::Unauthenticated))
-        );
-        let denied = audit_for_request(&store, "req-unauth-duplicate");
-        assert_eq!(denied.len(), 1);
-        assert_eq!(denied[0].event, "auth_invalid");
-        assert_eq!(denied[0].principal_id, None);
-        assert_eq!(denied[0].run_id, None);
-        assert_eq!(denied[0].at, 102);
-        assert_eq!(
-            stored_payload(&store, "run-1").as_slice(),
-            b"original".as_slice()
-        );
-    }
-
-    #[test]
-    fn bounds_one_running_plus_eight_waiting_and_audits_saturation() {
-        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-cap",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1")],
-        );
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-
         for index in 0..MAX_WAITING {
             let run_id = format!("run-{index:02}");
             let request_id = format!("req-{index:02}");
-            let payload = format!("payload-{index}");
-            let manifest = format!("manifest-{index}");
-            let accepted = accept_run(
-                &mut store,
-                accept_request(
-                    &run_id,
-                    payload.as_bytes(),
-                    manifest.as_bytes(),
-                    &scopes,
-                    &submitter,
-                    &request_id,
-                    10 + index,
-                ),
-            )
-            .unwrap();
+            let accepted =
+                accept(&mut store, &run_id, "owner-1", &request_id, 10 + index).unwrap();
             assert_eq!(accepted.acceptance_seq, index + 1);
         }
 
-        let saturated = accept_run(
-            &mut store,
-            accept_request(
-                "run-08",
-                b"payload-08",
-                b"manifest-08",
-                &scopes,
-                &submitter,
-                "req-08",
-                20,
-            ),
-        );
-        assert_eq!(saturated, Err(Error::Denied(Rejection::QueueSaturated)));
+        let audit_before = audit_rows(&store).len();
+        let duplicate = accept(&mut store, "run-00", "owner-1", "req-duplicate", 20);
+        assert_eq!(duplicate, Err(Error::Denied(Rejection::DuplicateRunId)));
+        assert_eq!(audit_rows(&store).len(), audit_before);
+        assert!(audit_for_request(&store, "req-duplicate").is_empty());
         assert_eq!(
-            read_as(&mut store, &submitter, "run-08"),
-            Err(Error::Denied(Rejection::NotFound))
+            count(&store, "SELECT COUNT(*) FROM queue_runs"),
+            MAX_WAITING
         );
-        let saturation_audit = audit_for_request(&store, "req-08");
+
+        let saturated = accept(&mut store, "run-08", "owner-1", "req-saturated", 21);
+        assert_eq!(saturated, Err(Error::Denied(Rejection::QueueSaturated)));
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_runs"), MAX_WAITING);
+        let saturation_audit = audit_for_request(&store, "req-saturated");
         assert_eq!(saturation_audit.len(), 1);
         assert_eq!(saturation_audit[0].event, "queue_saturated");
-        assert_eq!(
-            saturation_audit[0].principal_id.as_deref(),
-            Some("submitter-cap")
-        );
+        assert_eq!(saturation_audit[0].principal_id.as_deref(), Some("owner-1"));
         assert_eq!(saturation_audit[0].run_id.as_deref(), Some("run-08"));
-        assert_eq!(saturation_audit[0].at, 20);
+        assert_eq!(saturation_audit[0].at, 21);
 
-        let audit_before_duplicate = audit_rows(&store).len();
-        let duplicate_full = accept_run(
-            &mut store,
-            accept_request(
-                "run-00",
-                b"other",
-                b"other",
-                &scopes,
-                &submitter,
-                "req-full-duplicate",
-                21,
+        let claimed = claim_next(&mut store, 100).unwrap().unwrap();
+        assert_eq!(claimed.run_id, "run-00");
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM queue_runs WHERE state = 'accepted'"
             ),
+            MAX_WAITING - 1
         );
+        let accepted_08 = accept(&mut store, "run-08", "owner-1", "req-08-ok", 101).unwrap();
+        assert_eq!(accepted_08.acceptance_seq, MAX_WAITING + 1);
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM queue_runs WHERE state = 'accepted'"
+            ),
+            MAX_WAITING
+        );
+
+        let duplicate_full = accept(&mut store, "run-00", "owner-1", "req-duplicate-full", 102);
         assert_eq!(
             duplicate_full,
             Err(Error::Denied(Rejection::DuplicateRunId))
         );
-        assert_eq!(audit_rows(&store).len(), audit_before_duplicate);
-        assert!(audit_for_request(&store, "req-full-duplicate").is_empty());
+        assert!(audit_for_request(&store, "req-duplicate-full").is_empty());
 
-        let claimed = claim_next(&mut store, 100).unwrap().unwrap();
-        assert_eq!(claimed.run_id, "run-00");
-        assert!(claim_next(&mut store, 101).unwrap().is_none());
-
-        assert_eq!(
-            count(
-                &store,
-                "SELECT COUNT(*) FROM queue_runs WHERE state = 'accepted'"
-            ),
-            7
-        );
-        let accepted_08 = accept_run(
-            &mut store,
-            accept_request(
-                "run-08",
-                b"payload-08",
-                b"manifest-08",
-                &scopes,
-                &submitter,
-                "req-08-ok",
-                102,
-            ),
-        )
-        .unwrap();
-        assert_eq!(accepted_08.acceptance_seq, 9);
-
-        assert_eq!(
-            count(
-                &store,
-                "SELECT COUNT(*) FROM queue_runs WHERE state = 'accepted'"
-            ),
-            8
-        );
-        assert_eq!(
-            count(
-                &store,
-                "SELECT COUNT(*) FROM queue_runs WHERE state = 'running'"
-            ),
-            1
-        );
-
-        let saturated_again = accept_run(
-            &mut store,
-            accept_request(
-                "run-09",
-                b"payload-09",
-                b"manifest-09",
-                &scopes,
-                &submitter,
-                "req-09",
-                103,
-            ),
-        );
+        let saturated_again = accept(&mut store, "run-09", "owner-1", "req-saturated-2", 103);
         assert_eq!(
             saturated_again,
             Err(Error::Denied(Rejection::QueueSaturated))
         );
         assert_eq!(
-            read_as(&mut store, &submitter, "run-09"),
-            Err(Error::Denied(Rejection::NotFound))
+            audit_for_request(&store, "req-saturated-2")[0].event,
+            "queue_saturated"
         );
-        let second_saturation = audit_for_request(&store, "req-09");
-        assert_eq!(second_saturation.len(), 1);
-        assert_eq!(second_saturation[0].event, "queue_saturated");
-        assert_eq!(second_saturation[0].run_id.as_deref(), Some("run-09"));
-        assert_eq!(second_saturation[0].at, 103);
+        assert!(claim_next(&mut store, 104).unwrap().is_none());
     }
 
     #[test]
-    fn authentication_and_scope_failures_are_audited_without_runs() {
+    fn claim_preserves_acceptance_order_and_rejects_invalid_transitions() {
         let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        let reviewer = token('b');
-        let revoked = token('c');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1")],
-        );
-        provision(
-            &mut store,
-            &reviewer,
-            "reviewer-1",
-            &["reviewer"],
-            &[("assignment-1", "cohort-1")],
-        );
-        provision(
-            &mut store,
-            &revoked,
-            "revoked-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1")],
-        );
-        revoke(&mut store, &revoked);
-
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-        let payload = b"payload";
-        let manifest = b"manifest";
-
-        let missing = accept_run(
-            &mut store,
-            accept_request(
-                "run-missing",
-                payload,
-                manifest,
-                &scopes,
-                "",
-                "req-missing",
-                1,
-            ),
-        );
-        assert_eq!(missing, Err(Error::Denied(Rejection::Unauthenticated)));
-
-        let invalid = accept_run(
-            &mut store,
-            accept_request(
-                "run-invalid",
-                payload,
-                manifest,
-                &scopes,
-                "not-a-provisioned-token",
-                "req-invalid",
-                2,
-            ),
-        );
-        assert_eq!(invalid, Err(Error::Denied(Rejection::Unauthenticated)));
-
-        let revoked_result = accept_run(
-            &mut store,
-            accept_request(
-                "run-revoked",
-                payload,
-                manifest,
-                &scopes,
-                &revoked,
-                "req-revoked",
-                3,
-            ),
-        );
-        assert_eq!(
-            revoked_result,
-            Err(Error::Denied(Rejection::Unauthenticated))
-        );
-
-        let wrong_role = accept_run(
-            &mut store,
-            accept_request(
-                "run-role", payload, manifest, &scopes, &reviewer, "req-role", 4,
-            ),
-        );
-        assert_eq!(wrong_role, Err(Error::Denied(Rejection::InsufficientRole)));
-
-        let out_of_scope = vec![scope("assignment-2", "cohort-2")];
-        let scope_denied = accept_run(
-            &mut store,
-            accept_request(
-                "run-scope",
-                payload,
-                manifest,
-                &out_of_scope,
-                &submitter,
-                "req-scope",
-                5,
-            ),
-        );
-        assert_eq!(scope_denied, Err(Error::Denied(Rejection::ScopeDenied)));
-
-        let empty_scopes: Vec<Scope> = Vec::new();
-        let empty_denied = accept_run(
-            &mut store,
-            accept_request(
-                "run-empty",
-                payload,
-                manifest,
-                &empty_scopes,
-                &submitter,
-                "req-empty",
-                6,
-            ),
-        );
-        assert_eq!(empty_denied, Err(Error::Denied(Rejection::ScopeDenied)));
-
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_runs"), 0);
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_run_scopes"), 0);
-
-        let cases = [
-            ("req-missing", "auth_missing", None, 1),
-            ("req-invalid", "auth_invalid", None, 2),
-            ("req-revoked", "auth_revoked", Some("revoked-1"), 3),
-            ("req-role", "auth_role_denied", Some("reviewer-1"), 4),
-            ("req-scope", "auth_scope_denied", Some("submitter-1"), 5),
-            ("req-empty", "auth_scope_denied", Some("submitter-1"), 6),
-        ];
-        for (request_id, event, principal, at) in cases {
-            let rows = audit_for_request(&store, request_id);
-            assert_eq!(rows.len(), 1, "request {request_id}");
-            assert_eq!(rows[0].event, event, "request {request_id}");
-            assert_eq!(rows[0].principal_id.as_deref(), principal);
-            assert_eq!(rows[0].run_id, None);
-            assert_eq!(rows[0].at, at);
+        for (index, run_id) in ["run-z", "run-a", "run-m"].iter().enumerate() {
+            let request_id = format!("req-{index}");
+            accept(&mut store, run_id, "owner-1", &request_id, 100 + index as i64).unwrap();
         }
 
-        let valid = accept_run(
-            &mut store,
-            accept_request(
-                "run-valid",
-                payload,
-                manifest,
-                &scopes,
-                &submitter,
-                "req-valid",
-                7,
-            ),
-        )
-        .unwrap();
-        assert_eq!(valid.acceptance_seq, 1);
-        assert_eq!(
-            read_as(&mut store, &submitter, "run-valid").unwrap().state,
-            QueueState::Accepted
-        );
-        for row in audit_rows(&store) {
-            assert!(!row.event.contains(submitter.as_str()));
-            assert!(!row.request_id.contains(submitter.as_str()));
-            assert!(
-                row.principal_id
-                    .as_deref()
-                    .map_or(true, |value| !value.contains(submitter.as_str()))
-            );
+        let fixture = stored_fixture("run-z");
+        let claimed = claim_next(&mut store, 1_000).unwrap().unwrap();
+        assert_eq!(claimed.run_id, "run-z");
+        assert_eq!(claimed.owner_id, "owner-1");
+        assert_eq!(claimed.payload, fixture.payload);
+        assert_eq!(claimed.manifest, fixture.manifest);
+        assert_eq!(claimed.versions, fixture.versions);
+        assert_eq!(claimed.exclusions, fixture.exclusions);
+        assert_eq!(claimed.input_snapshot_sha256, SNAPSHOT_SHA);
+        assert_eq!(claimed.accepted_at, 100);
+        assert_eq!(claimed.started_at, 1_000);
+
+        let running = stored(&store, "run-z");
+        assert_eq!(running.state, QueueState::Running);
+        assert_eq!(running.started_at, Some(1_000));
+        assert_eq!(running.finished_at, None);
+        assert_eq!(running.failure, None);
+
+        let started = audit_for_request(&store, "req-0");
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[1].event, "run_started");
+        assert_eq!(started[1].principal_id.as_deref(), Some("owner-1"));
+        assert_eq!(started[1].run_id.as_deref(), Some("run-z"));
+        assert_eq!(started[1].at, 1_000);
+
+        assert!(claim_next(&mut store, 1_001).unwrap().is_none());
+        for sql in [
+            "UPDATE queue_runs SET state = 'accepted', started_at = NULL WHERE run_id = 'run-z'",
+            "UPDATE queue_runs SET started_at = 999 WHERE run_id = 'run-z'",
+        ] {
+            assert!(store.conn.execute(sql, []).is_err(), "{sql}");
         }
-    }
 
-    #[test]
-    fn read_run_authorizes_stored_scopes_and_conceals_not_found() {
-        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        let reviewer = token('b');
-        let other_scope_submitter = token('c');
-        let unrecognized = token('d');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1"), ("assignment-2", "cohort-2")],
-        );
-        provision(
-            &mut store,
-            &reviewer,
-            "reviewer-1",
-            &["reviewer"],
-            &[("assignment-1", "cohort-1")],
-        );
-        provision(
-            &mut store,
-            &other_scope_submitter,
-            "submitter-2",
-            &["run_submitter"],
-            &[("assignment-3", "cohort-3")],
-        );
-        let scopes = vec![
-            scope("assignment-1", "cohort-1"),
-            scope("assignment-2", "cohort-2"),
-        ];
-        accept_run(
-            &mut store,
-            accept_request(
-                "run-1",
-                b"payload",
-                b"manifest",
-                &scopes,
-                &submitter,
-                "req-accept",
-                100,
-            ),
-        )
-        .unwrap();
-
-        let read = read_run(&mut store, &submitter, "run-1", "req-read-submitter", 200).unwrap();
-        assert_eq!(read.run_id, "run-1");
-        assert_eq!(read.state, QueueState::Accepted);
-        assert_eq!(read.manifest.as_slice(), b"manifest".as_slice());
-        assert_eq!(read.scopes, scopes);
-        assert!(audit_for_request(&store, "req-read-submitter").is_empty());
-
-        let reviewer_denied = read_run(
-            &mut store,
-            &reviewer,
-            "run-1",
-            "req-read-reviewer-denied",
-            201,
-        );
-        assert_eq!(reviewer_denied, Err(Error::Denied(Rejection::NotFound)));
-        let audit = audit_for_request(&store, "req-read-reviewer-denied");
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].event, "auth_scope_denied");
-        assert_eq!(audit[0].principal_id.as_deref(), Some("reviewer-1"));
-        assert_eq!(audit[0].run_id.as_deref(), Some("run-1"));
-        assert_eq!(audit[0].at, 201);
-
-        let scope_denied = read_run(
-            &mut store,
-            &other_scope_submitter,
-            "run-1",
-            "req-read-scope-denied",
-            202,
-        );
-        assert_eq!(scope_denied, Err(Error::Denied(Rejection::NotFound)));
-        let audit = audit_for_request(&store, "req-read-scope-denied");
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].event, "auth_scope_denied");
-        assert_eq!(audit[0].principal_id.as_deref(), Some("submitter-2"));
-        assert_eq!(audit[0].run_id.as_deref(), Some("run-1"));
-        assert_eq!(audit[0].at, 202);
-
-        let absent = read_run(
-            &mut store,
-            &submitter,
-            "run-missing",
-            "req-read-absent",
-            203,
-        );
-        assert_eq!(absent, Err(Error::Denied(Rejection::NotFound)));
-        assert!(audit_for_request(&store, "req-read-absent").is_empty());
-
-        let missing_token = read_run(&mut store, "", "run-1", "req-read-missing", 204);
-        assert_eq!(
-            missing_token,
-            Err(Error::Denied(Rejection::Unauthenticated))
-        );
-        let audit = audit_for_request(&store, "req-read-missing");
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].event, "auth_missing");
-        assert_eq!(audit[0].principal_id, None);
-        assert_eq!(audit[0].run_id, None);
-        assert_eq!(audit[0].at, 204);
-
-        let invalid_token = read_run(&mut store, &unrecognized, "run-1", "req-read-invalid", 205);
-        assert_eq!(
-            invalid_token,
-            Err(Error::Denied(Rejection::Unauthenticated))
-        );
-        let audit = audit_for_request(&store, "req-read-invalid");
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].event, "auth_invalid");
-        assert_eq!(audit[0].principal_id, None);
-        assert_eq!(audit[0].run_id, None);
-        assert_eq!(audit[0].at, 205);
-
-        let stored = read_as(&mut store, &submitter, "run-1").unwrap();
-        assert_eq!(stored.state, QueueState::Accepted);
-    }
-
-    #[test]
-    fn acceptance_audit_failure_rolls_back_everything() {
-        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1")],
-        );
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-        let audits_before = audit_rows(&store).len();
-
-        store
+        let tx = store
             .conn
-            .execute_batch(
-                "CREATE TRIGGER queue_test_fail_audit
-                 BEFORE INSERT ON audit
-                 BEGIN
-                     SELECT RAISE(ABORT, 'audit unavailable');
-                 END;",
-            )
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
+        complete(&tx, "run-z", 1_500).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(stored(&store, "run-z").state, QueueState::Completed);
 
-        let result = accept_run(
-            &mut store,
-            accept_request(
-                "run-rollback",
-                b"payload",
-                b"manifest",
-                &scopes,
-                &submitter,
-                "req-rollback",
-                10,
-            ),
-        );
-        assert_eq!(result, Err(Error::Storage));
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_runs"), 0);
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_run_scopes"), 0);
-        assert_eq!(audit_rows(&store).len(), audits_before);
+        let next = claim_next(&mut store, 2_000).unwrap().unwrap();
+        assert_eq!(next.run_id, "run-a");
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        complete(&tx, "run-a", 2_100).unwrap();
+        tx.commit().unwrap();
+        let last = claim_next(&mut store, 3_000).unwrap().unwrap();
+        assert_eq!(last.run_id, "run-m");
+        assert_eq!(stored(&store, "run-a").finished_at, Some(2_100));
+    }
+
+    #[test]
+    fn completion_and_failure_transitions_are_audited_and_atomic() {
+        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
+        accept(&mut store, "run-ok", "owner-1", "req-ok", 100).unwrap();
+        accept(&mut store, "run-bad", "owner-1", "req-bad", 101).unwrap();
+        accept(&mut store, "run-fail", "owner-1", "req-fail", 102).unwrap();
+
         assert_eq!(
-            read_as(&mut store, &submitter, "run-rollback"),
-            Err(Error::Denied(Rejection::NotFound))
-        );
-    }
-
-    #[test]
-    fn scope_insert_failure_rolls_back_run_and_audit() {
-        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1")],
-        );
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-        let audits_before = audit_rows(&store).len();
-
-        store
-            .conn
-            .execute_batch(
-                "CREATE TRIGGER queue_test_fail_scope
-                 BEFORE INSERT ON queue_run_scopes
-                 BEGIN
-                     SELECT RAISE(ABORT, 'scope insertion failed');
-                 END;",
+            commit_context(
+                &store
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap(),
+                "run-missing"
             )
-            .unwrap();
-
-        let result = accept_run(
-            &mut store,
-            accept_request(
-                "run-rollback",
-                b"payload",
-                b"manifest",
-                &scopes,
-                &submitter,
-                "req-rollback",
-                10,
-            ),
+            .unwrap(),
+            None
         );
-        assert_eq!(result, Err(Error::Storage));
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_runs"), 0);
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_run_scopes"), 0);
-        assert_eq!(audit_rows(&store).len(), audits_before);
-        assert!(audit_for_request(&store, "req-rollback").is_empty());
-    }
 
-    #[test]
-    fn denial_audit_failure_returns_storage_instead_of_denial() {
-        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let reviewer = token('b');
-        provision(
-            &mut store,
-            &reviewer,
-            "reviewer-1",
-            &["reviewer"],
-            &[("assignment-1", "cohort-1")],
-        );
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-        let audits_before = audit_rows(&store).len();
-
-        store
-            .conn
-            .execute_batch(
-                "CREATE TRIGGER queue_test_fail_audit
-                 BEFORE INSERT ON audit
-                 BEGIN
-                     SELECT RAISE(ABORT, 'audit unavailable');
-                 END;",
-            )
-            .unwrap();
-
-        let result = accept_run(
-            &mut store,
-            accept_request(
-                "run-denied",
-                b"payload",
-                b"manifest",
-                &scopes,
-                &reviewer,
-                "req-denied",
-                10,
-            ),
-        );
-        assert_eq!(result, Err(Error::Storage));
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_runs"), 0);
-        assert_eq!(audit_rows(&store).len(), audits_before);
-        assert!(audit_for_request(&store, "req-denied").is_empty());
-    }
-
-    #[test]
-    fn recovery_audit_failure_rolls_back_failed_transition() {
-        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
-        let submitter = token('a');
-        provision(
-            &mut store,
-            &submitter,
-            "submitter-1",
-            &["run_submitter"],
-            &[("assignment-1", "cohort-1")],
-        );
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-        accept_run(
-            &mut store,
-            accept_request(
-                "run-1",
-                b"payload",
-                b"manifest",
-                &scopes,
-                &submitter,
-                "req-1",
-                100,
-            ),
-        )
-        .unwrap();
+        let fixture_ok = stored_fixture("run-ok");
         let claimed = claim_next(&mut store, 200).unwrap().unwrap();
-        assert_eq!(claimed.run_id, "run-1");
-        let audits_before = audit_rows(&store).len();
+        assert_eq!(claimed.run_id, "run-ok");
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let context = commit_context(&tx, "run-ok").unwrap().unwrap();
+            assert_eq!(context.state, QueueState::Running);
+            assert_eq!(context.input_snapshot_sha256, SNAPSHOT_SHA);
+            assert_eq!(context.accepted_context, fixture_ok.accepted_context);
+            complete(&tx, "run-ok", 300).unwrap();
+            tx.commit().unwrap();
+        }
+        let completed = stored(&store, "run-ok");
+        assert_eq!(completed.state, QueueState::Completed);
+        assert_eq!(completed.started_at, Some(200));
+        assert_eq!(completed.finished_at, Some(300));
+        assert_eq!(completed.failure, None);
+        let completed_audit = audit_for_request(&store, "req-ok");
+        assert_eq!(completed_audit.len(), 3);
+        assert_eq!(completed_audit[2].event, "run_completed");
+        assert_eq!(completed_audit[2].at, 300);
+        assert_eq!(completed_audit[2].run_id.as_deref(), Some("run-ok"));
 
+        let retry_tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(complete(&retry_tx, "run-ok", 301), Err(Error::Storage));
+        drop(retry_tx);
+        assert_eq!(stored(&store, "run-ok").finished_at, Some(300));
+
+        let claimed = claim_next(&mut store, 400).unwrap().unwrap();
+        assert_eq!(claimed.run_id, "run-bad");
+        let failure = {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let failure = fail_core_output(&tx, "run-bad", 500, Some("payload_invariant_invalid"))
+                .unwrap();
+            tx.commit().unwrap();
+            failure
+        };
+        assert_eq!(failure.code, "core_output_invalid");
+        assert_eq!(failure.stage, "core_output_validation");
+        assert_eq!(failure.cause, "core_output_invariant_failed");
+        assert_eq!(failure.invariant.as_deref(), Some("payload_invariant_invalid"));
+        assert!(!failure.retryable);
+        assert_eq!(failure.at, 500);
+        assert!(!failure.request_id.is_empty());
+        assert_ne!(failure.request_id, "req-bad");
+
+        let failed = stored(&store, "run-bad");
+        assert_eq!(failed.state, QueueState::Failed);
+        assert_eq!(failed.started_at, Some(400));
+        assert_eq!(failed.finished_at, Some(500));
+        assert_eq!(failed.failure, Some(failure.clone()));
+        let failure_audit = audit_for_request(&store, &failure.request_id);
+        assert_eq!(failure_audit.len(), 1);
+        assert_eq!(failure_audit[0].event, "run_failed");
+        assert_eq!(failure_audit[0].run_id.as_deref(), Some("run-bad"));
+        assert_eq!(
+            failure_audit[0].principal_id.as_deref(),
+            Some("owner-1")
+        );
+        assert_eq!(failure_audit[0].at, 500);
+        assert_eq!(
+            failure_audit[0].error_code.as_deref(),
+            Some("core_output_invalid")
+        );
+        assert_eq!(
+            failure_audit[0].stage.as_deref(),
+            Some("core_output_validation")
+        );
+        assert_eq!(
+            failure_audit[0].cause.as_deref(),
+            Some("core_output_invariant_failed")
+        );
+        let response = failure_response(&failure);
+        assert_eq!(response.error.code.0, "core_output_invalid");
+        assert_eq!(response.error.request_id.0, failure.request_id);
+        assert_eq!(response.error.message, "core output invalid");
+
+        let fail_tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(complete(&fail_tx, "run-bad", 501), Err(Error::Storage));
+        drop(fail_tx);
+        let fail_tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(
+            fail_internal(&fail_tx, "run-bad", 502, "execution", "core_execution_failed"),
+            Err(Error::Storage)
+        );
+        drop(fail_tx);
+
+        let claimed = claim_next(&mut store, 600).unwrap().unwrap();
+        assert_eq!(claimed.run_id, "run-fail");
         store
             .conn
             .execute_batch(
@@ -1731,78 +2082,30 @@ mod tests {
                  END;",
             )
             .unwrap();
-
-        let result = recover_on_startup(&mut store, 300);
-        assert_eq!(result, Err(Error::Storage));
-        let snapshot = read_as(&mut store, &submitter, "run-1").unwrap();
-        assert_eq!(snapshot.state, QueueState::Running);
-        assert_eq!(snapshot.started_at, Some(200));
-        assert_eq!(snapshot.finished_at, None);
-        assert_eq!(snapshot.failure, None);
-        assert_eq!(audit_rows(&store).len(), audits_before);
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(
+            fail_internal(&tx, "run-fail", 700, "persistence", "transaction_failed"),
+            Err(Error::Storage)
+        );
+        drop(tx);
+        let still_running = stored(&store, "run-fail");
+        assert_eq!(still_running.state, QueueState::Running);
+        assert_eq!(still_running.failure, None);
+        assert_eq!(still_running.finished_at, None);
     }
 
     #[test]
-    fn restart_reopen_interrupts_running_and_resumes_accepted_in_order() {
+    fn recovery_interrupts_running_and_resumes_accepted_in_order() {
         let temp = TempDb::new("restart");
-        let submitter = token('a');
-        let scopes = vec![scope("assignment-1", "cohort-1")];
-        let payload_z = vec![0x00, b'z', 0xff];
-        let payload_a = vec![0x01, b'a', 0xfe];
-        let payload_m = vec![0x02, b'm', 0xfd];
-        let manifest_z = br#"{"run":"z"}"#.to_vec();
-        let manifest_a = br#"{"run":"a"}"#.to_vec();
-        let manifest_m = br#"{"run":"m"}"#.to_vec();
 
         {
             let mut store = Store::create(&temp.path).unwrap();
-            provision(
-                &mut store,
-                &submitter,
-                "submitter-1",
-                &["run_submitter"],
-                &[("assignment-1", "cohort-1")],
-            );
-            accept_run(
-                &mut store,
-                accept_request(
-                    "run-z",
-                    &payload_z,
-                    &manifest_z,
-                    &scopes,
-                    &submitter,
-                    "req-z",
-                    100,
-                ),
-            )
-            .unwrap();
-            accept_run(
-                &mut store,
-                accept_request(
-                    "run-a",
-                    &payload_a,
-                    &manifest_a,
-                    &scopes,
-                    &submitter,
-                    "req-a",
-                    101,
-                ),
-            )
-            .unwrap();
-            accept_run(
-                &mut store,
-                accept_request(
-                    "run-m",
-                    &payload_m,
-                    &manifest_m,
-                    &scopes,
-                    &submitter,
-                    "req-m",
-                    102,
-                ),
-            )
-            .unwrap();
-
+            accept(&mut store, "run-z", "owner-1", "req-z", 100).unwrap();
+            accept(&mut store, "run-a", "owner-1", "req-a", 101).unwrap();
+            accept(&mut store, "run-m", "owner-1", "req-m", 102).unwrap();
             let claimed = claim_next(&mut store, 1_000).unwrap().unwrap();
             assert_eq!(claimed.run_id, "run-z");
         }
@@ -1817,14 +2120,11 @@ mod tests {
             assert!(!interrupted.failure_request_id.is_empty());
             first_failure_request = interrupted.failure_request_id.clone();
 
-            let failed = read_as(&mut store, &submitter, "run-z").unwrap();
+            let failed = stored(&store, "run-z");
             assert_eq!(failed.state, QueueState::Failed);
             assert_eq!(failed.accepted_at, 100);
             assert_eq!(failed.started_at, Some(1_000));
             assert_eq!(failed.finished_at, Some(2_000));
-            assert_eq!(stored_payload(&store, "run-z"), payload_z);
-            assert_eq!(failed.manifest, manifest_z);
-            assert_eq!(failed.scopes, scopes);
             let failure = failed.failure.unwrap();
             assert_eq!(failure.code, "internal_error");
             assert_eq!(failure.stage, "execution");
@@ -1833,7 +2133,6 @@ mod tests {
             assert!(!failure.retryable);
             assert_eq!(failure.request_id, first_failure_request);
             assert_eq!(failure.at, 2_000);
-            assert_ne!(failure.request_id, "req-z");
 
             let audit = audit_for_request(&store, &first_failure_request);
             assert_eq!(audit.len(), 1);
@@ -1841,24 +2140,17 @@ mod tests {
             assert_eq!(audit[0].principal_id, None);
             assert_eq!(audit[0].run_id.as_deref(), Some("run-z"));
             assert_eq!(audit[0].at, 2_000);
-            assert_eq!(audit[0].error_code.as_deref(), Some(failure.code.as_str()));
-            assert_eq!(audit[0].stage.as_deref(), Some(failure.stage.as_str()));
-            assert_eq!(audit[0].cause.as_deref(), Some(failure.cause.as_str()));
-
             assert_eq!(
-                read_as(&mut store, &submitter, "run-a").unwrap().state,
-                QueueState::Accepted
+                audit[0].error_code.as_deref(),
+                Some("internal_error")
             );
-            assert_eq!(
-                read_as(&mut store, &submitter, "run-m").unwrap().state,
-                QueueState::Accepted
-            );
+            assert_eq!(audit[0].stage.as_deref(), Some("execution"));
+            assert_eq!(audit[0].cause.as_deref(), Some("worker_interrupted"));
 
+            assert_eq!(stored(&store, "run-a").state, QueueState::Accepted);
+            assert_eq!(stored(&store, "run-m").state, QueueState::Accepted);
             let next = claim_next(&mut store, 3_000).unwrap().unwrap();
             assert_eq!(next.run_id, "run-a");
-            assert_eq!(next.payload, payload_a);
-            assert_eq!(next.manifest, manifest_a);
-            assert_eq!(next.scopes, scopes);
         }
 
         {
@@ -1870,35 +2162,407 @@ mod tests {
                 report.interrupted[0].failure_request_id,
                 first_failure_request
             );
-
-            let failed = read_as(&mut store, &submitter, "run-a").unwrap();
+            let failed = stored(&store, "run-a");
             assert_eq!(failed.state, QueueState::Failed);
-            let failure = failed.failure.unwrap();
-            assert_eq!(failure.request_id, report.interrupted[0].failure_request_id);
-            assert_eq!(failure.at, 4_000);
-            let audit = audit_for_request(&store, &failure.request_id);
-            assert_eq!(audit.len(), 1);
-            assert_eq!(audit[0].event, "run_interrupted");
-            assert_eq!(audit[0].principal_id, None);
-            assert_eq!(audit[0].run_id.as_deref(), Some("run-a"));
-            assert_eq!(audit[0].at, 4_000);
-            assert_eq!(audit[0].error_code.as_deref(), Some(failure.code.as_str()));
-            assert_eq!(audit[0].stage.as_deref(), Some(failure.stage.as_str()));
-            assert_eq!(audit[0].cause.as_deref(), Some(failure.cause.as_str()));
-
             assert_eq!(
-                read_as(&mut store, &submitter, "run-m").unwrap().state,
-                QueueState::Accepted
+                failed.failure.unwrap().request_id,
+                report.interrupted[0].failure_request_id
             );
-
-            let second_recovery = recover_on_startup(&mut store, 5_000).unwrap();
-            assert!(second_recovery.interrupted.is_empty());
-
+            assert_eq!(stored(&store, "run-m").state, QueueState::Accepted);
+            assert!(recover_on_startup(&mut store, 5_000).unwrap().interrupted.is_empty());
             let next = claim_next(&mut store, 6_000).unwrap().unwrap();
             assert_eq!(next.run_id, "run-m");
-            assert_eq!(next.payload, payload_m);
-            assert_eq!(next.manifest, manifest_m);
-            assert_eq!(next.scopes, scopes);
         }
+    }
+
+    #[test]
+    fn guard_authorizes_owner_and_admin_and_conceals_denials_with_audit() {
+        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
+        let (owner_id, owner_token) = provision(&mut store, "owner-1", Role::Member);
+        let (other_id, other_token) = provision(&mut store, "other-1", Role::Member);
+        let (admin_id, admin_token) = provision(&mut store, "admin-1", Role::Admin);
+        accept(&mut store, "run-1", &owner_id, "req-accept", 100).unwrap();
+
+        let guard_read = |store: &mut Store,
+                          token: &str,
+                          run_id: &str,
+                          ready: bool,
+                          request_id: &str| {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let result = guard_audited(&tx, token, run_id, ready, request_id, 200);
+            match result {
+                Ok(user) => {
+                    tx.commit().unwrap();
+                    Ok(user)
+                }
+                Err(error) => {
+                    if matches!(&error, Error::Denied(_)) {
+                        tx.commit().unwrap();
+                    }
+                    Err(error)
+                }
+            }
+        };
+
+        assert_eq!(
+            guard_read(&mut store, &owner_token, "run-1", false, "req-owner")
+                .unwrap()
+                .user_id,
+            owner_id
+        );
+        assert!(audit_for_request(&store, "req-owner").is_empty());
+        assert_eq!(
+            guard_read(&mut store, &admin_token, "run-1", false, "req-admin")
+                .unwrap()
+                .user_id,
+            admin_id
+        );
+
+        assert_eq!(
+            guard_read(&mut store, &other_token, "run-1", false, "req-other"),
+            Err(Error::Denied(Rejection::NotFound))
+        );
+        let denial = audit_for_request(&store, "req-other");
+        assert_eq!(denial.len(), 1);
+        assert_eq!(denial[0].event, "ownership_denied");
+        assert_eq!(denial[0].principal_id.as_deref(), Some(other_id.as_str()));
+        assert_eq!(denial[0].run_id.as_deref(), Some("run-1"));
+        assert_eq!(denial[0].at, 200);
+
+        assert_eq!(
+            guard_read(&mut store, &owner_token, "run-missing", false, "req-absent"),
+            Err(Error::Denied(Rejection::NotFound))
+        );
+        assert!(audit_for_request(&store, "req-absent").is_empty());
+
+        assert_eq!(
+            guard_read(&mut store, "", "run-1", false, "req-missing-token"),
+            Err(Error::Denied(Rejection::Unauthenticated))
+        );
+        let auth_audit = audit_for_request(&store, "req-missing-token");
+        assert_eq!(auth_audit.len(), 1);
+        assert_eq!(auth_audit[0].event, "auth_missing");
+        assert_eq!(auth_audit[0].principal_id, None);
+
+        let invalid_token = "f".repeat(64);
+        assert_eq!(
+            guard_read(
+                &mut store,
+                &invalid_token,
+                "run-1",
+                false,
+                "req-invalid-token"
+            ),
+            Err(Error::Denied(Rejection::Unauthenticated))
+        );
+        let invalid_audit = audit_for_request(&store, "req-invalid-token");
+        assert_eq!(invalid_audit.len(), 1);
+        assert_eq!(invalid_audit[0].event, "auth_invalid");
+        assert_eq!(invalid_audit[0].principal_id, None);
+
+        let oversized = "x".repeat(crate::runs::MAX_DETECTION_ID_BYTES + 1);
+        assert_eq!(
+            guard_read(&mut store, &owner_token, &oversized, false, "req-oversized"),
+            Err(Error::Denied(Rejection::ValidationFailed))
+        );
+        assert!(audit_for_request(&store, "req-oversized").is_empty());
+        assert_eq!(
+            guard_read(&mut store, "", &oversized, false, "req-oversized-auth"),
+            Err(Error::Denied(Rejection::Unauthenticated))
+        );
+        let oversized_auth = audit_for_request(&store, "req-oversized-auth");
+        assert_eq!(oversized_auth.len(), 1);
+        assert_eq!(oversized_auth[0].event, "auth_missing");
+        let max_run_id = "y".repeat(crate::runs::MAX_DETECTION_ID_BYTES);
+        assert_eq!(
+            guard_read(&mut store, &owner_token, &max_run_id, false, "req-max-id"),
+            Err(Error::Denied(Rejection::NotFound))
+        );
+        assert!(audit_for_request(&store, "req-max-id").is_empty());
+
+        assert_eq!(
+            guard_read(&mut store, &owner_token, "run-1", true, "req-not-ready"),
+            Err(Error::Denied(Rejection::RunNotReady))
+        );
+        assert!(audit_for_request(&store, "req-not-ready").is_empty());
+        let claimed = claim_next(&mut store, 300).unwrap().unwrap();
+        assert_eq!(claimed.run_id, "run-1");
+        assert_eq!(
+            guard_read(&mut store, &owner_token, "run-1", true, "req-running-not-ready"),
+            Err(Error::Denied(Rejection::RunNotReady))
+        );
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            complete(&tx, "run-1", 400).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            guard_read(&mut store, &other_token, "run-1", true, "req-ready-other"),
+            Err(Error::Denied(Rejection::NotFound))
+        );
+        assert!(guard_read(&mut store, &owner_token, "run-1", true, "req-ready-owner").is_ok());
+        assert!(guard_read(&mut store, &admin_token, "run-1", true, "req-ready-admin").is_ok());
+
+        let (orphan_owner_id, orphan_owner_token) =
+            provision(&mut store, "orphan-owner", Role::Member);
+        accept(&mut store, "run-orphan", &orphan_owner_id, "req-orphan", 500).unwrap();
+        store
+            .delete_user(Actor::Local, &orphan_owner_id, "test-delete")
+            .unwrap();
+        assert_eq!(
+            guard_read(
+                &mut store,
+                &orphan_owner_token,
+                "run-orphan",
+                false,
+                "req-orphan-token"
+            ),
+            Err(Error::Denied(Rejection::Unauthenticated))
+        );
+        assert_eq!(audit_for_request(&store, "req-orphan-token").len(), 1);
+        assert!(guard_read(&mut store, &admin_token, "run-orphan", false, "req-orphan-admin").is_ok());
+        assert_eq!(
+            guard_read(&mut store, &other_token, "run-orphan", false, "req-orphan-other"),
+            Err(Error::Denied(Rejection::NotFound))
+        );
+        assert_eq!(
+            audit_for_request(&store, "req-orphan-other")[0].event,
+            "ownership_denied"
+        );
+
+        let (reused_id, reused_token) = provision(&mut store, "orphan-owner", Role::Member);
+        assert_ne!(reused_id, orphan_owner_id);
+        assert_eq!(
+            guard_read(&mut store, &reused_token, "run-orphan", false, "req-orphan-reused"),
+            Err(Error::Denied(Rejection::NotFound))
+        );
+
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let actor = authenticate_audited(&tx, &owner_token, "req-split", 900).unwrap();
+        assert_eq!(actor.user_id, owner_id);
+        authorize_run_audited(&tx, &actor, "run-1", true, "req-split", 900).unwrap();
+        tx.commit().unwrap();
+
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let other_actor = authenticate_audited(&tx, &other_token, "req-split-other", 901).unwrap();
+        assert_eq!(
+            authorize_run_audited(&tx, &other_actor, "run-1", true, "req-split-other", 901),
+            Err(Error::Denied(Rejection::NotFound))
+        );
+        tx.commit().unwrap();
+        let split_denial = audit_for_request(&store, "req-split-other");
+        assert_eq!(split_denial.len(), 1);
+        assert_eq!(split_denial[0].event, "ownership_denied");
+        assert_eq!(split_denial[0].principal_id.as_deref(), Some(other_id.as_str()));
+
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(
+            authenticate_audited(&tx, "", "req-split-missing", 902),
+            Err(Error::Denied(Rejection::Unauthenticated))
+        );
+        tx.commit().unwrap();
+        let split_auth = audit_for_request(&store, "req-split-missing");
+        assert_eq!(split_auth.len(), 1);
+        assert_eq!(split_auth[0].event, "auth_missing");
+    }
+
+    #[test]
+    fn audit_failure_rolls_back_acceptance_and_returns_storage_on_denial() {
+        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
+        let (owner_id, _owner_token) = provision(&mut store, "owner-1", Role::Member);
+        let (_other_id, other_token) = provision(&mut store, "other-1", Role::Member);
+        accept(&mut store, "run-1", &owner_id, "req-accept", 100).unwrap();
+        let audits_before = audit_rows(&store).len();
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER queue_test_fail_audit
+                 BEFORE INSERT ON audit
+                 BEGIN
+                     SELECT RAISE(ABORT, 'audit unavailable');
+                 END;",
+            )
+            .unwrap();
+
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let denied = guard_audited(&tx, &other_token, "run-1", false, "req-denied", 110);
+        assert_eq!(denied, Err(Error::Storage));
+        drop(tx);
+        assert_eq!(audit_rows(&store).len(), audits_before);
+
+        let rollout_fixture = stored_fixture("run-rollback");
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let result = accept_in_tx(
+            &tx,
+            &accept_request(
+                &rollout_fixture,
+                "run-rollback",
+                "owner-1",
+                "req-rollback",
+                120,
+            ),
+        );
+        assert_eq!(result, Err(Error::Storage));
+        drop(tx);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM queue_runs"), 1);
+        assert!(load_run(&store.conn, "run-rollback").unwrap().is_none());
+        assert_eq!(audit_rows(&store).len(), audits_before);
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER queue_test_fail_audit;")
+            .unwrap();
+    }
+
+    #[test]
+    fn persisted_corrupt_before_claim_fails_terminally_and_queue_proceeds() {
+        let mut store = Store::create(std::path::Path::new(":memory:")).unwrap();
+        let corrupt_runs = [
+            ("run-bad-payload", "payload"),
+            ("run-bad-context", "accepted_context"),
+            ("run-bad-manifest", "manifest"),
+            ("run-bad-versions", "versions"),
+            ("run-bad-exclusions", "exclusions"),
+            ("run-bad-id-mismatch", "payload_other"),
+        ];
+        for (index, (run_id, _)) in corrupt_runs.iter().enumerate() {
+            accept(
+                &mut store,
+                run_id,
+                "owner-1",
+                &format!("req-accept-{index}"),
+                100 + index as i64,
+            )
+            .unwrap();
+        }
+        accept(&mut store, "run-good", "owner-1", "req-good", 200).unwrap();
+
+        // Model corrupt persisted bytes discovered before any worker result
+        // exists. Dropping the immutability trigger allows the test to
+        // reproduce a damaged database record directly.
+        store
+            .conn
+            .execute_batch("DROP TRIGGER queue_runs_preserve_immutable")
+            .unwrap();
+        let bad = b"{not valid json".to_vec();
+        let other_payload = stored_fixture("run-other").payload;
+        for (run_id, kind) in corrupt_runs {
+            let (column, bytes): (&str, &[u8]) = match kind {
+                "payload" => ("payload", bad.as_slice()),
+                "accepted_context" => ("accepted_context", bad.as_slice()),
+                "manifest" => ("manifest", bad.as_slice()),
+                "versions" => ("versions", bad.as_slice()),
+                "exclusions" => ("exclusions", bad.as_slice()),
+                "payload_other" => ("payload", other_payload.as_slice()),
+                _ => unreachable!(),
+            };
+            let sql = format!("UPDATE queue_runs SET {column} = ?1 WHERE run_id = ?2");
+            let changed = store.conn.execute(&sql, params![bytes, run_id]).unwrap();
+            assert_eq!(changed, 1, "{run_id}");
+        }
+
+        // The first claim fails every corrupt accepted job terminally in
+        // acceptance order and returns the next valid job in the same call,
+        // without needing any prepared handoff.
+        let claimed = claim_next(&mut store, 1_000).unwrap().unwrap();
+        assert_eq!(claimed.run_id, "run-good");
+        assert_eq!(claimed.started_at, 1_000);
+        assert_eq!(stored(&store, "run-good").state, QueueState::Running);
+        assert_eq!(audit_for_request(&store, "req-good")[1].event, "run_started");
+
+        let mut failure_request_ids = std::collections::BTreeSet::new();
+        for (run_id, _) in corrupt_runs {
+            let failed = stored(&store, run_id);
+            assert_eq!(failed.state, QueueState::Failed, "{run_id}");
+            assert_eq!(failed.started_at, None, "{run_id}");
+            assert_eq!(failed.finished_at, Some(1_000), "{run_id}");
+            let failure = failed.failure.expect("persisted corrupt failure");
+            assert_eq!(failure.code, "internal_error");
+            assert_eq!(failure.stage, "persistence");
+            assert_eq!(failure.cause, "storage_corrupt");
+            assert_eq!(failure.invariant, None);
+            assert!(!failure.retryable);
+            assert_eq!(failure.at, 1_000);
+            assert!(!failure.request_id.is_empty());
+            assert!(failure_request_ids.insert(failure.request_id.clone()));
+            let response = failure_response(&failure);
+            assert_eq!(response.error.code.0, "internal_error");
+            assert_eq!(response.error.message, "internal error");
+            assert_eq!(response.error.request_id.0, failure.request_id);
+
+            let audit = audit_for_request(&store, &failure.request_id);
+            assert_eq!(audit.len(), 1, "{run_id}");
+            assert_eq!(audit[0].event, "run_failed");
+            assert_eq!(audit[0].principal_id.as_deref(), Some("owner-1"));
+            assert_eq!(audit[0].run_id.as_deref(), Some(run_id));
+            assert_eq!(audit[0].at, 1_000);
+            assert_eq!(audit[0].error_code.as_deref(), Some("internal_error"));
+            assert_eq!(audit[0].stage.as_deref(), Some("persistence"));
+            assert_eq!(audit[0].cause.as_deref(), Some("storage_corrupt"));
+        }
+        assert_eq!(failure_request_ids.len(), corrupt_runs.len());
+
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            complete(&tx, "run-good", 1_100).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(claim_next(&mut store, 1_200).unwrap().is_none());
+
+        // A corrupt job that is the only accepted work is failed terminally
+        // and claim_next returns None with no prepared handoff.
+        accept(&mut store, "run-alone", "owner-1", "req-alone", 2_000).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE queue_runs SET payload = ?1 WHERE run_id = 'run-alone'",
+                params![b"{bad".as_slice()],
+            )
+            .unwrap();
+        assert!(claim_next(&mut store, 2_100).unwrap().is_none());
+        let alone = stored(&store, "run-alone");
+        assert_eq!(alone.state, QueueState::Failed);
+        assert_eq!(alone.started_at, None);
+        assert_eq!(alone.finished_at, Some(2_100));
+        let alone_failure = alone.failure.unwrap();
+        assert_eq!(alone_failure.code, "internal_error");
+        assert_eq!(alone_failure.stage, "persistence");
+        assert_eq!(alone_failure.cause, "storage_corrupt");
+        assert_eq!(
+            audit_for_request(&store, &alone_failure.request_id)[0].event,
+            "run_failed"
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM queue_runs WHERE state = 'accepted'"
+            ),
+            0
+        );
     }
 }

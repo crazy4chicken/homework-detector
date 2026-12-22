@@ -9,6 +9,9 @@ mod reviews;
 mod risk;
 mod versions;
 
+pub mod accounts;
+
+pub use accounts::*;
 pub use coverage::*;
 pub use enums::*;
 pub use errors::*;

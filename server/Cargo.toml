@@ -17,11 +17,14 @@ name = "export-openapi"
 path = "src/bin/export-openapi.rs"
 
 [dependencies]
+argon2 = "0.5"
 axum = "0.8"
+base64 = "0.22"
+getrandom = "0.3"
+homework-core = { path = "../core" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
-tower-http = { version = "0.6", features = ["fs"] }
 utoipa = "5"

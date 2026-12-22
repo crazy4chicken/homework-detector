@@ -48,37 +48,15 @@ impl ToSchema for ScalarMap {
     }
 }
 
-/// 比较范围。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ComparisonScope {
-    /// 参与比较的队列标识符列表。
-    #[schema(min_items = 1)]
-    pub cohort_ids: Vec<Id>,
-    /// 是否声明已获跨队列比较授权；服务端仍以可信记录为准。
-    pub cross_cohort_authorized: bool,
-}
-
-/// 共享来源注册表范围。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RegistryScope {
-    /// 适用的作业标识符列表。
-    #[schema(min_items = 1)]
-    pub assignment_ids: Vec<Id>,
-    /// 适用的队列标识符列表。
-    #[schema(min_items = 1)]
-    pub cohort_ids: Vec<Id>,
-}
-
 /// 提交文件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionFile {
-    /// 文件标识符。
+    /// 文件标识符；检测请求中按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应保留完整输出值。
     pub file_id: Id,
     /// 文件相对路径。
     pub path: SafePath,
+    /// 声明的文件媒体类型。
     #[schema(inline)]
     pub media_type: MediaType,
     /// base64 编码的原始文件字节。
@@ -92,9 +70,9 @@ pub struct SubmissionFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionInput {
-    /// 提交标识符。
+    /// 提交标识符；检测请求中按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`。
     pub submission_id: Id,
-    /// 不透明的作者分组键，仅用于分组、划分与审计。
+    /// 不透明的作者分组键，仅用于分组与审计，绝不作为模型特征；检测请求中按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`。
     #[serde(
         default,
         deserialize_with = "deserialize_optional_non_null",
@@ -111,9 +89,9 @@ pub struct SubmissionInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateIndexSpec {
-    /// 索引配置版本。
+    /// 索引配置版本；检测请求中按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应保留完整输出值。
     pub version: Id,
-    /// 索引参数映射。
+    /// 记录的索引参数。
     pub parameters: ScalarMap,
 }
 
@@ -121,13 +99,14 @@ pub struct CandidateIndexSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CandidatePolicy {
+    /// 候选检索信号列表；至少两项且唯一。
     #[schema(inline, min_items = 2)]
     pub signals: Vec<CandidateSignal>,
     /// 候选对预算上限；null 表示不设上限。
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub budget_pair_ceiling: Option<u64>,
-    /// 阻断策略版本。
+    /// 阻断策略版本；检测请求中按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应保留完整输出值。
     pub blocking_policy_version: Id,
     /// 近似索引配置；null 表示不使用近似索引。
     #[serde(deserialize_with = "deserialize_required_nullable")]
@@ -135,54 +114,35 @@ pub struct CandidatePolicy {
     pub approximate_index: Option<CandidateIndexSpec>,
 }
 
-/// 共享来源条目。
+/// 批次内局部共享来源条目；仅限声明它的运行，不跨运行共享。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSource {
-    /// 共享来源注册表标识符。
+    /// 批次内共享来源的注册表标识符；检测请求中按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应保留完整输出值。
     pub registry_id: Id,
+    /// 调用方提供的来源类别。
     #[schema(inline)]
     pub provenance: SharedSourceProvenance,
-    /// 共享来源适用范围。
-    pub scope: RegistryScope,
     /// 共享来源文件列表。
     #[schema(min_items = 1)]
     pub files: Vec<SubmissionFile>,
 }
 
-/// 允许的协作分组。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PermittedCollaboration {
-    /// 协作分组标识符。
-    pub group_id: Id,
-    /// 属于该协作分组的提交标识符列表。
-    #[schema(min_items = 2)]
-    pub submission_ids: Vec<Id>,
-}
-
 /// 运行清单。
+///
+/// 一个运行即一个比较批次，不包含队列、作业、跨队列或协作审批字段。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunManifest {
-    /// 清单 schema 版本。
-    pub schema_version: Id,
-    /// 策略版本。
-    pub policy_version: Id,
-    /// 运行标识符。
+    /// 不透明的批次/运行标识符；检测请求中按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`。
     pub run_id: Id,
-    /// 所属队列标识符。
-    pub cohort_id: Id,
-    /// 所属作业标识符。
-    pub assignment_id: Id,
-    /// 比较范围。
-    pub scope: ComparisonScope,
     /// 运行模式。
     pub mode: Mode,
     /// 候选策略；candidate 模式为对象，exhaustive 模式为 null。
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub candidate_policy: Option<CandidatePolicy>,
+    /// 声明的语言标签列表。
     #[serde(
         default,
         deserialize_with = "deserialize_optional_non_null",
@@ -190,7 +150,7 @@ pub struct RunManifest {
     )]
     #[schema(inline, nullable = false)]
     pub languages: Option<Vec<NonEmptyString>>,
-    /// 声明的共享来源条目列表。
+    /// 调用方提供的批次内参考/模板内容列表。
     #[serde(
         default,
         deserialize_with = "deserialize_optional_non_null",
@@ -198,27 +158,18 @@ pub struct RunManifest {
     )]
     #[schema(nullable = false)]
     pub shared_sources: Option<Vec<SharedSource>>,
-    /// 声明的允许协作分组列表。
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(nullable = false)]
-    pub permitted_collaboration: Option<Vec<PermittedCollaboration>>,
 }
 
 /// 共享来源汇总。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSourceSummary {
-    /// 共享来源注册表标识符。
+    /// 批次内共享来源的注册表标识符；响应保留完整输出值，不截断或改写。
     pub registry_id: Id,
+    /// 调用方提供的来源类别。
     #[schema(inline)]
     pub provenance: SharedSourceProvenance,
-    /// 共享来源适用范围。
-    pub scope: RegistryScope,
-    /// 共享来源文件数量。
+    /// 共享来源文件数量，仅汇总，不含文件或内容字节。
     #[schema(minimum = 1)]
     pub file_count: u64,
 }
@@ -227,24 +178,19 @@ pub struct SharedSourceSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSummary {
-    /// 清单 schema 版本。
+    /// 服务端可信部署的清单 schema 版本。
     pub schema_version: Id,
-    /// 策略版本。
+    /// 服务端可信部署的策略版本。
     pub policy_version: Id,
-    /// 运行标识符。
+    /// 运行标识符；响应保留完整输出值，不截断或改写。
     pub run_id: Id,
-    /// 所属队列标识符。
-    pub cohort_id: Id,
-    /// 所属作业标识符。
-    pub assignment_id: Id,
-    /// 比较范围。
-    pub scope: ComparisonScope,
     /// 运行模式。
     pub mode: Mode,
     /// 候选策略；candidate 模式为对象，exhaustive 模式为 null。
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub candidate_policy: Option<CandidatePolicy>,
+    /// 声明的语言标签列表。
     #[serde(
         default,
         deserialize_with = "deserialize_optional_non_null",
@@ -252,7 +198,7 @@ pub struct ManifestSummary {
     )]
     #[schema(inline, nullable = false)]
     pub languages: Option<Vec<NonEmptyString>>,
-    /// 共享来源汇总列表。
+    /// 参考/模板摘要列表。
     #[serde(
         default,
         deserialize_with = "deserialize_optional_non_null",
@@ -260,14 +206,6 @@ pub struct ManifestSummary {
     )]
     #[schema(nullable = false)]
     pub shared_sources: Option<Vec<SharedSourceSummary>>,
-    /// 允许协作分组列表。
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(nullable = false)]
-    pub permitted_collaboration: Option<Vec<PermittedCollaboration>>,
 }
 
 /// 创建运行请求。
@@ -285,7 +223,7 @@ pub struct RunCreateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunAccepted {
-    /// 运行标识符。
+    /// 运行标识符；响应保留完整输出值，不截断或改写。
     pub run_id: Id,
     #[schema(inline)]
     pub status: RunAcceptedStatus,
@@ -295,17 +233,20 @@ pub struct RunAccepted {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExclusionEntry {
-    /// 提交标识符。
-    pub submission_id: Id,
-    /// 被排除的文件标识符；整个提交被排除时为 null。
+    /// 被排除条目的所属类型。
+    #[schema(inline)]
+    pub owner_kind: ExclusionOwnerKind,
+    /// 提交标识符或批次内共享来源注册表标识符；响应保留完整输出值，不截断或改写。
+    pub owner_id: Id,
+    /// 被排除的文件标识符；整个所属对象被排除时为 null。
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub file_id: Option<Id>,
-    /// 被排除的文件路径；整个提交被排除时为 null。
+    /// 被排除的文件路径；整个所属对象被排除时为 null。
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub path: Option<SafePath>,
-    /// 排除原因。
+    /// 排除类别。
     pub reason: ExclusionReason,
     /// 机器可读细节代码。
     pub code: Code,

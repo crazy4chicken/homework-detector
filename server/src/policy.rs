@@ -1,12 +1,9 @@
 //! Service-independent rejection precedence, status/code mapping, and pinned
-//! request/run limit accounting for the future scoped server operations.
+//! request/run limit accounting for the server operations.
 //!
 //! This module owns no database, HTTP, or authentication state. Its stage
-//! order, error codes/statuses, and limits mirror the pre-promotion
-//! protocol-delta rules in `server/server.spec.md` (REQ-063) without changing
-//! the current scaffold or adding any wire schema.
-
-use crate::dto::{Id, RegistryScope};
+//! order, error codes/statuses, and limits mirror the `0.2.0` rules in
+//! `server/server.spec.md` without adding any wire schema.
 
 /// Maximum HTTP request body size: 64 MiB.
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -31,13 +28,13 @@ pub enum Rejection {
     Unauthenticated,
     InsufficientRole,
     MalformedRequest,
-    InvalidCursor,
     NotFound,
-    ScopeDenied,
     RunNotReady,
     RunLimitsExceeded,
     ValidationFailed,
     DefinitionVersionMismatch,
+    UsernameTaken,
+    LastAdmin,
     DuplicateRunId,
     QueueSaturated,
 }
@@ -50,13 +47,13 @@ impl Rejection {
             Self::Unauthenticated => "unauthenticated",
             Self::InsufficientRole => "insufficient_role",
             Self::MalformedRequest => "malformed_request",
-            Self::InvalidCursor => "invalid_cursor",
             Self::NotFound => "not_found",
-            Self::ScopeDenied => "scope_denied",
             Self::RunNotReady => "run_not_ready",
             Self::RunLimitsExceeded => "run_limits_exceeded",
             Self::ValidationFailed => "validation_failed",
             Self::DefinitionVersionMismatch => "definition_version_mismatch",
+            Self::UsernameTaken => "username_taken",
+            Self::LastAdmin => "last_admin",
             Self::DuplicateRunId => "duplicate_run_id",
             Self::QueueSaturated => "queue_saturated",
         }
@@ -65,11 +62,14 @@ impl Rejection {
     /// Exact HTTP status code paired with [`Rejection::code`].
     pub const fn status(self) -> u16 {
         match self {
-            Self::MalformedRequest | Self::InvalidCursor => 400,
+            Self::MalformedRequest => 400,
             Self::Unauthenticated => 401,
-            Self::InsufficientRole | Self::ScopeDenied => 403,
+            Self::InsufficientRole => 403,
             Self::NotFound => 404,
-            Self::RunNotReady | Self::DuplicateRunId => 409,
+            Self::RunNotReady
+            | Self::UsernameTaken
+            | Self::LastAdmin
+            | Self::DuplicateRunId => 409,
             Self::RequestTooLarge => 413,
             Self::RunLimitsExceeded | Self::ValidationFailed | Self::DefinitionVersionMismatch => {
                 422
@@ -81,25 +81,25 @@ impl Rejection {
     /// Precedence rank; lower values win simultaneous failures.
     ///
     /// The gaps follow the spec stage order:
-    /// 0 body cap; 10–11 authentication/role; 20–21 syntax/cursor;
-    /// 30–31 concealed resource/scope; 40 readiness; 50–52 business
-    /// validation (limits, then validation, then definition version);
-    /// 60–61 duplicate then capacity.
+    /// 0 body cap; 10–11 authentication/role; 20 syntax;
+    /// 30 concealed resource; 40 readiness; 50–52 business validation
+    /// (limits, then validation, then definition version); 60–63 conflicts
+    /// (username, last-admin, duplicate run) then capacity.
     pub const fn priority(self) -> u8 {
         match self {
             Self::RequestTooLarge => 0,
             Self::Unauthenticated => 10,
             Self::InsufficientRole => 11,
             Self::MalformedRequest => 20,
-            Self::InvalidCursor => 21,
             Self::NotFound => 30,
-            Self::ScopeDenied => 31,
             Self::RunNotReady => 40,
             Self::RunLimitsExceeded => 50,
             Self::ValidationFailed => 51,
             Self::DefinitionVersionMismatch => 52,
-            Self::DuplicateRunId => 60,
-            Self::QueueSaturated => 61,
+            Self::UsernameTaken => 60,
+            Self::LastAdmin => 61,
+            Self::DuplicateRunId => 62,
+            Self::QueueSaturated => 63,
         }
     }
 }
@@ -280,12 +280,10 @@ impl RunLimitAccount {
         MAX_TOTAL_DECODED_BYTES - self.total_decoded_bytes
     }
 
-    /// Account one shared-source entry's declared files before any semantic
-    /// eligibility filtering. Every decodable shared-source file contributes
-    /// to the aggregate and overflow limits, including entries outside the
-    /// run's assignment/cohort scope; use [`shared_source_in_scope`] separately
-    /// to decide eligibility. Files are streamed in declaration order with the
-    /// same per-file isolation rules as submission files.
+    /// Account one shared-source entry's declared files. Every decodable
+    /// shared-source file contributes to the aggregate and overflow limits.
+    /// Files are streamed in declaration order with the same per-file
+    /// isolation rules as submission files.
     pub fn account_shared_source<'a>(
         &mut self,
         files: impl IntoIterator<Item = &'a str>,
@@ -296,24 +294,6 @@ impl RunLimitAccount {
         }
         Ok(())
     }
-}
-
-/// True when a declared shared-source registry scope applies to the run.
-///
-/// The entry is scoped to the run when its assignment list includes the run
-/// assignment and its cohort list intersects the run's authorized cohorts.
-/// This is an eligibility predicate only: decoded-byte limit accounting counts
-/// all decodable shared-source files before eligibility is applied.
-pub fn shared_source_in_scope(
-    scope: &RegistryScope,
-    run_assignment_id: &Id,
-    authorized_cohort_ids: &[Id],
-) -> bool {
-    scope.assignment_ids.contains(run_assignment_id)
-        && scope
-            .cohort_ids
-            .iter()
-            .any(|cohort_id| authorized_cohort_ids.contains(cohort_id))
 }
 
 /// Return the decoded byte length when canonical standard base64 is valid.
@@ -380,20 +360,16 @@ mod tests {
         Rejection::Unauthenticated,
         Rejection::InsufficientRole,
         Rejection::MalformedRequest,
-        Rejection::InvalidCursor,
         Rejection::NotFound,
-        Rejection::ScopeDenied,
         Rejection::RunNotReady,
         Rejection::RunLimitsExceeded,
         Rejection::ValidationFailed,
         Rejection::DefinitionVersionMismatch,
+        Rejection::UsernameTaken,
+        Rejection::LastAdmin,
         Rejection::DuplicateRunId,
         Rejection::QueueSaturated,
     ];
-
-    fn id(value: &str) -> Id {
-        Id(value.to_owned())
-    }
 
     /// Canonical standard base64 for `decoded_len` zero bytes.
     fn zero_base64(decoded_len: usize) -> String {
@@ -424,9 +400,7 @@ mod tests {
             (Rejection::Unauthenticated, "unauthenticated", 401),
             (Rejection::InsufficientRole, "insufficient_role", 403),
             (Rejection::MalformedRequest, "malformed_request", 400),
-            (Rejection::InvalidCursor, "invalid_cursor", 400),
             (Rejection::NotFound, "not_found", 404),
-            (Rejection::ScopeDenied, "scope_denied", 403),
             (Rejection::RunNotReady, "run_not_ready", 409),
             (Rejection::RunLimitsExceeded, "run_limits_exceeded", 422),
             (Rejection::ValidationFailed, "validation_failed", 422),
@@ -435,6 +409,8 @@ mod tests {
                 "definition_version_mismatch",
                 422,
             ),
+            (Rejection::UsernameTaken, "username_taken", 409),
+            (Rejection::LastAdmin, "last_admin", 409),
             (Rejection::DuplicateRunId, "duplicate_run_id", 409),
             (Rejection::QueueSaturated, "queue_saturated", 429),
         ];
@@ -496,25 +472,16 @@ mod tests {
             resolve([Rejection::MalformedRequest, Rejection::InsufficientRole]),
             Some(Rejection::InsufficientRole)
         );
-        // Stage 3 syntax, then cursor binding.
+        // Stage 3 syntax after authentication/role, before concealed lookups.
         assert_eq!(
-            resolve([Rejection::InvalidCursor, Rejection::MalformedRequest]),
+            resolve([Rejection::NotFound, Rejection::MalformedRequest]),
             Some(Rejection::MalformedRequest)
         );
-        assert_eq!(
-            resolve([Rejection::NotFound, Rejection::InvalidCursor]),
-            Some(Rejection::InvalidCursor)
-        );
-        // Stage 4 concealed resource then scope denial.
+        // Stage 4 concealed resource, then stage 5 readiness.
         assert_eq!(
             resolve([Rejection::RunNotReady, Rejection::NotFound]),
             Some(Rejection::NotFound)
         );
-        assert_eq!(
-            resolve([Rejection::RunLimitsExceeded, Rejection::ScopeDenied]),
-            Some(Rejection::ScopeDenied)
-        );
-        // Stage 5 readiness.
         assert_eq!(
             resolve([Rejection::RunLimitsExceeded, Rejection::RunNotReady]),
             Some(Rejection::RunNotReady)
@@ -531,7 +498,15 @@ mod tests {
             ]),
             Some(Rejection::ValidationFailed)
         );
-        // Stage 7 duplicate before capacity.
+        // Stage 7 conflicts after validation; duplicate before capacity.
+        assert_eq!(
+            resolve([Rejection::UsernameTaken, Rejection::ValidationFailed]),
+            Some(Rejection::ValidationFailed)
+        );
+        assert_eq!(
+            resolve([Rejection::LastAdmin, Rejection::UsernameTaken]),
+            Some(Rejection::UsernameTaken)
+        );
         assert_eq!(
             resolve([Rejection::QueueSaturated, Rejection::DuplicateRunId]),
             Some(Rejection::DuplicateRunId)
@@ -815,34 +790,13 @@ mod tests {
     }
 
     #[test]
-    fn shared_source_accounting_counts_out_of_scope_bytes_before_eligibility() {
-        let run_assignment = id("hw1");
-        let authorized_cohorts = [id("c1")];
-        let out_of_assignment = RegistryScope {
-            assignment_ids: vec![id("hw2")],
-            cohort_ids: vec![id("c1")],
-        };
-        let out_of_cohort = RegistryScope {
-            assignment_ids: vec![id("hw1")],
-            cohort_ids: vec![id("c2")],
-        };
-        assert!(!shared_source_in_scope(
-            &out_of_assignment,
-            &run_assignment,
-            &authorized_cohorts
-        ));
-        assert!(!shared_source_in_scope(
-            &out_of_cohort,
-            &run_assignment,
-            &authorized_cohorts
-        ));
-
+    fn shared_source_accounting_counts_all_decodable_bytes() {
         let over = zero_base64(MAX_FILE_DECODED_BYTES + 1);
         let mut account = RunLimitAccount::new();
         let mut outcomes = Vec::new();
         account
             .account_shared_source([over.as_str()], |outcome| outcomes.push(outcome))
-            .expect("out-of-scope decodable bytes still count toward aggregate");
+            .expect("decodable shared-source bytes count toward aggregate");
         assert_eq!(
             outcomes,
             vec![FileLimitOutcome::IsolatedTooLarge {
@@ -858,19 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_scope_shared_source_overflow_precedes_eligibility_and_isolation() {
-        let run_assignment = id("hw1");
-        let authorized_cohorts = [id("c1")];
-        let out_of_scope = RegistryScope {
-            assignment_ids: vec![id("hw2")],
-            cohort_ids: vec![id("c2")],
-        };
-        assert!(!shared_source_in_scope(
-            &out_of_scope,
-            &run_assignment,
-            &authorized_cohorts
-        ));
-
+    fn shared_source_overflow_precedes_per_file_isolation() {
         let mut account = RunLimitAccount::new();
         assert_eq!(
             account.account_decoded_bytes(MAX_TOTAL_DECODED_BYTES - MAX_FILE_DECODED_BYTES),
@@ -891,34 +833,5 @@ mod tests {
             resolve([Rejection::ValidationFailed, Rejection::RunLimitsExceeded]),
             Some(Rejection::RunLimitsExceeded)
         );
-    }
-
-    #[test]
-    fn shared_source_scope_requires_run_assignment_and_authorized_cohort() {
-        let scope = RegistryScope {
-            assignment_ids: vec![id("hw1"), id("hw2")],
-            cohort_ids: vec![id("c1"), id("c2")],
-        };
-        let run_assignment = id("hw1");
-        assert!(shared_source_in_scope(
-            &scope,
-            &run_assignment,
-            &[id("c2"), id("c3")]
-        ));
-        assert!(!shared_source_in_scope(&scope, &id("hw3"), &[id("c2")]));
-        assert!(!shared_source_in_scope(
-            &scope,
-            &run_assignment,
-            &[id("c3")]
-        ));
-        assert!(!shared_source_in_scope(&scope, &run_assignment, &[]));
-        assert!(!shared_source_in_scope(
-            &RegistryScope {
-                assignment_ids: vec![id("hw1")],
-                cohort_ids: vec![id("c1")],
-            },
-            &run_assignment,
-            &[id("c2")]
-        ));
     }
 }

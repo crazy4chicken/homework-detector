@@ -142,6 +142,16 @@ log/
 *.pid
 *.pid.lock
 
+# Local SQLite runtime database, sidecars, and bootstrap credential files
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.bootstrap
+*.bootstrap.owner
+.homework-server-bootstrap-*
+.homework-server-staging-*
+
 # Private datasets and local data.
 # Root data/ contents are local by default; README files stay trackable.
 /data/*

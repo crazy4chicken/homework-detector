@@ -92,7 +92,7 @@ fn create_run() -> Operation {
         .operation_id(Some("createRun"))
         .summary(Some("创建异步比对运行"))
         .description(Some(
-            "接收运行清单与提交内容以进行异步处理。校验在评分前完成；请求级失败会被直接拒绝，单文件缺陷则记录在排除清单中。",
+            "接收运行清单与提交内容以进行异步处理。校验在评分前完成；请求级失败会被直接拒绝，单文件缺陷则记录在排除清单中。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。",
         ))
         .security(bearer_requirement())
         .request_body(Some(
@@ -123,15 +123,13 @@ fn create_run() -> Operation {
                 )
                 .response("400", error("JSON 格式错误或请求语法无效"))
                 .response("401", unauthorized())
-                .response(
-                    "403",
-                    error("令牌无权访问所请求的运行、群组或比对范围"),
-                )
                 .response("409", error("清单中 run_id 对应的运行已存在"))
+                .response("413", error("请求体超过 64 MiB 上限，在解析前拒绝且不截断"))
                 .response(
                     "422",
-                    error("请求级校验失败，已在评分前拒绝"),
+                    error("请求级校验失败、标识符超过 128 UTF-8 字节或超出运行上限，已在评分前拒绝"),
                 )
+                .response("429", error("运行队列已满，请求被拒绝且未创建运行"))
                 .response("500", error("服务器发生意外故障；错误消息已脱敏"))
                 .build(),
         )
@@ -144,7 +142,7 @@ fn get_run() -> Operation {
         .operation_id(Some("getRun"))
         .summary(Some("获取异步运行详情"))
         .description(Some(
-            "返回运行生命周期状态、清单摘要、覆盖情况、排除清单与版本清单。",
+            "返回运行生命周期状态、清单摘要、覆盖情况、排除清单与版本清单。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。",
         ))
         .security(bearer_requirement())
         .parameters(Some([run_id_path_param()]))
@@ -152,11 +150,11 @@ fn get_run() -> Operation {
             ResponsesBuilder::new()
                 .response("200", json_response("运行详情", "RunDetail"))
                 .response("401", unauthorized())
-                .response(
-                    "403",
-                    error("令牌无权访问所请求的运行、群组或比对范围"),
-                )
                 .response("404", error("在授权范围内未找到该运行"))
+                .response(
+                    "422",
+                    error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
+                )
                 .response("500", error("服务器发生意外故障；错误消息已脱敏"))
                 .build(),
         )
@@ -169,7 +167,7 @@ fn get_run_coverage() -> Operation {
         .operation_id(Some("getRunCoverage"))
         .summary(Some("获取运行覆盖情况清单"))
         .description(Some(
-            "返回覆盖完整性、配对计数、未评估原因分布、纳入规则与候选召回情况。",
+            "返回覆盖完整性、配对计数、未评估原因分布、纳入规则与候选召回情况。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。",
         ))
         .security(bearer_requirement())
         .parameters(Some([run_id_path_param()]))
@@ -177,11 +175,12 @@ fn get_run_coverage() -> Operation {
             ResponsesBuilder::new()
                 .response("200", json_response("运行覆盖情况清单", "CoverageLedger"))
                 .response("401", unauthorized())
-                .response(
-                    "403",
-                    error("令牌无权访问所请求的运行、群组或比对范围"),
-                )
                 .response("404", error("在授权范围内未找到该运行"))
+                .response("409", error("运行结果尚未就绪"))
+                .response(
+                    "422",
+                    error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
+                )
                 .response("500", error("服务器发生意外故障；错误消息已脱敏"))
                 .build(),
         )
@@ -194,7 +193,7 @@ fn list_run_pairs() -> Operation {
         .operation_id(Some("listRunPairs"))
         .summary(Some("列出运行中的配对"))
         .description(Some(
-            "列出已评估、部分评估与未评估的配对，并提供确定性的审查排序与覆盖情况说明。",
+            "列出已评估、部分评估与未评估的配对，并提供确定性的审查排序与覆盖情况说明。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。",
         ))
         .security(bearer_requirement())
         .parameters(Some([
@@ -202,7 +201,7 @@ fn list_run_pairs() -> Operation {
             query_param(
                 "view",
                 "View",
-                "默认值为 `all`。`review_queue` 按校准后的审查优先级排序列出已评估与部分评估的配对，并以 `pair_id` 作为并列时的排序依据，不包含 `not_evaluated` 与已有完整解释的配对，同时附带覆盖情况说明。",
+                "默认值为 `all`。`review_queue` 按校准后的审查优先级总排序列出已评估与部分评估的配对，并以 `pair_id` 作为并列时的排序依据，不包含 `not_evaluated` 与已完全解释的配对，同时附带覆盖情况说明。",
             ),
             query_param(
                 "status",
@@ -212,13 +211,9 @@ fn list_run_pairs() -> Operation {
             query_param(
                 "submission_id",
                 "Id",
-                "筛选出任意一侧包含该提交的配对；不会改变配对标识、排序或左右侧标记。",
+                "筛选出任意一侧包含该提交的配对；不会改变配对标识、排序或左右侧标记。请求值在展开或查找前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`。",
             ),
-            query_param(
-                "cursor",
-                "Id",
-                "上一页以 `next_cursor` 返回的不透明游标。",
-            ),
+            page_param(),
             limit_param(),
         ]))
         .responses(
@@ -226,11 +221,12 @@ fn list_run_pairs() -> Operation {
                 .response("200", json_response("配对分页结果", "PairPage"))
                 .response("400", error("请求语法错误或查询参数无效"))
                 .response("401", unauthorized())
-                .response(
-                    "403",
-                    error("令牌无权访问所请求的运行、群组或比对范围"),
-                )
                 .response("404", error("在授权范围内未找到该运行"))
+                .response("409", error("运行结果尚未就绪"))
+                .response(
+                    "422",
+                    error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
+                )
                 .response("500", error("服务器发生意外故障；错误消息已脱敏"))
                 .build(),
         )
@@ -243,7 +239,7 @@ fn get_run_pair() -> Operation {
         .operation_id(Some("getRunPair"))
         .summary(Some("获取包含已验证证据的配对详情"))
         .description(Some(
-            "返回配对详情，包括经过验证且已授权的证据片段、其他可能解释以及审查历史。",
+            "返回配对详情，包括经过验证且已授权的证据片段、其他可能解释以及审查历史。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。",
         ))
         .security(bearer_requirement())
         .parameters(Some([run_id_path_param(), pair_id_path_param()]))
@@ -251,11 +247,12 @@ fn get_run_pair() -> Operation {
             ResponsesBuilder::new()
                 .response("200", json_response("配对详情", "PairDetail"))
                 .response("401", unauthorized())
+                .response("404", error("在授权范围内未找到该配对或证据"))
+                .response("409", error("运行结果尚未就绪"))
                 .response(
-                    "403",
-                    error("令牌无权访问所请求的运行、配对、群组或比对范围"),
+                    "422",
+                    error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
                 )
-                .response("404", error("在授权范围内未找到该配对"))
                 .response("500", error("服务器发生意外故障；错误消息已脱敏"))
                 .build(),
         )
@@ -268,7 +265,7 @@ fn create_pair_review() -> Operation {
         .operation_id(Some("createPairReview"))
         .summary(Some("记录配对审查处置"))
         .description(Some(
-            "在审计轨迹中登记带有理由与支持证据引用的咨询性审查处置。审查操作不会附带任何自动后果，单次审查也不会触发模型即时在线更新。",
+            "在审计轨迹中登记带有理由与支持证据引用的咨询性审查处置。审查操作不会附带任何自动后果，单次审查也不会触发模型即时在线更新。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。",
         ))
         .security(bearer_requirement())
         .parameters(Some([run_id_path_param(), pair_id_path_param()]))
@@ -287,14 +284,12 @@ fn create_pair_review() -> Operation {
                 )
                 .response("400", error("JSON 格式错误或请求语法无效"))
                 .response("401", unauthorized())
-                .response(
-                    "403",
-                    error("令牌无权访问所请求的运行、配对、群组或比对范围"),
-                )
-                .response("404", error("在授权范围内未找到该配对"))
+                .response("404", error("在授权范围内未找到该配对或证据"))
+                .response("409", error("运行结果尚未就绪"))
+                .response("413", error("请求体超过 64 MiB 上限，在解析前拒绝且不截断"))
                 .response(
                     "422",
-                    error("处置或证据引用无效，已在评分前拒绝"),
+                    error("处置、理由、证据引用、标识符长度或标签定义版本无效，已在评分前拒绝"),
                 )
                 .response("500", error("服务器发生意外故障；错误消息已脱敏"))
                 .build(),
@@ -311,7 +306,7 @@ fn bearer_auth() -> SecurityScheme {
     SecurityScheme::Http(
         HttpBuilder::new()
             .scheme(HttpAuthScheme::Bearer)
-            .description(Some("带作用域的不透明 Bearer 令牌"))
+            .description(Some("不透明的 Bearer 会话令牌"))
             .build(),
     )
 }
@@ -339,7 +334,7 @@ fn error(description: &str) -> utoipa::openapi::Response {
 
 fn unauthorized() -> utoipa::openapi::Response {
     ResponseBuilder::new()
-        .description("未授权：缺少或无效的 Bearer 令牌")
+        .description("未授权：缺少或无效的 Bearer 会话令牌")
         .header(
             "WWW-Authenticate",
             HeaderBuilder::new()
@@ -352,14 +347,18 @@ fn unauthorized() -> utoipa::openapi::Response {
 }
 
 fn run_id_path_param() -> Parameter {
-    path_param("run_id", "Id", "不透明的运行标识符。")
+    path_param(
+        "run_id",
+        "Id",
+        "不透明的运行标识符；请求值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`。",
+    )
 }
 
 fn pair_id_path_param() -> Parameter {
     path_param(
         "pair_id",
         "Id",
-        "由比对范围与无序提交标识符派生出的不透明确定性标识符。",
+        "由运行批次与无序提交标识符派生的不透明确定性标识符；请求值在查找前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`。响应中的 `pair_id` 保留 Core 输出的完整值。",
     )
 }
 
@@ -380,6 +379,21 @@ fn query_param(name: &str, schema: &str, description: &str) -> Parameter {
         .required(Required::False)
         .description(Some(description))
         .schema(Some(Ref::from_schema_name(schema)))
+        .build()
+}
+
+fn page_param() -> Parameter {
+    ParameterBuilder::new()
+        .name("page")
+        .parameter_in(ParameterIn::Query)
+        .required(Required::False)
+        .description(Some("从 1 开始的页码，默认值为 `1`。"))
+        .schema(Some(
+            ObjectBuilder::new()
+                .schema_type(Type::Integer)
+                .minimum(Some(1))
+                .default(Some(serde_json::json!(1))),
+        ))
         .build()
 }
 

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::enums::*;
-use super::inputs::{CandidateIndexSpec, ComparisonScope};
+use super::inputs::CandidateIndexSpec;
 use super::primitives::*;
 use super::risk::UncertaintyInterval;
 
@@ -61,18 +61,22 @@ pub struct CoverageInclusion {
 pub struct CandidateRecall {
     #[schema(inline)]
     pub status: CandidateRecallStatus,
-    /// 估计方法版本。
-    pub method_version: Id,
-    /// 候选召回率估计值；不适用或未知时为 null。
+    /// 估计方法版本；status 为 estimated 时为 null。
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    #[schema(required)]
+    pub method_version: Option<Id>,
+    /// 候选召回率估计值；status 为 unknown 时为 null。
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub estimate: Option<Unit>,
-    /// 估计值的不确定区间；不适用或未知时为 null。
+    /// 估计值的不确定区间；status 为 unknown 时为 null。
     #[serde(deserialize_with = "deserialize_required_nullable")]
     #[schema(required)]
     pub uncertainty: Option<UncertaintyInterval>,
-    /// 已知召回盲区列表。
-    pub blind_spots: Vec<String>,
+    /// 已知召回盲区列表；status 为 estimated 时为 null。
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    #[schema(required)]
+    pub blind_spots: Option<Vec<String>>,
 }
 
 /// 覆盖范围账本。
@@ -81,8 +85,6 @@ pub struct CandidateRecall {
 pub struct CoverageLedger {
     /// 运行模式。
     pub mode: Mode,
-    /// 比较范围。
-    pub scope: ComparisonScope,
     /// 覆盖范围是否完整。
     pub coverage_complete: bool,
     /// 覆盖范围是否不完整。
