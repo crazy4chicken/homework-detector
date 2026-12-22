@@ -25,6 +25,7 @@ def large_calibration_data():
     scores = {}
     parts = {}
     strata = {}
+    components = {}
     for partition in ("fit", "check"):
         for group_idx in range(5):
             group = f"{partition}-g{group_idx}"
@@ -57,17 +58,20 @@ def large_calibration_data():
                 parts[neg_id] = partition
                 strata[pos_id] = {"modality": "code", "language": "en"}
                 strata[neg_id] = {"modality": "code", "language": "en"}
-    return rows, scores, parts, strata
+                components[pos_id] = group
+                components[neg_id] = group
+    return rows, scores, parts, strata, components
 
 
 class CalibrationSupportTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.examples, self.scores, self.parts, self.strata = large_calibration_data()
+        self.examples, self.scores, self.parts, self.strata, self.components = large_calibration_data()
         self.calibrator, self.report = fit_calibrator(
             self.examples,
             self.scores,
             strata=self.strata,
             calibration_parts=self.parts,
+            component_ids=self.components,
         )
 
     def test_fit_check_support_counts_are_reported_per_stratum(self) -> None:
@@ -136,6 +140,7 @@ class CalibrationSupportTests(unittest.TestCase):
             self.scores,
             strata=self.strata,
             calibration_parts=self.parts,
+            component_ids=self.components,
         )
         self.assertEqual(other.artifact_sha256, self.calibrator.artifact_sha256)
         self.assertEqual(other.artifact.to_dict(), self.calibrator.artifact.to_dict())
@@ -152,7 +157,10 @@ class CalibrationSupportTests(unittest.TestCase):
 
     def test_missing_calibration_partition_is_rejected(self) -> None:
         with self.assertRaises(CalibrationError) as context:
-            fit_calibrator(self.examples, self.scores, strata=self.strata)
+            fit_calibrator(
+                self.examples, self.scores, strata=self.strata,
+                component_ids={example.example_id: example.source_group_id for example in self.examples},
+            )
         self.assertEqual(context.exception.code, "missing_calibration_partition")
 
     def test_synthetic_examples_are_excluded_from_calibration(self) -> None:
@@ -163,10 +171,35 @@ class CalibrationSupportTests(unittest.TestCase):
             strata=self.strata,
             calibration_parts=self.parts,
             synthetic=synthetic,
+            component_ids=self.components,
         )
         self.assertEqual(report.excluded["synthetic"], 1)
         self.assertEqual(report.n_fit_examples + report.n_check_examples, 79)
         self.assertEqual(calibrator.artifact_sha256, report.artifact_sha256)
+
+    def test_support_groups_use_component_id_not_source_group_id(self) -> None:
+        _, report = fit_calibrator(
+            self.examples,
+            self.scores,
+            strata=self.strata,
+            calibration_parts=self.parts,
+            component_ids={example.example_id: "one-component" for example in self.examples},
+        )
+        record = report.support["global"]
+        self.assertEqual(record.fit_groups, 1)
+        self.assertEqual(record.check_groups, 1)
+        self.assertFalse(record.supported)
+        self.assertEqual(record.reason, "insufficient_fit_support")
+
+    def test_missing_component_id_is_rejected(self) -> None:
+        with self.assertRaises(CalibrationError) as context:
+            fit_calibrator(
+                self.examples,
+                self.scores,
+                strata=self.strata,
+                calibration_parts=self.parts,
+            )
+        self.assertEqual(context.exception.code, "missing_component_id")
 
     def test_saved_artifact_roundtrips_with_hash_verification(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -183,6 +216,7 @@ class CalibrationInsufficientSupportTests(unittest.TestCase):
         rows = []
         scores = {}
         parts = {}
+        components = {}
         for index in range(8):
             example_id = f"s{index}"
             group = f"g{index // 2}"
@@ -190,8 +224,10 @@ class CalibrationInsufficientSupportTests(unittest.TestCase):
             rows.append(DatasetExample(example_id, f"{example_id}-l", f"{example_id}-r", label, Split.CALIBRATION, group))
             scores[example_id] = 0.8 if index % 2 == 0 else 0.2
             parts[example_id] = "fit" if index < 4 else "check"
+            components[example_id] = group
         calibrator, report = fit_calibrator(
-            rows, scores, calibration_parts=parts, strata={}, min_positives=20, min_negatives=20, min_groups=5
+            rows, scores, calibration_parts=parts, component_ids=components, strata={},
+            min_positives=20, min_negatives=20, min_groups=5
         )
         self.assertEqual(report.supported_strata, ())
         self.assertFalse(report.support["global"].supported)

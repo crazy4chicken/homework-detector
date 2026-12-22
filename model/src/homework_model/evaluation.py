@@ -34,6 +34,7 @@ __all__ = [
     "EvaluationReport",
     "Evaluator",
     "EvidenceSpan",
+    "FrozenThreshold",
     "MetricEstimate",
     "ModelEvaluator",
     "REQUIRED_ABLATION_FAMILIES",
@@ -143,6 +144,25 @@ class EvidenceSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class FrozenThreshold:
+    """Frozen raw-score threshold selected on held-out calibration/check data."""
+
+    raw_score_threshold: float
+    target_precision: float
+    calibration_artifact_id: str
+    calibration_artifact_sha256: str
+    provenance: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.raw_score_threshold):
+            raise EvaluationError("frozen threshold must be finite", code="invalid_frozen_threshold")
+        if not 0.0 < self.target_precision <= 1.0:
+            raise EvaluationError("target precision must be in (0, 1]", code="invalid_frozen_threshold")
+        if not self.calibration_artifact_id or not self.calibration_artifact_sha256:
+            raise EvaluationError("frozen threshold requires calibration provenance", code="invalid_frozen_threshold")
+
+
+@dataclass(frozen=True, slots=True)
 class EvaluationContext:
     """Optional frozen inputs supplied by Lead/B for the declared split."""
 
@@ -161,6 +181,7 @@ class EvaluationContext:
     assignments: Mapping[str, str] = field(default_factory=dict)
     canonical_pair_ids: Mapping[str, str] = field(default_factory=dict)
     target_precision_available_on_calibration: bool | None = None
+    frozen_threshold: FrozenThreshold | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +297,21 @@ def _recall_at_fixed_precision(rows: Sequence[_Ranked], target_precision: float)
         if hits / rank >= target_precision:
             best = hits / positives
     return best
+
+
+def _recall_at_score_threshold(rows: Sequence[_Ranked], threshold: float) -> float | None:
+    positives = sum(row.target for row in rows)
+    if positives == 0:
+        return None
+    flagged_positives = sum(1 for row in rows if row.score >= threshold and row.target == 1)
+    return flagged_positives / positives
+
+
+def _precision_at_score_threshold(rows: Sequence[_Ranked], threshold: float) -> float | None:
+    flagged = [row for row in rows if row.score >= threshold]
+    if not flagged:
+        return None
+    return sum(row.target for row in flagged) / len(flagged)
 
 
 def _per_assignment_top_k(rows: Sequence[_Ranked], k: int, *, recall: bool) -> float | None:
@@ -417,6 +453,8 @@ def _resolve_metadata(
             raise EvaluationError("invalid hard-negative class", code="invalid_companion_metadata")
         if not isinstance(entry.synthetic, bool) or not isinstance(entry.adjudication_id, str):
             raise EvaluationError("invalid companion metadata fields", code="invalid_companion_metadata")
+        if not isinstance(entry.component_id, str) or not entry.component_id:
+            raise EvaluationError("companion metadata requires component_id", code="missing_component_id")
         if entry.hard_negative_class is not None and example.label in (
             Label.COPYING_POSITIVE,
             Label.UNCERTAIN,
@@ -454,12 +492,13 @@ def _rows_for(
             if entry is not None and entry.hard_negative_class is not None
             else None
         )
+        component_id = entry.component_id if entry is not None else ""
         rows.append(
             _Ranked(
                 example_id=example.example_id,
                 score=float(score),
                 target=1 if example.label == Label.COPYING_POSITIVE else 0,
-                group=example.source_group_id,
+                group=component_id,
                 hard_negative_class=hard_negative,
                 assignment=assignments.get(example.example_id, "unassigned"),
                 tie_key=canonical_pair_ids.get(example.example_id, example.example_id),
@@ -875,6 +914,42 @@ class ModelEvaluator:
                 "recall_at_target_precision": None,
                 "status": "unavailable",
                 "fallback_to": fallback_to,
+                "fallback_output": None,
+            }
+
+        frozen_threshold = self._context.frozen_threshold
+        if frozen_threshold is not None:
+            recall_at_threshold = _estimate(
+                rows,
+                lambda resampled: _recall_at_score_threshold(
+                    resampled, frozen_threshold.raw_score_threshold
+                ),
+                config,
+            )
+            precision_at_threshold = _estimate(
+                rows,
+                lambda resampled: _precision_at_score_threshold(
+                    resampled, frozen_threshold.raw_score_threshold
+                ),
+                config,
+            )
+            metrics["recall_at_target_precision"] = recall_at_threshold
+            metrics["precision_at_target_precision"] = precision_at_threshold
+            if recall_at_threshold.value is None or precision_at_threshold.value is None:
+                frozen_status = "unavailable"
+            elif precision_at_threshold.value >= frozen_threshold.target_precision:
+                frozen_status = "met"
+            else:
+                frozen_status = "target_unmet"
+            precision_target = {
+                "target_precision": frozen_threshold.target_precision,
+                "raw_score_threshold": frozen_threshold.raw_score_threshold,
+                "calibration_artifact_id": frozen_threshold.calibration_artifact_id,
+                "calibration_artifact_sha256": frozen_threshold.calibration_artifact_sha256,
+                "recall_at_target_precision": recall_at_threshold.value,
+                "precision_at_target_precision": precision_at_threshold.value,
+                "status": frozen_status,
+                "fallback_to": fallback_to if frozen_status == "unavailable" else [],
                 "fallback_output": None,
             }
 

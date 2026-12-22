@@ -15,6 +15,7 @@ from homework_model import (
     EvaluationContext,
     EvaluationError,
     EvidenceSpan,
+    FrozenThreshold,
     HardNegativeClass,
     Label,
     LinearScorer,
@@ -46,11 +47,11 @@ STRATA = {
 
 def build_metadata() -> dict[str, CompanionMetadata]:
     return {
-        "p1": CompanionMetadata(None, False, "adj-1"),
-        "n1": CompanionMetadata(None, False, "adj-2"),
-        "p2": CompanionMetadata(None, False, "adj-3"),
-        "n2": CompanionMetadata(HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE, False, "adj-4"),
-        "u1": CompanionMetadata(None, True, "adj-5"),
+        "p1": CompanionMetadata(None, False, "adj-1", "component-1"),
+        "n1": CompanionMetadata(None, False, "adj-2", "component-1"),
+        "p2": CompanionMetadata(None, False, "adj-3", "component-2"),
+        "n2": CompanionMetadata(HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE, False, "adj-4", "component-2"),
+        "u1": CompanionMetadata(None, True, "adj-5", "component-3"),
     }
 
 
@@ -114,6 +115,16 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(estimate.value, 0.0)
         self.assertEqual(estimate.n, 1)
         self.assertEqual(estimate.status, "ok")
+
+    def test_missing_component_id_is_a_typed_metadata_error(self) -> None:
+        metadata = dict(self.metadata)
+        entry = metadata["p1"]
+        metadata["p1"] = CompanionMetadata(
+            entry.hard_negative_class, entry.synthetic, entry.adjudication_id
+        )
+        with self.assertRaises(EvaluationError) as context:
+            self.evaluator.evaluate(self.examples, metadata)
+        self.assertEqual(context.exception.code, "missing_component_id")
 
     def test_synthetic_accounting_and_companion_metadata_are_used(self) -> None:
         report = self.evaluator.evaluate(self.examples, self.metadata)
@@ -381,7 +392,7 @@ class AmendedContractTests(unittest.TestCase):
                         f"group-{group_index}",
                     )
                 )
-                metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}")
+                metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}", f"component-{group_index}")
                 scores[example_id] = (0.85 - 0.02 * group_index) if positive else (0.15 + 0.01 * group_index)
                 assignments[example_id] = "assignment-a"
         return examples, metadata, scores, assignments
@@ -393,6 +404,44 @@ class AmendedContractTests(unittest.TestCase):
         self.assertEqual(default.fixed_precision, 0.90)
         self.assertEqual(default.review_budget_k, 10)
         self.assertEqual(default.confidence_level, 0.95)
+
+    def test_frozen_threshold_controls_recall_and_precision_at_target(self) -> None:
+        threshold = FrozenThreshold(
+            raw_score_threshold=0.75,
+            target_precision=0.5,
+            calibration_artifact_id="calibrator@1",
+            calibration_artifact_sha256="a" * 64,
+            provenance={"split": "held_out_calibration_check"},
+        )
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            frozen_threshold=threshold,
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(
+            build_examples(), build_metadata()
+        )
+        self.assertEqual(report.precision_target["status"], "met")
+        self.assertEqual(report.precision_target["raw_score_threshold"], 0.75)
+        self.assertEqual(report.precision_target["calibration_artifact_id"], "calibrator@1")
+        self.assertAlmostEqual(report.metrics["recall_at_target_precision"].value, 0.5)
+        self.assertAlmostEqual(report.metrics["precision_at_target_precision"].value, 0.5)
+
+        unmet_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            frozen_threshold=FrozenThreshold(
+                raw_score_threshold=0.75,
+                target_precision=0.9,
+                calibration_artifact_id="calibrator@1",
+                calibration_artifact_sha256="a" * 64,
+            ),
+        )
+        unmet = ModelEvaluator(context=unmet_context, config=config()).evaluate(
+            build_examples(), build_metadata()
+        )
+        self.assertEqual(unmet.precision_target["status"], "target_unmet")
+        self.assertAlmostEqual(unmet.metrics["precision_at_target_precision"].value, 0.5)
 
     def test_precision_target_unavailable_on_calibration_uses_fallback(self) -> None:
         examples = build_examples()
@@ -415,8 +464,8 @@ class AmendedContractTests(unittest.TestCase):
             DatasetExample("n", "n-l", "n-r", Label.UNRELATED_NEGATIVE, Split.TEST, "g2"),
         ]
         metadata = {
-            "p": CompanionMetadata(None, False, "adj-p"),
-            "n": CompanionMetadata(None, False, "adj-n"),
+            "p": CompanionMetadata(None, False, "adj-p", "component-p"),
+            "n": CompanionMetadata(None, False, "adj-n", "component-n"),
         }
         context = EvaluationContext(
             raw_scores={"p": 0.5, "n": 0.9},
@@ -446,9 +495,24 @@ class AmendedContractTests(unittest.TestCase):
         self.assertEqual(first.metrics["precision_at_k_per_assignment"].value, 0.5)
         self.assertEqual(first.metrics["recall_at_k_per_assignment"].value, 1.0)
 
+    def test_bootstrap_groups_use_component_id_not_source_group_id(self) -> None:
+        examples, metadata, scores, assignments = self._examples_groups()
+        for example in examples:
+            entry = metadata[example.example_id]
+            metadata[example.example_id] = CompanionMetadata(
+                entry.hard_negative_class, entry.synthetic, entry.adjudication_id, "one-component"
+            )
+        report = ModelEvaluator(
+            context=EvaluationContext(raw_scores=scores, assignments=assignments),
+            config=EvaluationConfig(bootstrap_resamples=20, bootstrap_seed=42),
+        ).evaluate(examples, metadata)
+        estimate = report.metrics["average_precision"]
+        self.assertEqual(estimate.status, "ci_unavailable")
+        self.assertEqual(estimate.valid_draws, 0)
+
     def test_synthetic_examples_are_excluded_from_test_metrics_and_counted(self) -> None:
         examples, metadata, scores, assignments = self._examples_groups()
-        metadata["g0-0"] = CompanionMetadata(None, True, "adj-g0-0")
+        metadata["g0-0"] = CompanionMetadata(None, True, "adj-g0-0", "component-g0-0")
         report = ModelEvaluator(
             context=EvaluationContext(raw_scores=scores, assignments=assignments),
             config=EvaluationConfig(bootstrap_resamples=10, bootstrap_seed=42),
@@ -483,7 +547,7 @@ class AmendedContractTests(unittest.TestCase):
                     f"group-{assignment}",
                 )
             )
-            metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}")
+            metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}", f"component-{assignment}")
             scores[example_id] = score
             assignments[example_id] = assignment
         cfg = EvaluationConfig(bootstrap_resamples=0, review_budget_k=2)
@@ -515,7 +579,7 @@ class AmendedContractTests(unittest.TestCase):
                     f"group-{example_id}",
                 )
             )
-            metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}")
+            metadata[example_id] = CompanionMetadata(None, False, f"adj-{example_id}", f"component-{example_id}")
             scores[example_id] = score
         report = ModelEvaluator(
             context=EvaluationContext(raw_scores=scores),

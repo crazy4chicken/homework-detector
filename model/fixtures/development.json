@@ -50,161 +50,193 @@
   "companion_metadata": {
     "c01": {
       "adjudication_id": "adj-c01",
+      "component_id": "cal-g1",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c02": {
       "adjudication_id": "adj-c02",
+      "component_id": "cal-g1",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c03": {
       "adjudication_id": "adj-c03",
+      "component_id": "cal-g2",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c04": {
       "adjudication_id": "adj-c04",
+      "component_id": "cal-g2",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c05": {
       "adjudication_id": "adj-c05",
+      "component_id": "cal-g3",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c06": {
       "adjudication_id": "adj-c06",
+      "component_id": "cal-g3",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c07": {
       "adjudication_id": "adj-c07",
+      "component_id": "cal-g4",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c08": {
       "adjudication_id": "adj-c08",
+      "component_id": "cal-g4",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c09": {
       "adjudication_id": "adj-c09",
+      "component_id": "cal-g4",
       "hard_negative_class": "StarterFileOrTemplate",
       "synthetic": true
     },
     "c10": {
       "adjudication_id": "adj-c10",
+      "component_id": "cal-g4",
       "hard_negative_class": "PermittedGroupWork",
       "synthetic": true
     },
     "c11": {
       "adjudication_id": "adj-c11",
+      "component_id": "cal-g1",
       "hard_negative_class": null,
       "synthetic": true
     },
     "c12": {
       "adjudication_id": "adj-c12",
+      "component_id": "cal-g2",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e01": {
       "adjudication_id": "adj-e01",
+      "component_id": "test-g1",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e02": {
       "adjudication_id": "adj-e02",
+      "component_id": "test-g1",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e03": {
       "adjudication_id": "adj-e03",
+      "component_id": "test-g2",
       "hard_negative_class": "StarterFileOrTemplate",
       "synthetic": true
     },
     "e04": {
       "adjudication_id": "adj-e04",
+      "component_id": "test-g2",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e05": {
       "adjudication_id": "adj-e05",
+      "component_id": "test-g3",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e06": {
       "adjudication_id": "adj-e06",
+      "component_id": "test-g3",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e07": {
       "adjudication_id": "adj-e07",
+      "component_id": "test-g4",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e08": {
       "adjudication_id": "adj-e08",
+      "component_id": "test-g4",
       "hard_negative_class": "PermittedGroupWork",
       "synthetic": true
     },
     "e09": {
       "adjudication_id": "adj-e09",
+      "component_id": "test-g4",
       "hard_negative_class": null,
       "synthetic": true
     },
     "e10": {
       "adjudication_id": "adj-e10",
+      "component_id": "test-g4",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t01": {
       "adjudication_id": "adj-t01",
+      "component_id": "cluster-code-loop-a",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t02": {
       "adjudication_id": "adj-t02",
+      "component_id": "cluster-code-loop-a",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t03": {
       "adjudication_id": "adj-t03",
+      "component_id": "unit-t03",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t04": {
       "adjudication_id": "adj-t04",
+      "component_id": "unit-t04",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t05": {
       "adjudication_id": "adj-t05",
+      "component_id": "unit-t05",
       "hard_negative_class": "StarterFileOrTemplate",
       "synthetic": true
     },
     "t06": {
       "adjudication_id": "adj-t06",
+      "component_id": "unit-t06",
       "hard_negative_class": "PermittedGroupWork",
       "synthetic": true
     },
     "t07": {
       "adjudication_id": "adj-t07",
+      "component_id": "cluster-text-fox",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t08": {
       "adjudication_id": "adj-t08",
+      "component_id": "unit-t08",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t09": {
       "adjudication_id": "adj-t09",
+      "component_id": "unit-t09",
       "hard_negative_class": null,
       "synthetic": true
     },
     "t10": {
       "adjudication_id": "adj-t10",
+      "component_id": "unit-t10",
       "hard_negative_class": null,
       "synthetic": true
     }
@@ -534,7 +566,7 @@
     "artifact_hashes": {
       "calibrator": "c7595349e8824523231bac4da790fdcaea0273b505a08c6022952a16c8edbc9b",
       "encoder": "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2",
-      "scorer": "02e8d5baf7ce3da1dd9110a4cf080db9eeb266c41881b31847ca8eae4097cdfd"
+      "scorer": "a0a335042780925a4e61ff2d9866f56d78815bad7729ce21a333a354f39fda7b"
     },
     "calibration_probability": {},
     "cosine_similarity": [
@@ -594,37 +626,37 @@
       "recall_at_k": null
     },
     "raw_scores": {
-      "c01": 0.7386382648473598,
-      "c02": -4.1397630492251904,
-      "c03": 1.326264674736254,
-      "c04": -4.080038999319522,
-      "c05": -0.4908047114663191,
-      "c06": -4.040560433449619,
-      "c07": 2.0915034902439875,
-      "c08": -4.346993574674196,
-      "c09": -0.7827502638373512,
-      "c10": -0.8598051381818684,
-      "c11": -4.040260371248486,
-      "c12": -3.883540865105531,
-      "e01": 1.4999948507100913,
-      "e02": -4.006058405475412,
-      "e03": -0.7827502638373512,
-      "e04": -3.9634254267737385,
-      "e05": -0.80286097985845,
-      "e06": -4.028425711476673,
-      "e08": -0.8598051381818684,
-      "e09": -0.10102960389091353,
-      "e10": -3.969211394890583,
-      "t01": 2.4167691647584295,
-      "t02": 2.3373767299379553,
-      "t03": -3.99303069306675,
-      "t04": -4.001511805790069,
-      "t05": -0.7827502638373512,
-      "t06": -0.8598051381818684,
-      "t07": -0.10102960389091353,
-      "t08": -4.042803572175068,
-      "t09": -3.9697236150039745,
-      "t10": -4.104360721208681
+      "c01": 1.355519939777348,
+      "c02": -2.8885227573061787,
+      "c03": 0.9208507245740378,
+      "c04": -2.7958869572183103,
+      "c05": -0.5599488565385262,
+      "c06": -3.562868926384902,
+      "c07": 0.7376728192753552,
+      "c08": -1.0943141937820773,
+      "c09": -0.5791412941546596,
+      "c10": -0.5028853712838877,
+      "c11": -3.5613519295357774,
+      "c12": -2.7690395485756962,
+      "e01": 1.5927708138735444,
+      "e02": -3.3884401995150024,
+      "e03": -0.5791412941546596,
+      "e04": -3.172904573517489,
+      "e05": -0.541551756183372,
+      "e06": -3.5015205295241856,
+      "e08": -0.5028853712838877,
+      "e09": 0.06769692985773013,
+      "e10": -2.167423933187131,
+      "t01": 1.5037412804004822,
+      "t02": 0.7589682758575067,
+      "t03": -2.295740141763722,
+      "t04": -3.3654543740065934,
+      "t05": -0.5791412941546596,
+      "t06": -0.5028853712838877,
+      "t07": 0.06769692985773013,
+      "t08": -3.5742093563551434,
+      "t09": -3.2047457439961713,
+      "t10": -2.7469915158621867
     },
     "typed_error_codes": {
       "calibration_requires_calibration_split": "calibration_requires_calibration_split",

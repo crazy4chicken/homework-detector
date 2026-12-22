@@ -130,6 +130,7 @@ def _records(
                 hard_negative_class=HardNegativeClass(hard) if hard else None,
                 synthetic=bool(entry["synthetic"]),
                 adjudication_id=str(entry["adjudication_id"]),
+                component_id=str(entry.get("component_id", "")),
             )
     return examples, metadata
 
@@ -212,6 +213,10 @@ def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
         calibration_scores,
         strata=strata,
         calibration_parts=fixture.get("calibration_parts", {}),
+        component_ids={
+            example.example_id: metadata[example.example_id].component_id or ""
+            for example in calibration_examples
+        },
         artifact_id=CALIBRATOR_ARTIFACT_ID,
         version="1.1.0",
     )
@@ -443,7 +448,7 @@ def _error_cases(
     def _conflicting_metadata() -> None:
         metadata = {
             positive_example.example_id: CompanionMetadata(
-                HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE, False, "adj-conflict"
+                HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE, False, "adj-conflict", "component-conflict"
             )
         }
         ModelEvaluator(
