@@ -205,10 +205,12 @@ fn valid_digest_manifest() -> PackageDigestManifest {
         entries.insert(name.to_owned(), "b".repeat(64));
     }
     entries.insert("content/sample.txt".to_owned(), SHA_ABC.to_owned());
+    let package_sha256 =
+        PackageDigestManifest::compute_package_sha256("package-fixture-1", "1.0.0", &entries);
     PackageDigestManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
-        package_sha256: "c".repeat(64),
+        package_sha256,
         entries,
     }
 }
@@ -230,6 +232,11 @@ fn digest_manifest_covers_required_artifacts_and_original_files() {
 
     let mut missing_file = digests.clone();
     missing_file.entries.remove("content/sample.txt");
+    missing_file.package_sha256 = PackageDigestManifest::compute_package_sha256(
+        &missing_file.package_id,
+        &missing_file.package_version,
+        &missing_file.entries,
+    );
     assert_eq!(
         missing_file
             .validate_against_manifest(&manifest)
@@ -241,6 +248,11 @@ fn digest_manifest_covers_required_artifacts_and_original_files() {
     mismatch
         .entries
         .insert("content/sample.txt".to_owned(), SHA_HELLO.to_owned());
+    mismatch.package_sha256 = PackageDigestManifest::compute_package_sha256(
+        &mismatch.package_id,
+        &mismatch.package_version,
+        &mismatch.entries,
+    );
     assert_eq!(
         mismatch
             .verify_recorded_digests(&valid_digest_manifest().entries)
@@ -415,31 +427,28 @@ fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
         );
     }
     artifacts.insert("content/sample.txt".to_owned(), b"abc".to_vec());
-    let digest = PackageDigestManifest::from_artifact_bytes(
-        "package-fixture-1",
-        "1.0.0",
-        &"c".repeat(64),
-        &artifacts,
-    )
-    .expect("complete artifact bytes should produce a valid digest manifest");
+    let digest =
+        PackageDigestManifest::from_artifact_bytes("package-fixture-1", "1.0.0", &artifacts)
+            .expect("complete artifact bytes should produce a valid digest manifest");
     assert_eq!(digest.entries["content/sample.txt"], SHA_ABC);
-    assert_eq!(digest.entries.len(), 6);
+    assert_eq!(digest.entries.len(), 7);
     assert_eq!(digest.digest_files_map(), &digest.entries);
     let json = digest.to_json_string();
     assert!(json.contains("\"entries\":{"));
     assert!(json.contains("\"manifest.json\":"));
     assert!(json.contains("\"content/sample.txt\":\""));
+    let mut wrong_package_hash = digest.clone();
+    wrong_package_hash.package_sha256 = "0".repeat(64);
+    assert_eq!(
+        wrong_package_hash.validate().unwrap_err(),
+        DatasetError::InvalidInput("package_sha256_mismatch")
+    );
 
     let mut missing = artifacts;
     missing.remove("split_proof.json");
     assert_eq!(
-        PackageDigestManifest::from_artifact_bytes(
-            "package-fixture-1",
-            "1.0.0",
-            &"c".repeat(64),
-            &missing,
-        )
-        .unwrap_err(),
+        PackageDigestManifest::from_artifact_bytes("package-fixture-1", "1.0.0", &missing,)
+            .unwrap_err(),
         DatasetError::InvalidInput("missing_required_digest_entry")
     );
 }

@@ -281,13 +281,36 @@ pub struct PackageDigestManifest {
 }
 
 impl PackageDigestManifest {
-    pub const REQUIRED_ARTIFACTS: [&'static str; 5] = [
+    pub const REQUIRED_ARTIFACTS: [&'static str; 6] = [
         "manifest.json",
         "annotations.json",
         "companion_metadata.json",
+        "content_manifest.json",
         "exchange.json",
         "split_proof.json",
     ];
+
+    /// Domain-separated preimage hash for a package digest manifest.
+    pub fn compute_package_sha256(
+        package_id: &str,
+        package_version: &str,
+        entries: &BTreeMap<String, String>,
+    ) -> String {
+        let entries = entries
+            .iter()
+            .map(|(path, digest)| format!("{}:{}", json_quote(path), json_quote(digest)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let payload = format!(
+            "{{\"package_id\":{},\"package_version\":{},\"entries\":{{{}}}}}",
+            json_quote(package_id),
+            json_quote(package_version),
+            entries
+        );
+        let mut bytes = b"homework-datasets/package-digest/v1\n".to_vec();
+        bytes.extend_from_slice(payload.as_bytes());
+        sha256_hex(&bytes)
+    }
 
     pub fn validate(&self) -> Result<(), DatasetError> {
         require_present(&self.package_id, "missing_package_id")?;
@@ -306,6 +329,11 @@ impl PackageDigestManifest {
             if !self.entries.contains_key(required) {
                 return Err(DatasetError::InvalidInput("missing_required_digest_entry"));
             }
+        }
+        if self.package_sha256
+            != Self::compute_package_sha256(&self.package_id, &self.package_version, &self.entries)
+        {
+            return Err(DatasetError::InvalidInput("package_sha256_mismatch"));
         }
         Ok(())
     }
@@ -364,17 +392,16 @@ impl PackageDigestManifest {
     pub fn from_artifact_bytes(
         package_id: &str,
         package_version: &str,
-        package_sha256: &str,
         artifacts: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Self, DatasetError> {
-        let entries = artifacts
+        let entries: BTreeMap<String, String> = artifacts
             .iter()
             .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
             .collect();
         let digest = Self {
             package_id: package_id.to_owned(),
             package_version: package_version.to_owned(),
-            package_sha256: package_sha256.to_owned(),
+            package_sha256: Self::compute_package_sha256(package_id, package_version, &entries),
             entries,
         };
         digest.validate()?;
