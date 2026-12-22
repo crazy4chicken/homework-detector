@@ -1,16 +1,17 @@
 {
   "fixture_id": "real-homework-samples-v1",
-  "fixture_version": "1.0.0",
+  "fixture_version": "1.1.0",
   "fixture_directory": "real-samples-v1",
-  "status": "provisional-agent-review",
+  "status": "human-adjudicated-development-fixture",
   "synthetic": false,
   "real_content": true,
   "real_content_note": "Unmodified excerpts from two user-supplied real answer files. No answer text was generated or rewritten by the importer. This is a development fixture, not a canonical locked package or acceptance evidence.",
   "annotation_provenance": {
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
-    "human_adjudication": false,
-    "description": "Labels and similarity measurements were produced by an AI coding agent comparing each candidate with the reference of the same sub-question/number, at the user's explicit direction. No human adjudication has occurred. Records are provisional and must be replaced or confirmed by human review before formal use.",
+    "human_adjudication": true,
+    "ai_assisted_preliminary_comparison": true,
+    "description": "An AI coding agent generated the initial similarity measurements and suggested labels by comparing each candidate with the reference of the same sub-question/number, at the user's explicit direction. Human adjudicator majunshiwoer stated in the session on 2026-12-22 that all 19 pairs were reviewed and confirmed, and selected the adjudicator name majunshiwoer. The final labels are human adjudications that confirm the AI-assisted initial comparison; each rationale records that assistance and confirmation.",
     "thresholds": {
       "copying_positive": {
         "normalized_sequence_ratio_at_least": 0.9,
@@ -22,7 +23,7 @@
       "low_similarity_code": "shared_source_negative with hard_negative_class CommonLibraryOrBoilerplate",
       "low_similarity_text": "unrelated_negative"
     },
-    "label_rule_note": "This provisional rule was requested by the user for this fixture. It is not a replacement for the repository ontology and must never create or upgrade a label in a formally accepted dataset; copying_positive was not assigned to any pair."
+    "label_rule_note": "The initial AI-assisted suggestion rule was requested by the user for this fixture and reviewed by the human adjudicator. It is not a replacement for the repository ontology and must never create or upgrade a label in a formally accepted dataset; copying_positive was not assigned to any pair."
   },
   "source_provenance": {
     "files": [
@@ -46,12 +47,12 @@
   "generation_provenance": {
     "generator_name": "homework-datasets/real-samples-importer/1",
     "generator_source": "datasets/scripts/generate_real_samples.py",
-    "generator_source_sha256": "1d8e2139399dc967642d6488c81d8e0f523e0142b3226cff40cf9cd412300077",
+    "generator_source_sha256": "05541744cb076a9c15b36465b52e38271a0ee49281e5abd97b82b45706ee3b01",
     "command": "python datasets/scripts/generate_real_samples.py --check",
     "deterministic": true,
     "seed": null,
     "generated_on": "2026-12-22",
-    "method": "Deterministic extraction, hashing, formatting and similarity measurement over the two byte-exact real source files. Adjudication rationales are generated from the provisional label rule and measured values; answer content is never generated. Labels are provisional AI-agent comparisons and not a human adjudication."
+    "method": "Deterministic extraction, hashing, formatting and similarity measurement over the two byte-exact real source files. Adjudication rationales are generated from the confirmed label rule and measured values; answer content is never generated. The initial labels were AI-assisted suggestions, reviewed and confirmed by human adjudicator majunshiwoer on 2026-12-22."
   },
   "ontology_version": "homework-ontology/1",
   "label_values": [
@@ -76,13 +77,13 @@
   "coverage_features": [
     "19 real answer pairs across 3 Chinese natural-language sub-questions and 4 C++ rotateRight implementations",
     "source bytes preserved from a UTF-8 LF original answer file and a UTF-8 CRLF comparison answer file",
-    "provisional automated labels covering uncertain, unrelated_negative and shared_source_negative",
+    "human-confirmed labels covering uncertain, unrelated_negative and shared_source_negative (AI-assisted initial comparison recorded in rationales)",
     "per-pair normalized similarity metrics recorded in similarity_analysis",
     "per-example strata tags with unavailable cohort and assignment metadata marked unknown/short_answer"
   ],
   "usage_restrictions": [
-    "development-only provisional fixture; not M1/M2 acceptance evidence",
-    "labels are AI-agent provisional review, not human adjudication; not for formal training, calibration, threshold fitting, or evaluation claims",
+    "development-only fixture; not a canonical seven-artifact package, not M1/M2 acceptance evidence, and not a grouped split lock",
+    "labels are human adjudications by majunshiwoer on 2026-12-22 confirming AI-assisted initial comparisons; retain the ai-assisted and development-only provenance",
     "contains no copying_positive or permitted_collaboration_negative rows and covers none of those classes",
     "no locked-test data, no resolver access, and no claim that a score proves copying"
   ],
@@ -509,10 +510,10 @@
   "artifact_sha256": {
     "exchange.json": "3174510b318c7e7dadc950501eed31bd3ffc9ff8738992f6657c15248250cfbf",
     "companion_metadata.json": "2ab87a17bfda7590593fe56afe6c5bd2248b7c558e0f19eb3c9f9d98ee0820fd",
-    "adjudications.json": "8e606480150f4afcb7f316eb185a53b74c182c946f8630fbe1b37d056f5f6085",
+    "adjudications.json": "ecb224bbbec2a31dba5ac9ff19351cedf05a6ecb8efb94736ae60c74fb58d8eb",
     "content_manifest.json": "df6ef998f07d8fca169a8e4f8586967c943a36859287ef36147b66f6b2778cc8",
     "strata.json": "84a4d79d90cbf553273eb0587a5ff0c540b1b475daa95f719fa3b5697f5485d4",
-    "checksum_note": "SHA-256 over the exact bytes of this fixture file. Content is real, but labels are provisional automated review by an AI coding agent, not human adjudications."
+    "checksum_note": "SHA-256 over the exact bytes of this fixture file. Content is real; labels are human adjudications by majunshiwoer on 2026-12-22 confirming AI-assisted initial comparisons."
   },
   "artifact_hash_verification": "Recompute SHA-256 over the exact bytes of each named file and every content file; this manifest does not contain its own hash. Raw source hashes are in source_provenance."
 }

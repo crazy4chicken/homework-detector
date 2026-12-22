@@ -163,7 +163,7 @@ class DatasetsSyntheticDevelopmentFixtureTests(unittest.TestCase):
 
 
 class DatasetsRealAnswerSampleFixtureTests(unittest.TestCase):
-    """Real answer text/code in the historical fixture layout with provisional AI labels."""
+    """Real answer text/code in the historical fixture layout with human-confirmed labels."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -174,15 +174,18 @@ class DatasetsRealAnswerSampleFixtureTests(unittest.TestCase):
             entry["file_id"]: entry for entry in cls.fixture["content_manifest"]["files"]
         }
 
-    def test_real_fixture_declares_provisional_agent_labels_and_real_content(self) -> None:
+    def test_real_fixture_declares_human_adjudication_and_ai_assistance(self) -> None:
         manifest = self.manifest
         self.assertTrue(manifest["real_content"])
         self.assertFalse(manifest["synthetic"])
-        self.assertEqual(manifest["status"], "provisional-agent-review")
+        self.assertEqual(manifest["status"], "human-adjudicated-development-fixture")
         provenance = manifest["annotation_provenance"]
-        self.assertFalse(provenance["human_adjudication"])
-        self.assertEqual(provenance["adjudicator"], "ai-coding-agent-provisional-review")
-        self.assertIn("not a human adjudication", manifest["generation_provenance"]["method"].lower())
+        self.assertTrue(provenance["human_adjudication"])
+        self.assertTrue(provenance["ai_assisted_preliminary_comparison"])
+        self.assertEqual(provenance["adjudicator"], "majunshiwoer")
+        self.assertEqual(provenance["adjudicated_on"], "2026-12-22")
+        self.assertIn("ai-assisted", manifest["generation_provenance"]["method"].lower())
+        self.assertIn("human adjudicator majunshiwoer", manifest["generation_provenance"]["method"])
         self.assertIn("development-only", " ".join(manifest["usage_restrictions"]))
 
     def test_real_fixture_contains_nineteen_pairs_and_byte_exact_content(self) -> None:
@@ -238,11 +241,12 @@ class DatasetsRealAnswerSampleFixtureTests(unittest.TestCase):
         annotations = self.fixture["adjudications"]
         for example in examples:
             annotation = annotations[self.fixture["companion"][example.example_id].adjudication_id]
-            self.assertEqual(annotation["adjudicator"], "ai-coding-agent-provisional-review")
+            self.assertEqual(annotation["adjudicator"], "majunshiwoer")
             self.assertEqual(annotation["definition_version"], "homework-ontology/1")
             self.assertEqual(annotation["adjudicated_on"], "2026-12-22")
             self.assertTrue(annotation["rationale"])
-            self.assertIn("not a human adjudication", annotation["rationale"].lower())
+            self.assertIn("ai-assisted initial comparison", annotation["rationale"].lower())
+            self.assertIn("human adjudicator majunshiwoer reviewed and confirmed", annotation["rationale"])
             self.assertEqual(len(annotation["supporting_spans"]), 2)
             for span in annotation["supporting_spans"]:
                 entry = self.files[span["file_id"]]
@@ -271,8 +275,8 @@ class DatasetsRealAnswerSampleFixtureTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(raw).hexdigest(), recorded[name], name)
         self.assertEqual(
             recorded["checksum_note"],
-            "SHA-256 over the exact bytes of this fixture file. Content is real, "
-            "but labels are provisional automated review by an AI coding agent, not human adjudications.",
+            "SHA-256 over the exact bytes of this fixture file. Content is real; labels are human "
+            "adjudications by majunshiwoer on 2026-12-22 confirming AI-assisted initial comparisons.",
         )
         pairs = self.manifest["similarity_analysis"]["pairs"]
         self.assertEqual(len(pairs), 19)

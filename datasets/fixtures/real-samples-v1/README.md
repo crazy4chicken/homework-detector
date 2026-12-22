@@ -1,6 +1,6 @@
-# real-samples-v1 —— 真实答题样本开发夹具（AI 初步对比标注）
+# real-samples-v1 —— 真实答题样本开发夹具（人工复核确认的裁决）
 
-状态：**真实内容、AI 代理初步标注、仅用于开发**。本夹具把两份真实答题文件整理到与同目录合成夹具相同的历史开发夹具格式中，便于模型侧按现有方式读取和核对。它不是正式 canonical 数据包，不能作为 M1/M2 验收证据，也不能用于正式训练、校准、阈值拟合或评估结论。
+状态：**真实内容、人工裁决、仅用于开发**。本夹具把两份真实答题文件整理到与同目录合成夹具相同的历史开发夹具格式中，便于模型侧按现有方式读取和核对。它不是正式 canonical 数据包，不能作为 M1/M2 验收证据；其中的临时切分和分层标记也不是正式分组切分锁或评估切片证据。
 
 ## 数据来源与整理方式
 
@@ -10,24 +10,24 @@
 - 共 **19 对**：Q1 的 1/2/3 小问各有 3 份候选与同小问原答案配对（9 对）；Q2 的编号 1/2/3/4 各有 2/3/2/3 份候选实现与同编号原实现配对（10 对）。共 26 份提交、26 个内容文件，每份提交一个文件。
 - `source_group_id`（`real-group-q1-1` … `real-group-q2-4`）只表示比较时共用的参照答案，不声称候选之间具有共同作者或共同来源。
 
-## 标签与相似度：代理初步审查，不是人工裁决
+## 标签与相似度：AI 辅助对比，人工复核确认
 
-标注由 AI 编码代理按用户明确要求，对每对“同小问/同编号的原答案—候选答案”做文本/代码对比后生成。`adjudications.json` 的裁决者为 `ai-coding-agent-provisional-review`，并明确不是人工裁决；所有记录都是临时的，正式使用前必须由人工复核。相似度只是分析元数据，不是模型输出，也不能证明抄袭。
+初步对比由 AI 编码代理按用户明确要求完成：对每对“同小问/同编号的原答案—候选答案”做文本/代码对比，给出相似度指标和初始标签建议。人工裁决者 `majunshiwoer` 于 2026-12-22 复核并确认了全部 19 对的最终标签及硬负类；`adjudications.json` 的裁决者为 `majunshiwoer`，每条理由都如实写明“AI 辅助初步对比生成建议，经人工复核确认”。相似度只是分析元数据，不是模型输出，也不能证明抄袭。
 
 每对的指标完整记录在 `manifest.json` 的 `similarity_analysis.pairs`：
 
 - 文本：Unicode 小写后只保留字母和数字，计算 `difflib.SequenceMatcher` 序列相似度、最长公共归一化子串、5-gram Jaccard 与包含率。
 - 代码：去掉 `//`、`/* */` 注释及全部空白后的字符序列相似度、标识符/数字/标点 token 序列相似度、最长公共归一化子串、5-gram 指标。
-- 临时阈值：归一化序列相似度 ≥ 0.90 且最长公共归一化子串 ≥ 200 字符才标 `copying_positive`（本题没有配对满足）；≥ 0.50 标 `uncertain`；低于 0.50 的文本标 `unrelated_negative`，代码标 `shared_source_negative` 且硬负类为 `CommonLibraryOrBoilerplate`（重合限于题目要求的 C++ 接口和空指针检查等通用样板）。
+- AI 初步建议所用阈值：归一化序列相似度 ≥ 0.90 且最长公共归一化子串 ≥ 200 字符才建议 `copying_positive`（本题没有配对满足）；≥ 0.50 建议 `uncertain`；低于 0.50 的文本建议 `unrelated_negative`，代码建议 `shared_source_negative` 且硬负类为 `CommonLibraryOrBoilerplate`（重合限于题目要求的 C++ 接口和空指针检查等通用样板）。以上建议均由人工裁决者复核确认；正式训练和评估不得按阈值自动生成标签。
 
-本夹具实际标签分布：`uncertain` 11 对、`unrelated_negative` 6 对、`shared_source_negative` 2 对、`copying_positive` 0 对、`permitted_collaboration_negative` 0 对。硬负类仅使用 `CommonLibraryOrBoilerplate` 2 对；其余硬负类未覆盖。`uncertain` 的中文近似改写或代码结构重合原因无法仅凭两份文件确认，保留待人工复核；没有任何一对达到正例阈值，也没有把相似度当作抄袭结论。
+本夹具实际标签分布：`uncertain` 11 对、`unrelated_negative` 6 对、`shared_source_negative` 2 对、`copying_positive` 0 对、`permitted_collaboration_negative` 0 对。硬负类仅使用 `CommonLibraryOrBoilerplate` 2 对；其余硬负类未覆盖。`uncertain` 的中文近似改写或代码结构重合原因无法仅凭两份文件确认，经人工复核仍保留 `uncertain`；没有任何一对达到正例阈值，也没有把相似度当作抄袭结论。
 
 ## 文件
 
-- `manifest.json` —— 真实内容声明、来源与提取范围、AI 标注来源与阈值、相似度分析、计数与产物哈希。
+- `manifest.json` —— 真实内容声明、来源与提取范围、人工裁决与 AI 辅助初步对比的来源说明、相似度分析、计数与产物哈希。
 - `exchange.json` —— 仅含六字段的 exchange 行：`example_id`、`left_id`、`right_id`、`label`、`split`、`source_group_id`。全部 `synthetic = false`；`split = train` 只是开发阶段的占位标记，不代表正式分组切分或测试隔离证明。
 - `companion_metadata.json` —— 按 `example_id` 索引，含 `hard_negative_class`、`synthetic`（均为 `false`）和 `adjudication_id`。
-- `adjudications.json` —— AI 代理的临时裁决记录，包含裁决者、日期、定义版本、理由及两侧整文件支撑 span（原始字节区间 `[0, byte_length)`）。
+- `adjudications.json` —— 人工裁决记录，裁决者为 `majunshiwoer`，包含日期、定义版本、理由及两侧整文件支撑 span（原始字节区间 `[0, byte_length)`）；理由中保留 AI 辅助初步对比的来源说明。
 - `content_manifest.json` —— 26 个真实内容文件及其原始字节哈希和长度，`synthetic = false`。
 - `strata.json` —— 每个示例的 `modality`、`language`、`length_regime`、`cohort_size_regime`、`group_size_regime`、`assignment_family`。来源文件未提供 cohort 规模等真实属性，相应值明确写为 `unknown`；这些标签不是正式切片证据。
 - `content/` —— 从原始文件按行区间切出的真实答案与代码，未改写、未截断。

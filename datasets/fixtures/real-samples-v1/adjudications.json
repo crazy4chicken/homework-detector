@@ -1,10 +1,10 @@
 {
   "real-adj-001": {
     "adjudication_id": "real-adj-001",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. The two Chinese answers to the same sub-question have normalized sequence ratio 0.562 (longest common normalized run 13 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. The two Chinese answers to the same sub-question have normalized sequence ratio 0.562 (longest common normalized run 13 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -25,10 +25,10 @@
   },
   "real-adj-002": {
     "adjudication_id": "real-adj-002",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized text sequence ratio 0.395 is below the 0.50 review threshold and the longest common normalized run is only 13 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.395 is below the 0.50 review threshold and the longest common normalized run is only 13 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
     "supporting_spans": [
       {
         "side": "left",
@@ -49,10 +49,10 @@
   },
   "real-adj-003": {
     "adjudication_id": "real-adj-003",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized text sequence ratio 0.493 is below the 0.50 review threshold and the longest common normalized run is only 13 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.493 is below the 0.50 review threshold and the longest common normalized run is only 13 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
     "supporting_spans": [
       {
         "side": "left",
@@ -73,10 +73,10 @@
   },
   "real-adj-004": {
     "adjudication_id": "real-adj-004",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. The two Chinese answers to the same sub-question have normalized sequence ratio 0.511 (longest common normalized run 10 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. The two Chinese answers to the same sub-question have normalized sequence ratio 0.511 (longest common normalized run 10 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -97,10 +97,10 @@
   },
   "real-adj-005": {
     "adjudication_id": "real-adj-005",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized text sequence ratio 0.268 is below the 0.50 review threshold and the longest common normalized run is only 7 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.268 is below the 0.50 review threshold and the longest common normalized run is only 7 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
     "supporting_spans": [
       {
         "side": "left",
@@ -121,10 +121,10 @@
   },
   "real-adj-006": {
     "adjudication_id": "real-adj-006",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized text sequence ratio 0.275 is below the 0.50 review threshold and the longest common normalized run is only 5 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.275 is below the 0.50 review threshold and the longest common normalized run is only 5 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
     "supporting_spans": [
       {
         "side": "left",
@@ -145,10 +145,10 @@
   },
   "real-adj-007": {
     "adjudication_id": "real-adj-007",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. The two Chinese answers to the same sub-question have normalized sequence ratio 0.657 (longest common normalized run 17 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. The two Chinese answers to the same sub-question have normalized sequence ratio 0.657 (longest common normalized run 17 chars), above the 0.50 review threshold. The shared structure and wording may reflect the same textbook explanation, a close paraphrase, or copying; the supplied files contain no source or collaboration evidence. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -169,10 +169,10 @@
   },
   "real-adj-008": {
     "adjudication_id": "real-adj-008",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized text sequence ratio 0.399 is below the 0.50 review threshold and the longest common normalized run is only 6 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.399 is below the 0.50 review threshold and the longest common normalized run is only 6 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
     "supporting_spans": [
       {
         "side": "left",
@@ -193,10 +193,10 @@
   },
   "real-adj-009": {
     "adjudication_id": "real-adj-009",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized text sequence ratio 0.409 is below the 0.50 review threshold and the longest common normalized run is only 10 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized text sequence ratio 0.409 is below the 0.50 review threshold and the longest common normalized run is only 10 chars. Both answers explain the same textbook concepts in largely different wording; no notable verbatim overlap or contrary evidence was found.",
     "supporting_spans": [
       {
         "side": "left",
@@ -217,10 +217,10 @@
   },
   "real-adj-010": {
     "adjudication_id": "real-adj-010",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.712 (token sequence ratio 0.726; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.712 (token sequence ratio 0.726; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -241,10 +241,10 @@
   },
   "real-adj-011": {
     "adjudication_id": "real-adj-011",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.716 (token sequence ratio 0.718; longest common normalized run 99 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.716 (token sequence ratio 0.718; longest common normalized run 99 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -265,10 +265,10 @@
   },
   "real-adj-012": {
     "adjudication_id": "real-adj-012",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.438 is below the 0.50 review threshold. The observed overlap is confined to C++ interface boilerplate required by the exercise (class Solution, ListNode* rotateRight(ListNode*, int), nullptr/NULL checks and standard linked-list idioms), which is explainable by a common starter or common library idiom. No evidence beyond that boilerplate warrants copying review; hard class CommonLibraryOrBoilerplate.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.438 is below the 0.50 review threshold. The observed overlap is confined to C++ interface boilerplate required by the exercise (class Solution, ListNode* rotateRight(ListNode*, int), nullptr/NULL checks and standard linked-list idioms), which is explainable by a common starter or common library idiom. No evidence beyond that boilerplate warrants copying review; hard class CommonLibraryOrBoilerplate.",
     "supporting_spans": [
       {
         "side": "left",
@@ -289,10 +289,10 @@
   },
   "real-adj-013": {
     "adjudication_id": "real-adj-013",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.520 (token sequence ratio 0.510; longest common normalized run 83 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.520 (token sequence ratio 0.510; longest common normalized run 83 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -313,10 +313,10 @@
   },
   "real-adj-014": {
     "adjudication_id": "real-adj-014",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.571 (token sequence ratio 0.483; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.571 (token sequence ratio 0.483; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -337,10 +337,10 @@
   },
   "real-adj-015": {
     "adjudication_id": "real-adj-015",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.599 (token sequence ratio 0.597; longest common normalized run 84 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.599 (token sequence ratio 0.597; longest common normalized run 84 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -361,10 +361,10 @@
   },
   "real-adj-016": {
     "adjudication_id": "real-adj-016",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.737 (token sequence ratio 0.773; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.737 (token sequence ratio 0.773; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -385,10 +385,10 @@
   },
   "real-adj-017": {
     "adjudication_id": "real-adj-017",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.772 (token sequence ratio 0.755; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.772 (token sequence ratio 0.755; longest common normalized run 65 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
@@ -409,10 +409,10 @@
   },
   "real-adj-018": {
     "adjudication_id": "real-adj-018",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.493 is below the 0.50 review threshold. The observed overlap is confined to C++ interface boilerplate required by the exercise (class Solution, ListNode* rotateRight(ListNode*, int), nullptr/NULL checks and standard linked-list idioms), which is explainable by a common starter or common library idiom. No evidence beyond that boilerplate warrants copying review; hard class CommonLibraryOrBoilerplate.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.493 is below the 0.50 review threshold. The observed overlap is confined to C++ interface boilerplate required by the exercise (class Solution, ListNode* rotateRight(ListNode*, int), nullptr/NULL checks and standard linked-list idioms), which is explainable by a common starter or common library idiom. No evidence beyond that boilerplate warrants copying review; hard class CommonLibraryOrBoilerplate.",
     "supporting_spans": [
       {
         "side": "left",
@@ -433,10 +433,10 @@
   },
   "real-adj-019": {
     "adjudication_id": "real-adj-019",
-    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicator": "majunshiwoer",
     "adjudicated_on": "2026-12-22",
     "definition_version": "homework-ontology/1",
-    "rationale": "Provisional automated comparison by an AI coding agent at the user's direction; this is not a human adjudication. Normalized C++ sequence ratio 0.757 (token sequence ratio 0.754; longest common normalized run 95 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. Keep uncertain pending human review.",
+    "rationale": "AI-assisted initial comparison generated the suggested label and metrics; human adjudicator majunshiwoer reviewed and confirmed this label on 2026-12-22. Normalized C++ sequence ratio 0.757 (token sequence ratio 0.754; longest common normalized run 95 chars) is above the 0.50 review threshold. Beyond the required class/method signature and null checks, this candidate shares algorithm structure or wording with the paired reference. The supplied files cannot distinguish independent standard solutions from copying. The confirmed adjudication keeps this pair uncertain.",
     "supporting_spans": [
       {
         "side": "left",
