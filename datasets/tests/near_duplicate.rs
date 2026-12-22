@@ -65,3 +65,32 @@ fn near_duplicate_uses_nfkc_casefold_and_whitespace_stripping() {
         .expect("short unequal sequences");
     assert!(short_unequal.edges.is_empty());
 }
+
+#[test]
+fn near_duplicate_applies_exact_ninety_percent_threshold_and_cross_file_maximum() {
+    // A has 10 distinct 5-grams; B shares exactly 9, so 10*9 >= 9*10.
+    let at_threshold = detect_near_duplicates(&documents(&[
+        ("a", "abcdefghijklmn"),
+        ("b", "bcdefghijklmn"),
+    ]))
+    .unwrap();
+    assert_eq!(at_threshold.edges.len(), 1);
+    // C shares only 8 of A's 10 grams, so it must not be an edge with A.
+    let below = detect_near_duplicates(&documents(&[
+        ("a", "abcdefghijklmn"),
+        ("c", "cdefghijklmn"),
+    ]))
+    .unwrap();
+    assert!(below.edges.is_empty());
+
+    let mut multi = documents(&[("left", "alpha beta gamma delta epsilon")]);
+    multi.insert(
+        "right".to_owned(),
+        vec![
+            b"completely unrelated".to_vec(),
+            b"alpha beta gamma delta epsilon".to_vec(),
+        ],
+    );
+    let result = detect_near_duplicates(&multi).unwrap();
+    assert_eq!(result.edges.len(), 1);
+}

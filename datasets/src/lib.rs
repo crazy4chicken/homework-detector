@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod bundle;
 mod canonical;
@@ -64,6 +64,13 @@ pub const NEAR_DUPLICATE_VERSION: &str = "homework-datasets/near-duplicate/v1";
 pub enum PackageKind {
     Full,
     DevelopmentSubset,
+}
+
+/// Explicit held-out split input: unit kind plus forced-to-test example ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldOutInput {
+    pub unit_kind: HeldOutUnitKind,
+    pub example_ids: BTreeSet<String>,
 }
 
 impl PackageKind {
