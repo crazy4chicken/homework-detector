@@ -692,6 +692,15 @@ fn split_is_reproducible_order_independent_and_seed_sensitive() {
     let reversed = assign_result(&reversed_dataset, &first_policy)
         .expect("reordered input with the same policy should split");
     assert_eq!(splits_by_example(&first), splits_by_example(&reversed));
+    assert_eq!(first.exchange.examples, reversed.exchange.examples);
+    assert_eq!(first.metadata, reversed.metadata);
+    assert!(
+        first
+            .exchange
+            .examples
+            .windows(2)
+            .all(|pair| { pair[0].example_id.as_bytes() <= pair[1].example_id.as_bytes() })
+    );
 
     let other_seed =
         assign_result(&dataset, &policy("seed-beta")).expect("the other fixture seed should split");

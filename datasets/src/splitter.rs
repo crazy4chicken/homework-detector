@@ -560,19 +560,21 @@ impl DeterministicGroupedSplitter {
             ),
         ]);
 
+        let mut exchange_rows: Vec<SplitExample> = examples
+            .iter()
+            .enumerate()
+            .map(|(index, example)| SplitExample {
+                example_id: example.example_id.clone(),
+                left_id: example.left_id.clone(),
+                right_id: example.right_id.clone(),
+                label: example.label,
+                split: assignment[index],
+                source_group_id: example.source_group_id.clone(),
+            })
+            .collect();
+        exchange_rows.sort_by(|left, right| left.example_id.cmp(&right.example_id));
         let exchange = DatasetSplitExchange {
-            examples: examples
-                .iter()
-                .enumerate()
-                .map(|(index, example)| SplitExample {
-                    example_id: example.example_id.clone(),
-                    left_id: example.left_id.clone(),
-                    right_id: example.right_id.clone(),
-                    label: example.label,
-                    split: assignment[index],
-                    source_group_id: example.source_group_id.clone(),
-                })
-                .collect(),
+            examples: exchange_rows,
         };
         let mut metadata = BTreeMap::new();
         let component_id_by_example: BTreeMap<&str, &str> = components
