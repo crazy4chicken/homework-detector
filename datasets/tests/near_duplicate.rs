@@ -26,6 +26,15 @@ fn near_duplicate_normalization_and_cluster_id_are_deterministic() {
         result.units[0].id,
         "near-duplicate-cluster-3da4c9953d8d09c81b41b136e00192cad22164170bb4c48aaa8401eed4bf5316"
     );
+    assert_eq!(
+        result.memberships.get("a-example"),
+        Some(&result.units[0].id)
+    );
+    assert_eq!(
+        result.memberships.get("b-example"),
+        Some(&result.units[0].id)
+    );
+    assert!(!result.memberships.contains_key("c-example"));
 }
 
 #[test]

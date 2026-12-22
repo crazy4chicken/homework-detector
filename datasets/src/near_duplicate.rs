@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::sha256::sha256_hex;
 use crate::unicode_tables::{CASEFOLD, CCC, COMPOSE, NFKD};
-use crate::{DatasetError, LeakageUnit, LeakageUnitKind};
+use crate::{DatasetError, IngestedDataset, LeakageUnit, LeakageUnitKind};
 
 const SHINGLE_WIDTH: usize = 5;
 
@@ -180,6 +180,25 @@ pub struct NearDuplicateEdge {
 pub struct NearDuplicateResult {
     pub edges: Vec<NearDuplicateEdge>,
     pub units: Vec<LeakageUnit>,
+    pub memberships: BTreeMap<String, String>,
+}
+
+impl NearDuplicateResult {
+    /// Attach each detected cluster as a `NearDuplicateCluster` leakage unit on
+    /// its member examples before split assignment.
+    pub fn attach_to_dataset(&self, dataset: &mut IngestedDataset) {
+        for example in &mut dataset.examples {
+            if let Some(unit_id) = self.memberships.get(&example.example_id) {
+                let unit = LeakageUnit {
+                    kind: LeakageUnitKind::NearDuplicateCluster,
+                    id: unit_id.clone(),
+                };
+                if !example.leakage_units.contains(&unit) {
+                    example.leakage_units.push(unit);
+                }
+            }
+        }
+    }
 }
 
 /// Detect content-only near-duplicate edges and clusters over raw UTF-8 files.
@@ -217,6 +236,7 @@ pub fn detect_near_duplicates(
     }
     let mut visited = BTreeSet::new();
     let mut units = Vec::new();
+    let mut memberships = BTreeMap::new();
     for &id in &ids {
         if visited.contains(id) || !adjacency.contains_key(id) {
             continue;
@@ -241,9 +261,19 @@ pub fn detect_near_duplicates(
         }
         units.push(LeakageUnit {
             kind: LeakageUnitKind::NearDuplicateCluster,
-            id: format!("near-duplicate-cluster-{}", sha256_hex(&bytes)),
+            id: {
+                let unit_id = format!("near-duplicate-cluster-{}", sha256_hex(&bytes));
+                for member in &members {
+                    memberships.insert((*member).to_owned(), unit_id.clone());
+                }
+                unit_id
+            },
         });
     }
     units.sort();
-    Ok(NearDuplicateResult { edges, units })
+    Ok(NearDuplicateResult {
+        edges,
+        units,
+        memberships,
+    })
 }
