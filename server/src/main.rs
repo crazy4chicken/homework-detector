@@ -1,10 +1,17 @@
 use std::{
     env,
+    ffi::OsString,
+    fs,
+    io::{self, Read},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
+use homework_server::{
+    foundation::{Error, Store},
+    identity::{validate_provision, validate_revoke},
+};
 use tokio::net::TcpListener;
 
 const USAGE: &str = "用法：server --bind <loopback:port> [--web-dir <path>]";
@@ -19,36 +26,201 @@ enum ParseOutcome {
     Help,
 }
 
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, String> {
+enum TokenCommand {
+    Provision,
+    Revoke,
+}
+
+enum TokenInput {
+    Stdin,
+    File(PathBuf),
+}
+
+struct TokenCli {
+    command: TokenCommand,
+    db: PathBuf,
+    input: TokenInput,
+}
+
+fn parse_token_args(args: &[OsString]) -> Option<TokenCli> {
+    let (subcommand, rest) = args.split_first()?;
+    let command = match subcommand.to_str()? {
+        "provision" => TokenCommand::Provision,
+        "revoke" => TokenCommand::Revoke,
+        _ => return None,
+    };
+
+    let mut db: Option<PathBuf> = None;
+    let mut input: Option<TokenInput> = None;
+    let mut rest = rest.iter();
+
+    while let Some(arg) = rest.next() {
+        if let Some(text) = arg.to_str() {
+            if text == "--db" {
+                let value = rest.next()?;
+                if value.is_empty()
+                    || value.to_str().is_some_and(|value| value.starts_with('-'))
+                    || db.is_some()
+                {
+                    return None;
+                }
+                db = Some(PathBuf::from(value.as_os_str()));
+                continue;
+            }
+            if let Some(value) = text.strip_prefix("--db=") {
+                if value.is_empty() || db.is_some() {
+                    return None;
+                }
+                db = Some(PathBuf::from(value));
+                continue;
+            }
+            if text == "-" {
+                if input.is_some() {
+                    return None;
+                }
+                input = Some(TokenInput::Stdin);
+                continue;
+            }
+            if text.starts_with('-') {
+                return None;
+            }
+        }
+        if input.is_some() {
+            return None;
+        }
+        input = Some(TokenInput::File(PathBuf::from(arg.as_os_str())));
+    }
+
+    Some(TokenCli {
+        command,
+        db: db?,
+        input: input?,
+    })
+}
+
+fn validate_database_path(path: &Path) -> Result<(), Error> {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    if text.is_empty()
+        || text == ":memory:"
+        || (bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"file:"))
+    {
+        return Err(Error::Storage);
+    }
+    Ok(())
+}
+
+fn read_token_input(input: &TokenInput) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    match input {
+        TokenInput::Stdin => {
+            io::stdin()
+                .lock()
+                .read_to_end(&mut bytes)
+                .map_err(|_| Error::InvalidInput)?;
+        }
+        TokenInput::File(path) => {
+            // Reject directories, FIFOs, and devices before opening (opening a
+            // FIFO could block), then recheck the opened descriptor before
+            // reading. Replacing the prechecked path with another ordinary
+            // file between the two checks is accepted.
+            let pre_metadata = fs::metadata(path).map_err(|_| Error::InvalidInput)?;
+            if !pre_metadata.is_file() {
+                return Err(Error::InvalidInput);
+            }
+            let mut file = fs::File::open(path).map_err(|_| Error::InvalidInput)?;
+            let metadata = file.metadata().map_err(|_| Error::InvalidInput)?;
+            if !metadata.is_file() {
+                return Err(Error::InvalidInput);
+            }
+            file.read_to_end(&mut bytes)
+                .map_err(|_| Error::InvalidInput)?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn execute_token(cli: TokenCli) -> Result<&'static str, Error> {
+    let input = read_token_input(&cli.input)?;
+    match cli.command {
+        TokenCommand::Provision => {
+            validate_provision(&input)?;
+            validate_database_path(&cli.db)?;
+            let mut store = Store::create(&cli.db)?;
+            store.provision(&input)?;
+            Ok("provisioned")
+        }
+        TokenCommand::Revoke => {
+            validate_revoke(&input)?;
+            validate_database_path(&cli.db)?;
+            let mut store = Store::open(&cli.db)?;
+            store.revoke(&input)?;
+            Ok("revoked")
+        }
+    }
+}
+
+fn token_error_message(error: &Error) -> &'static str {
+    match error {
+        Error::InvalidInput => "invalid input",
+        Error::TokenExists => "token exists",
+        Error::TokenNotFound => "token not found",
+        Error::Storage => "storage error",
+        Error::Denied(_) => "storage error",
+    }
+}
+
+fn run_token_command(args: &[OsString]) -> ExitCode {
+    let Some(cli) = parse_token_args(args) else {
+        eprintln!("usage error");
+        return ExitCode::from(2);
+    };
+    match execute_token(cli) {
+        Ok(acknowledgement) => {
+            println!("{acknowledgement}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", token_error_message(&error));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParseOutcome, String> {
     let mut args = args.into_iter();
     let mut bind: Option<SocketAddr> = None;
     let mut web_dir: Option<PathBuf> = None;
     let mut help = false;
 
     while let Some(arg) = args.next() {
-        if arg == "--help" || arg == "-h" {
+        let Some(text) = arg.to_str() else {
+            return Err(format!("未知参数 `{}`", arg.to_string_lossy()));
+        };
+        if text == "--help" || text == "-h" {
             help = true;
             continue;
         }
 
-        let (flag, inline_value) = match arg.split_once('=') {
+        let (flag, inline_value) = match text.split_once('=') {
             Some((flag, value)) if flag == "--bind" || flag == "--web-dir" => {
                 (flag.to_owned(), Some(value.to_owned()))
             }
-            _ => (arg.clone(), None),
+            _ => (text.to_owned(), None),
         };
 
         match flag.as_str() {
             "--bind" => {
                 let value = match inline_value {
                     Some(value) => value,
-                    None => args
-                        .next()
-                        .ok_or_else(|| "--bind 需要提供 <loopback:port>".to_owned())?,
+                    None => match args.next() {
+                        Some(value) => value.to_string_lossy().into_owned(),
+                        None => return Err("--bind 需要提供 <loopback:port>".to_owned()),
+                    },
                 };
-                let addr: SocketAddr = value.parse().map_err(|_| {
-                    format!("无效的 --bind 地址 `{value}`；应为 <loopback:port>")
-                })?;
+                let addr: SocketAddr = value
+                    .parse()
+                    .map_err(|_| format!("无效的 --bind 地址 `{value}`；应为 <loopback:port>"))?;
                 if !addr.ip().is_loopback() {
                     return Err(format!("拒绝非回环 --bind 地址 `{addr}`"));
                 }
@@ -58,19 +230,27 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, St
             }
             "--web-dir" => {
                 let value = match inline_value {
-                    Some(value) => value,
-                    None => args
-                        .next()
-                        .ok_or_else(|| "--web-dir 需要提供 <path>".to_owned())?,
+                    Some(value) => {
+                        if value.is_empty() {
+                            return Err("--web-dir 路径不能为空".to_owned());
+                        }
+                        PathBuf::from(value)
+                    }
+                    None => {
+                        let value = args
+                            .next()
+                            .ok_or_else(|| "--web-dir 需要提供 <path>".to_owned())?;
+                        if value.is_empty() {
+                            return Err("--web-dir 路径不能为空".to_owned());
+                        }
+                        PathBuf::from(value)
+                    }
                 };
-                if value.is_empty() {
-                    return Err("--web-dir 路径不能为空".to_owned());
-                }
-                if web_dir.replace(PathBuf::from(value)).is_some() {
+                if web_dir.replace(value).is_some() {
                     return Err("--web-dir 只能指定一次".to_owned());
                 }
             }
-            _ => return Err(format!("未知参数 `{arg}`")),
+            _ => return Err(format!("未知参数 `{text}`")),
         }
     }
 
@@ -82,9 +262,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, St
     Ok(ParseOutcome::Run(Cli { bind, web_dir }))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let cli = match parse_args(env::args().skip(1)) {
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    if args.first().and_then(|arg| arg.to_str()) == Some("token") {
+        return run_token_command(&args[1..]);
+    }
+
+    let cli = match parse_args(args) {
         Ok(ParseOutcome::Run(cli)) => cli,
         Ok(ParseOutcome::Help) => {
             println!("{USAGE}");
@@ -96,6 +280,20 @@ async fn main() -> ExitCode {
         }
     };
 
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("启动异步运行时失败：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(serve(cli))
+}
+
+async fn serve(cli: Cli) -> ExitCode {
     let listener = match TcpListener::bind(cli.bind).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -127,7 +325,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<ParseOutcome, String> {
-        parse_args(args.iter().map(|arg| (*arg).to_owned()))
+        parse_args(args.iter().map(|arg| OsString::from(*arg)))
     }
 
     fn run_cli(args: &[&str]) -> Cli {
@@ -202,12 +400,8 @@ mod tests {
             error(&["--bind", "127.0.0.1:0", "--web-dir", "a", "--web-dir", "b"])
                 .contains("--web-dir 只能指定一次")
         );
-        assert!(
-            error(&["--bind", "127.0.0.1:0", "--web-dir"]).contains("--web-dir 需要提供")
-        );
-        assert!(
-            error(&["--bind", "127.0.0.1:0", "--web-dir="]).contains("--web-dir 路径不能为空")
-        );
+        assert!(error(&["--bind", "127.0.0.1:0", "--web-dir"]).contains("--web-dir 需要提供"));
+        assert!(error(&["--bind", "127.0.0.1:0", "--web-dir="]).contains("--web-dir 路径不能为空"));
         assert!(
             error(&["--bind", "127.0.0.1:0", "--web-dir", ""]).contains("--web-dir 路径不能为空")
         );
