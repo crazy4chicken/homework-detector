@@ -3,12 +3,34 @@
 //!
 //! The model evaluator computes metrics and ablations. This record packages
 //! those aggregate outputs with B's version, provenance, limitations, public
-//! summary, and cleanup reference. It never embeds raw submission content.
+//! summary, revision reason, and reproducibility manifest. It never embeds raw
+//! submission content.
 
 use std::collections::BTreeMap;
 
 use crate::validation::{is_sha256_hex, require_present};
-use crate::{DatasetError, EvaluationBundle, EvaluationRunRecord};
+use crate::{DatasetError, EvaluationBundle, EvaluationRunPlan, EvaluationRunRecord};
+
+const REQUIRED_ARTIFACT_VERSIONS: [&str; 9] = [
+    "pipeline_version",
+    "encoder_artifact_id",
+    "encoder_artifact_sha256",
+    "tokenizer_revision",
+    "normalization_version",
+    "chunking_version",
+    "scorer_version",
+    "calibration_version",
+    "threshold_policy_version",
+];
+const REQUIRED_HASH_ARTIFACTS: [&str; 2] = ["encoder_artifact_sha256", "evaluator_sha256"];
+const HARD_NEGATIVE_CLASS_NAMES: [&str; 6] = [
+    "StarterFileOrTemplate",
+    "CommonLibraryOrBoilerplate",
+    "CitedOrLicensedMaterial",
+    "PermittedGroupWork",
+    "PriorYearAuthorizedReuse",
+    "GeneratedCode",
+];
 
 /// Small dependency-free JSON-like value for aggregate evaluator report maps.
 /// Raw submission content must never be placed in these values.
@@ -75,6 +97,10 @@ fn require_lower_sha256(value: &str, reason: &'static str) -> Result<(), Dataset
 pub struct EvaluationReport {
     pub report_id: String,
     pub report_version: String,
+    /// Previous report version superseded by this report, if any.
+    pub supersedes_report_id: Option<String>,
+    /// Correction or version-change reason; required when superseding.
+    pub revision_reason: Option<String>,
     pub status: EvaluationReportStatus,
     pub bundle_id: String,
     pub bundle_version: String,
@@ -108,6 +134,24 @@ impl EvaluationReport {
     pub fn validate(&self) -> Result<(), DatasetError> {
         require_present(&self.report_id, "missing_report_id")?;
         require_present(&self.report_version, "missing_report_version")?;
+        match (&self.supersedes_report_id, &self.revision_reason) {
+            (Some(previous), Some(reason)) => {
+                require_present(previous, "empty_supersedes_report_id")?;
+                require_present(reason, "empty_revision_reason")?;
+                if previous == &self.report_id {
+                    return Err(DatasetError::InvalidInput("report_supersedes_itself"));
+                }
+            }
+            (Some(_), None) => {
+                return Err(DatasetError::InvalidInput("missing_revision_reason"));
+            }
+            (None, Some(_)) => {
+                return Err(DatasetError::InvalidInput(
+                    "revision_reason_without_superseded_report",
+                ));
+            }
+            (None, None) => {}
+        }
         require_present(&self.bundle_id, "missing_bundle_id")?;
         require_present(&self.bundle_version, "missing_bundle_version")?;
         require_lower_sha256(&self.bundle_sha256, "invalid_bundle_sha256")?;
@@ -127,6 +171,20 @@ impl EvaluationReport {
         for (name, version) in &self.artifact_versions {
             require_present(name, "empty_artifact_version_key")?;
             require_present(version, "empty_artifact_version_value")?;
+        }
+        for name in REQUIRED_ARTIFACT_VERSIONS {
+            if !self.artifact_versions.contains_key(name) {
+                return Err(DatasetError::InvalidInput("missing_artifact_version"));
+            }
+        }
+        if self.artifact_versions.get("evaluator_version") != Some(&self.evaluator_version) {
+            return Err(DatasetError::InvalidInput("report_evaluator_mismatch"));
+        }
+        for name in REQUIRED_HASH_ARTIFACTS {
+            let Some(value) = self.artifact_versions.get(name) else {
+                return Err(DatasetError::InvalidInput("missing_artifact_version"));
+            };
+            require_lower_sha256(value, "invalid_artifact_sha256")?;
         }
         for label in [
             "copying_positive",
@@ -162,6 +220,7 @@ impl EvaluationReport {
         for gap in &self.ablation_matrix_missing {
             require_present(gap, "empty_ablation_gap")?;
         }
+        validate_hard_negative_gaps(&self.hard_negative_fpr)?;
         if self.provenance.is_empty() {
             return Err(DatasetError::InvalidInput("missing_report_provenance"));
         }
@@ -195,6 +254,9 @@ impl EvaluationReport {
     pub fn validate_for_bundle(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
         self.validate()?;
         bundle.verify_split_proof_hashes()?;
+        if self.split != "test" {
+            return Err(DatasetError::InvalidInput("report_split_must_be_test"));
+        }
         if self.bundle_id != bundle.bundle_id || self.bundle_version != bundle.bundle_version {
             return Err(DatasetError::InvalidInput("report_bundle_mismatch"));
         }
@@ -222,6 +284,7 @@ impl EvaluationReport {
         if self.evaluator_version != plan.evaluator_version {
             return Err(DatasetError::InvalidInput("report_evaluator_mismatch"));
         }
+        validate_artifact_versions_against_plan(&self.artifact_versions, plan)?;
         if !self
             .run_record_ids
             .iter()
@@ -233,4 +296,103 @@ impl EvaluationReport {
         }
         Ok(())
     }
+}
+
+fn validate_artifact_versions_against_plan(
+    versions: &BTreeMap<String, String>,
+    plan: &EvaluationRunPlan,
+) -> Result<(), DatasetError> {
+    let expected = [
+        ("pipeline_version", plan.pipeline_version.as_str()),
+        ("encoder_artifact_id", plan.encoder_artifact_id.as_str()),
+        (
+            "encoder_artifact_sha256",
+            plan.encoder_artifact_sha256.as_str(),
+        ),
+        ("tokenizer_revision", plan.tokenizer_revision.as_str()),
+        ("normalization_version", plan.normalization_version.as_str()),
+        ("chunking_version", plan.chunking_version.as_str()),
+        ("scorer_version", plan.scorer_version.as_str()),
+        ("calibration_version", plan.calibration_version.as_str()),
+        (
+            "threshold_policy_version",
+            plan.threshold_policy_version.as_str(),
+        ),
+        ("evaluator_version", plan.evaluator_version.as_str()),
+        ("evaluator_sha256", plan.evaluator_sha256.as_str()),
+    ];
+    for (name, value) in expected {
+        if versions.get(name).map(String::as_str) != Some(value) {
+            return Err(DatasetError::InvalidInput(
+                "report_artifact_traceability_mismatch",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hard_negative_gaps(value: &ReportValue) -> Result<(), DatasetError> {
+    let ReportValue::Object(classes) = value else {
+        return Err(DatasetError::InvalidInput(
+            "hard_negative_fpr_must_be_object",
+        ));
+    };
+    for (class, estimate) in classes {
+        if !HARD_NEGATIVE_CLASS_NAMES.contains(&class.as_str()) {
+            return Err(DatasetError::InvalidInput("unknown_hard_negative_class"));
+        }
+        let ReportValue::Object(fields) = estimate else {
+            return Err(DatasetError::InvalidInput(
+                "hard_negative_estimate_must_be_object",
+            ));
+        };
+        let numeric_value = matches!(fields.get("value"), Some(ReportValue::Number(_)));
+        let n = match fields.get("n") {
+            Some(ReportValue::Number(number)) if *number >= 0.0 => *number,
+            _ => {
+                return Err(DatasetError::InvalidInput(
+                    "hard_negative_estimate_missing_count",
+                ));
+            }
+        };
+        let status_is_unavailable = match fields.get("status") {
+            Some(ReportValue::String(status)) => {
+                matches!(status.as_str(), "insufficient_data" | "unavailable")
+            }
+            _ => false,
+        };
+        if numeric_value {
+            if n == 0.0 || status_is_unavailable {
+                return Err(DatasetError::InvalidInput(
+                    "hard_negative_fpr_claimed_without_support",
+                ));
+            }
+            let Some(ReportValue::Number(value)) = fields.get("value") else {
+                return Err(DatasetError::InvalidInput(
+                    "hard_negative_estimate_must_be_object",
+                ));
+            };
+            if !(0.0..=1.0).contains(value) || status_is_unavailable {
+                return Err(DatasetError::InvalidInput("hard_negative_fpr_out_of_range"));
+            }
+        } else if !status_is_unavailable {
+            return Err(DatasetError::InvalidInput(
+                "hard_negative_estimate_must_be_object",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the report against both a sealed bundle and the frozen run record
+/// that produced it, including artifact-version traceability.
+pub fn validate_report_bundle_and_run(
+    report: &EvaluationReport,
+    bundle: &EvaluationBundle,
+    record: &EvaluationRunRecord,
+) -> Result<(), DatasetError> {
+    report.validate_for_bundle(bundle)?;
+    report.validate_for_run_record(record)?;
+    record.plan.validate_for_bundle(bundle)?;
+    Ok(())
 }

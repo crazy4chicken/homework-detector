@@ -11,8 +11,8 @@ use homework_datasets::{
     decode_annotations_json, decode_companion_metadata_json, decode_content_manifest_json,
     decode_exchange_json, decode_full_package_files, decode_package_files, decode_package_manifest,
     decode_split_proof_json, read_package_files, validate_annotations_and_companion,
-    validate_conflict_resolutions, validate_content_manifest, verify_package_digests,
-    write_package_files,
+    validate_conflict_resolutions, validate_content_manifest, validate_package_records,
+    verify_package_digests, write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -311,7 +311,9 @@ fn valid_companion() -> BTreeMap<String, PackageCompanionRecord> {
             hard_negative_class: None,
             synthetic: false,
             adjudication_id: "adj-1".to_owned(),
-            component_id: "component-fixture-1".to_owned(),
+            component_id:
+                "component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a"
+                    .to_owned(),
             stratum: ExampleStratum::default(),
             calibration_part: Some(CalibrationPart::Fit),
             generation_provenance: None,
@@ -535,7 +537,9 @@ fn annotations_json_serializes_sorted_annotations_and_conflict_history() {
 fn companion_metadata_json_serializes_stratum_and_provenance_fields() {
     let json = companion_metadata_to_json_string(&valid_companion());
     assert!(json.starts_with("{\"ex-1\":{"));
-    assert!(json.contains("\"component_id\":\"component-fixture-1\""));
+    assert!(json.contains(
+        "\"component_id\":\"component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a\""
+    ));
     assert!(json.contains("\"calibration_part\":\"fit\""));
     assert!(json.contains("\"generation_provenance\":null"));
     assert!(json.contains(
@@ -543,77 +547,203 @@ fn companion_metadata_json_serializes_stratum_and_provenance_fields() {
     ));
 }
 
-#[test]
-fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
-    let manifest = two_submission_manifest();
-    let annotations = valid_annotations();
-    let companion = valid_companion();
-    let content_manifest = ContentManifest {
-        entries: vec![
-            ContentManifestEntry {
-                example_id: "ex-1".to_owned(),
-                side: Side::Left,
-                file_id: "file-1".to_owned(),
+const COMPONENT_EX_1: &str =
+    "component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a";
+const COMPONENT_EX_2: &str =
+    "component-7315ef0c6934aba9b6998f38cd502191f786f78a71a8ea89e50f602047e89589";
+const COMPONENT_EX_3: &str =
+    "component-9827eb2165babc350e10ae70fc0a7a6679f462231fe69b39f48ffbf4c16520e5";
+
+struct FullFixture {
+    manifest: PackageManifest,
+    annotations: BTreeMap<String, PackageAnnotationRecord>,
+    companion: BTreeMap<String, PackageCompanionRecord>,
+    content_manifest: ContentManifest,
+    exchange: DatasetSplitExchange,
+    proof: SplitProof,
+    originals: BTreeMap<String, Vec<u8>>,
+}
+
+fn full_fixture() -> FullFixture {
+    let contents = ["abc", "def", "ghi", "jkl", "mno", "pqr"];
+    let hashes = [
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "cb8379ac2098aa165029e3938a51da0bcecfc008fd6795f401178647f96c5b34",
+        "50ae61e841fac4e8f9e40baf2ad36ec868922ea48368c18f9535e47db56dd7fb",
+        "268f277c6d766d31334fda0f7a5533a185598d269e61c76a805870244828a5f1",
+        "cf63b8eb216845d24edd4b249b146957b42199cd12759647df90cb57525b4e90",
+        "d24bd97b5fb24761112354dec329c70a5c6e2dedcc9a6df160eefd1d671efe56",
+    ];
+    let mut submissions = Vec::new();
+    let mut content_entries = Vec::new();
+    let mut originals = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut annotations = BTreeMap::new();
+    let mut companion = BTreeMap::new();
+    let splits = [Split::Train, Split::Calibration, Split::Test];
+    let labels = [
+        Label::CopyingPositive,
+        Label::SharedSourceNegative,
+        Label::UnrelatedNegative,
+    ];
+    for index in 0..3usize {
+        let example_id = format!("ex-{}", index + 1);
+        let left_submission = format!("submission-{}", index * 2 + 1);
+        let right_submission = format!("submission-{}", index * 2 + 2);
+        let left_content = contents[index * 2];
+        let right_content = contents[index * 2 + 1];
+        let left_hash = hashes[index * 2].to_owned();
+        let right_hash = hashes[index * 2 + 1].to_owned();
+        let left_path = format!("content/{example_id}-left.txt");
+        let right_path = format!("content/{example_id}-right.txt");
+        originals.insert(left_path.clone(), left_content.as_bytes().to_vec());
+        originals.insert(right_path.clone(), right_content.as_bytes().to_vec());
+        for (submission_id, side, file_id, path, bytes, digest) in [
+            (
+                left_submission.clone(),
+                Side::Left,
+                format!("file-{}a", index + 1),
+                left_path,
+                left_content,
+                left_hash.clone(),
+            ),
+            (
+                right_submission.clone(),
+                Side::Right,
+                format!("file-{}b", index + 1),
+                right_path,
+                right_content,
+                right_hash.clone(),
+            ),
+        ] {
+            submissions.push(PackageSubmission {
+                submission_id,
+                author_key: None,
                 cohort_id: "cohort-a".to_owned(),
-                content_sha256: SHA_ABC.to_owned(),
-                byte_length: 3,
-            },
-            ContentManifestEntry {
-                example_id: "ex-1".to_owned(),
-                side: Side::Right,
-                file_id: "file-2".to_owned(),
+                assignment_id: "assignment-1".to_owned(),
+                files: vec![PackageFileReference {
+                    file_id: file_id.clone(),
+                    path,
+                    media_type: "text".to_owned(),
+                    encoding: "utf-8".to_owned(),
+                    byte_length: bytes.len() as u64,
+                    content_sha256: digest.clone(),
+                }],
+            });
+            content_entries.push(ContentManifestEntry {
+                example_id: example_id.clone(),
+                side,
+                file_id,
                 cohort_id: "cohort-a".to_owned(),
-                content_sha256: SHA_ABC.to_owned(),
-                byte_length: 3,
+                content_sha256: digest,
+                byte_length: bytes.len() as u64,
+            });
+        }
+        let label = labels[index];
+        let hard_negative = if label == Label::SharedSourceNegative {
+            Some(HardNegativeClass::StarterFileOrTemplate)
+        } else {
+            None
+        };
+        rows.push(SplitExample {
+            example_id: example_id.clone(),
+            left_id: left_submission.clone(),
+            right_id: right_submission.clone(),
+            label,
+            split: splits[index],
+            source_group_id: format!("group-{}", index + 1),
+        });
+        let adjudication_id = format!("adj-{}", index + 1);
+        annotations.insert(
+            adjudication_id.clone(),
+            PackageAnnotationRecord {
+                adjudication_id: adjudication_id.clone(),
+                left_id: left_submission,
+                right_id: right_submission,
+                group_id: None,
+                label,
+                hard_negative_class: hard_negative,
+                adjudicator: "annotator-1".to_owned(),
+                adjudicated_on: "2026-12-21".to_owned(),
+                definition_version: "homework-ontology/1".to_owned(),
+                rationale: "Synthetic fixture annotation for package round-trip tests.".to_owned(),
+                supporting_spans: vec![
+                    SupportingSpan {
+                        side: Side::Left,
+                        file_id: format!("file-{}a", index + 1),
+                        content_sha256: hashes[index * 2].to_owned(),
+                        start_byte: 0,
+                        end_byte: 3,
+                    },
+                    SupportingSpan {
+                        side: Side::Right,
+                        file_id: format!("file-{}b", index + 1),
+                        content_sha256: hashes[index * 2 + 1].to_owned(),
+                        start_byte: 0,
+                        end_byte: 3,
+                    },
+                ],
             },
-        ],
+        );
+        companion.insert(
+            example_id,
+            PackageCompanionRecord {
+                hard_negative_class: hard_negative,
+                synthetic: false,
+                adjudication_id,
+                component_id: [COMPONENT_EX_1, COMPONENT_EX_2, COMPONENT_EX_3][index].to_owned(),
+                stratum: ExampleStratum::default(),
+                calibration_part: (splits[index] == Split::Calibration)
+                    .then_some(CalibrationPart::Fit),
+                generation_provenance: None,
+            },
+        );
+    }
+    submissions.sort_by(|left, right| left.submission_id.cmp(&right.submission_id));
+    let manifest = PackageManifest {
+        package_id: "package-fixture-1".to_owned(),
+        package_version: "1.0.0".to_owned(),
+        schema_version: "1".to_owned(),
+        package_kind: PackageKind::Full,
+        ontology_version: "homework-ontology/1".to_owned(),
+        scope: authorization(),
+        submissions,
     };
-    assert_eq!(
-        validate_content_manifest(&manifest, &calibration_exchange(), &content_manifest),
-        Ok(())
-    );
-    let mut missing_side = content_manifest.clone();
-    missing_side.entries.pop();
-    assert_eq!(
-        validate_content_manifest(&manifest, &calibration_exchange(), &missing_side).unwrap_err(),
-        DatasetError::InvalidInput("missing_side_content_reference")
-    );
-    let mut wrong_digest = content_manifest.clone();
-    wrong_digest.entries[0].content_sha256 = SHA_HELLO.to_owned();
-    assert_eq!(
-        validate_content_manifest(&manifest, &calibration_exchange(), &wrong_digest).unwrap_err(),
-        DatasetError::InvalidInput("content_descriptor_mismatch")
-    );
+    let exchange = DatasetSplitExchange { examples: rows };
     let proof = SplitProof {
         policy_version: "grouped-split/1".to_owned(),
         seed: "fixture-seed".to_owned(),
         ontology_version: "homework-ontology/1".to_owned(),
         near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
         counts_by_split: BTreeMap::from([
-            (Split::Train, 0),
+            (Split::Train, 1),
             (Split::Calibration, 1),
-            (Split::Test, 0),
+            (Split::Test, 1),
         ]),
-        unit_assignments: BTreeMap::new(),
+        unit_assignments: BTreeMap::from([
+            (Split::Train, Vec::new()),
+            (Split::Calibration, Vec::new()),
+            (Split::Test, Vec::new()),
+        ]),
         target_group_counts: BTreeMap::from([
-            (Split::Train, 0),
+            (Split::Train, 2),
             (Split::Calibration, 1),
             (Split::Test, 0),
         ]),
         actual_group_counts: BTreeMap::from([
-            (Split::Train, 0),
+            (Split::Train, 1),
             (Split::Calibration, 1),
-            (Split::Test, 0),
+            (Split::Test, 1),
         ]),
         target_example_counts: BTreeMap::from([
-            (Split::Train, 0),
+            (Split::Train, 2),
             (Split::Calibration, 1),
             (Split::Test, 0),
         ]),
         group_count_deviations: BTreeMap::from([
-            (Split::Train, 0),
+            (Split::Train, -1),
             (Split::Calibration, 0),
-            (Split::Test, 0),
+            (Split::Test, 1),
         ]),
         forced_constraints: Default::default(),
         hard_negative_class_counts: HardNegativeClass::ALL
@@ -621,11 +751,22 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
             .map(|class| {
                 (
                     class,
-                    BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]),
+                    BTreeMap::from([
+                        (Split::Train, 0),
+                        (
+                            Split::Calibration,
+                            if class == HardNegativeClass::StarterFileOrTemplate {
+                                1
+                            } else {
+                                0
+                            },
+                        ),
+                        (Split::Test, 0),
+                    ]),
                 )
             })
             .collect(),
-        calibration_fit_component_ids: vec!["component-fixture-1".to_owned()],
+        calibration_fit_component_ids: vec![COMPONENT_EX_2.to_owned()],
         calibration_check_component_ids: Vec::new(),
         calibration_fit_group_count: 1,
         calibration_check_group_count: 0,
@@ -645,22 +786,58 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
         source_package_sha256: None,
         source_split_proof_sha256: None,
     };
-    let originals = BTreeMap::from([
-        ("content/sample.txt".to_owned(), b"abc".to_vec()),
-        ("content/sample-2.txt".to_owned(), b"abc".to_vec()),
-    ]);
+    FullFixture {
+        manifest,
+        annotations,
+        companion,
+        content_manifest: ContentManifest {
+            entries: content_entries,
+        },
+        exchange,
+        proof,
+        originals,
+    }
+}
+
+#[test]
+fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
+    let FullFixture {
+        manifest,
+        annotations,
+        companion,
+        content_manifest,
+        exchange,
+        proof,
+        originals,
+    } = full_fixture();
+    assert_eq!(
+        validate_content_manifest(&manifest, &exchange, &content_manifest),
+        Ok(())
+    );
+    let mut missing_side = content_manifest.clone();
+    missing_side.entries.pop();
+    assert_eq!(
+        validate_content_manifest(&manifest, &exchange, &missing_side).unwrap_err(),
+        DatasetError::InvalidInput("missing_side_content_reference")
+    );
+    let mut wrong_digest = content_manifest.clone();
+    wrong_digest.entries[0].content_sha256 = SHA_HELLO.to_owned();
+    assert_eq!(
+        validate_content_manifest(&manifest, &exchange, &wrong_digest).unwrap_err(),
+        DatasetError::InvalidInput("content_descriptor_mismatch")
+    );
     let files = build_full_package_files(
         &manifest,
         &annotations,
         &companion,
         &content_manifest,
-        &calibration_exchange(),
+        &exchange,
         &proof,
         &[],
         &originals,
     )
     .expect("valid full package inputs should build");
-    assert_eq!(files.len(), 9);
+    assert_eq!(files.len(), 13);
     for root in [
         "manifest.json",
         "annotations.json",
@@ -698,7 +875,7 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
     );
     assert_eq!(
         decode_exchange_json(&files["exchange.json"]).unwrap(),
-        calibration_exchange()
+        exchange
     );
     assert_eq!(
         decode_content_manifest_json(&files["content_manifest.json"]).unwrap(),
@@ -723,7 +900,7 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
     assert_eq!(decoded_package.annotations, annotations);
     assert_eq!(decoded_package.companion, companion);
     assert_eq!(decoded_package.content_manifest, content_manifest);
-    assert_eq!(decoded_package.exchange, calibration_exchange());
+    assert_eq!(decoded_package.exchange, exchange);
     assert_eq!(decoded_package.split_proof, decoded_proof);
     assert_eq!(decoded_package.digests, verified);
     let subset = build_development_subset_files(&files, "package-fixture-subset", "1.0.1")
@@ -756,7 +933,10 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
     write_package_files(compat_root, &files)
         .expect("trimmed-resolver compatibility fixture should write");
     let mut tampered = files.clone();
-    tampered.get_mut("content/sample.txt").unwrap().push(b'x');
+    tampered
+        .get_mut("content/ex-1-left.txt")
+        .unwrap()
+        .push(b'x');
     assert_eq!(
         verify_package_digests(&tampered).unwrap_err(),
         DatasetError::InvalidInput("digest_mismatch")
@@ -925,10 +1105,26 @@ fn conflict_resolution_matches_the_resolving_annotation_record() {
         definition_version: "homework-ontology/1".to_owned(),
         rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
     };
-    let annotations = valid_annotations();
+    let mut annotations = valid_annotations();
+    let mut prior_one = annotations["adj-1"].clone();
+    prior_one.adjudication_id = "adj-old-1".to_owned();
+    prior_one.label = Label::UnrelatedNegative;
+    prior_one.hard_negative_class = Some(HardNegativeClass::StarterFileOrTemplate);
+    let mut prior_two = annotations["adj-1"].clone();
+    prior_two.adjudication_id = "adj-old-2".to_owned();
+    prior_two.label = Label::SharedSourceNegative;
+    prior_two.hard_negative_class = Some(HardNegativeClass::StarterFileOrTemplate);
+    annotations.insert("adj-old-1".to_owned(), prior_one);
+    annotations.insert("adj-old-2".to_owned(), prior_two);
     assert_eq!(
         validate_conflict_resolutions(&[resolution.clone()], &annotations),
         Ok(())
+    );
+    let mut ghost_prior = resolution.clone();
+    ghost_prior.prior_adjudication_ids[0] = "adj-ghost".to_owned();
+    assert_eq!(
+        validate_conflict_resolutions(&[ghost_prior], &annotations).unwrap_err(),
+        DatasetError::InvalidInput("unknown_prior_adjudication")
     );
     resolution.resolved_label = Label::UnrelatedNegative;
     assert_eq!(
@@ -947,4 +1143,306 @@ fn conflict_resolution_matches_the_resolving_annotation_record() {
         validate_conflict_resolutions(&[resolution], &annotations).unwrap_err(),
         DatasetError::InvalidInput("resolved_adjudication_is_prior")
     );
+}
+
+#[test]
+fn hardened_package_gate_rejects_leakage_proof_scope_conflict_and_annotation_violations() {
+    let base = full_fixture();
+    assert_eq!(
+        validate_package_records(
+            &base.manifest,
+            &base.annotations,
+            &base.companion,
+            &base.content_manifest,
+            &base.exchange,
+            &base.proof,
+            &[],
+        ),
+        Ok(())
+    );
+    let mut wrong_counts = full_fixture();
+    wrong_counts
+        .proof
+        .counts_by_split
+        .insert(Split::Calibration, 9);
+    assert_eq!(
+        validate_package_records(
+            &wrong_counts.manifest,
+            &wrong_counts.annotations,
+            &wrong_counts.companion,
+            &wrong_counts.content_manifest,
+            &wrong_counts.exchange,
+            &wrong_counts.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("split_proof_count_mismatch")
+    );
+    let mut wrong_actual_groups = full_fixture();
+    wrong_actual_groups
+        .proof
+        .actual_group_counts
+        .insert(Split::Train, 2);
+    wrong_actual_groups
+        .proof
+        .group_count_deviations
+        .insert(Split::Train, 0);
+    assert_eq!(
+        validate_package_records(
+            &wrong_actual_groups.manifest,
+            &wrong_actual_groups.annotations,
+            &wrong_actual_groups.companion,
+            &wrong_actual_groups.content_manifest,
+            &wrong_actual_groups.exchange,
+            &wrong_actual_groups.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("actual_group_count_mismatch")
+    );
+    let mut wrong_targets = full_fixture();
+    wrong_targets
+        .proof
+        .target_group_counts
+        .insert(Split::Train, 3);
+    wrong_targets
+        .proof
+        .group_count_deviations
+        .insert(Split::Train, -2);
+    assert_eq!(
+        validate_package_records(
+            &wrong_targets.manifest,
+            &wrong_targets.annotations,
+            &wrong_targets.companion,
+            &wrong_targets.content_manifest,
+            &wrong_targets.exchange,
+            &wrong_targets.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("target_group_count_mismatch")
+    );
+    let mut wrong_calibration = full_fixture();
+    wrong_calibration.proof.calibration_fit_component_ids = vec![COMPONENT_EX_3.to_owned()];
+    assert_eq!(
+        validate_package_records(
+            &wrong_calibration.manifest,
+            &wrong_calibration.annotations,
+            &wrong_calibration.companion,
+            &wrong_calibration.content_manifest,
+            &wrong_calibration.exchange,
+            &wrong_calibration.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("calibration_component_mismatch")
+    );
+    let mut wrong_hn = full_fixture();
+    wrong_hn
+        .proof
+        .hard_negative_class_counts
+        .get_mut(&HardNegativeClass::GeneratedCode)
+        .unwrap()
+        .insert(Split::Test, 1);
+    assert_eq!(
+        validate_package_records(
+            &wrong_hn.manifest,
+            &wrong_hn.annotations,
+            &wrong_hn.companion,
+            &wrong_hn.content_manifest,
+            &wrong_hn.exchange,
+            &wrong_hn.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("hard_negative_class_count_mismatch")
+    );
+    let mut wrong_component = full_fixture();
+    wrong_component
+        .companion
+        .get_mut("ex-1")
+        .unwrap()
+        .component_id =
+        "component-0000000000000000000000000000000000000000000000000000000000000000".to_owned();
+    assert_eq!(
+        validate_package_records(
+            &wrong_component.manifest,
+            &wrong_component.annotations,
+            &wrong_component.companion,
+            &wrong_component.content_manifest,
+            &wrong_component.exchange,
+            &wrong_component.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("component_id_mismatch")
+    );
+    let mut hard_negative_on_positive = full_fixture();
+    hard_negative_on_positive
+        .annotations
+        .get_mut("adj-1")
+        .unwrap()
+        .hard_negative_class = Some(HardNegativeClass::GeneratedCode);
+    hard_negative_on_positive
+        .companion
+        .get_mut("ex-1")
+        .unwrap()
+        .hard_negative_class = Some(HardNegativeClass::GeneratedCode);
+    assert_eq!(
+        validate_package_records(
+            &hard_negative_on_positive.manifest,
+            &hard_negative_on_positive.annotations,
+            &hard_negative_on_positive.companion,
+            &hard_negative_on_positive.content_manifest,
+            &hard_negative_on_positive.exchange,
+            &hard_negative_on_positive.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("hard_negative_on_positive_or_uncertain")
+    );
+    let mut orphan_annotation = full_fixture();
+    let mut orphan = orphan_annotation.annotations["adj-1"].clone();
+    orphan.adjudication_id = "adj-orphan".to_owned();
+    orphan.supporting_spans.clear();
+    orphan.adjudicated_on = "not-a-date".to_owned();
+    orphan_annotation
+        .annotations
+        .insert("adj-orphan".to_owned(), orphan);
+    assert!(matches!(
+        validate_package_records(
+            &orphan_annotation.manifest,
+            &orphan_annotation.annotations,
+            &orphan_annotation.companion,
+            &orphan_annotation.content_manifest,
+            &orphan_annotation.exchange,
+            &orphan_annotation.proof,
+            &[],
+        ),
+        Err(DatasetError::InvalidInput(_))
+    ));
+    let mut unauthorized_cross = full_fixture();
+    unauthorized_cross
+        .manifest
+        .scope
+        .cohort_ids
+        .push("cohort-b".to_owned());
+    unauthorized_cross
+        .manifest
+        .submissions
+        .iter_mut()
+        .find(|submission| submission.submission_id == "submission-2")
+        .unwrap()
+        .cohort_id = "cohort-b".to_owned();
+    assert_eq!(
+        validate_package_records(
+            &unauthorized_cross.manifest,
+            &unauthorized_cross.annotations,
+            &unauthorized_cross.companion,
+            &unauthorized_cross.content_manifest,
+            &unauthorized_cross.exchange,
+            &unauthorized_cross.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::Unauthorized
+    );
+    unauthorized_cross.manifest.scope.cross_cohort_authorized = true;
+    unauthorized_cross.content_manifest.entries[1].cohort_id = "cohort-b".to_owned();
+    assert_eq!(
+        validate_package_records(
+            &unauthorized_cross.manifest,
+            &unauthorized_cross.annotations,
+            &unauthorized_cross.companion,
+            &unauthorized_cross.content_manifest,
+            &unauthorized_cross.exchange,
+            &unauthorized_cross.proof,
+            &[],
+        ),
+        Ok(())
+    );
+    let mut shared_source_group = full_fixture();
+    shared_source_group.exchange.examples[2].source_group_id = "group-1".to_owned();
+    assert_eq!(
+        validate_package_records(
+            &shared_source_group.manifest,
+            &shared_source_group.annotations,
+            &shared_source_group.companion,
+            &shared_source_group.content_manifest,
+            &shared_source_group.exchange,
+            &shared_source_group.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::SplitLeakage
+    );
+    let mut shared_submission = full_fixture();
+    // Re-point ex-3 left side to submission-1's existing file so the manifest
+    // content reference remains structurally valid while the submission leaks.
+    shared_submission.exchange.examples[2].left_id = "submission-1".to_owned();
+    shared_submission
+        .annotations
+        .get_mut("adj-3")
+        .unwrap()
+        .left_id = "submission-1".to_owned();
+    for entry in &mut shared_submission.content_manifest.entries {
+        if entry.example_id == "ex-3" && entry.side == Side::Left {
+            entry.file_id = "file-1a".to_owned();
+            entry.content_sha256 = SHA_ABC.to_owned();
+        }
+    }
+    shared_submission
+        .manifest
+        .submissions
+        .retain(|submission| submission.submission_id != "submission-5");
+    shared_submission
+        .annotations
+        .get_mut("adj-3")
+        .unwrap()
+        .supporting_spans[0] = SupportingSpan {
+        side: Side::Left,
+        file_id: "file-1a".to_owned(),
+        content_sha256: SHA_ABC.to_owned(),
+        start_byte: 0,
+        end_byte: 3,
+    };
+    assert_eq!(
+        validate_package_records(
+            &shared_submission.manifest,
+            &shared_submission.annotations,
+            &shared_submission.companion,
+            &shared_submission.content_manifest,
+            &shared_submission.exchange,
+            &shared_submission.proof,
+            &[],
+        )
+        .unwrap_err(),
+        DatasetError::SplitLeakage
+    );
+    let mut conflicting_pair = full_fixture();
+    conflicting_pair.exchange.examples[1].left_id = "submission-1".to_owned();
+    conflicting_pair.exchange.examples[1].right_id = "submission-2".to_owned();
+    conflicting_pair.exchange.examples[1].source_group_id = "group-1".to_owned();
+    conflicting_pair
+        .annotations
+        .get_mut("adj-2")
+        .unwrap()
+        .left_id = "submission-1".to_owned();
+    conflicting_pair
+        .annotations
+        .get_mut("adj-2")
+        .unwrap()
+        .right_id = "submission-2".to_owned();
+    assert!(matches!(
+        validate_package_records(
+            &conflicting_pair.manifest,
+            &conflicting_pair.annotations,
+            &conflicting_pair.companion,
+            &conflicting_pair.content_manifest,
+            &conflicting_pair.exchange,
+            &conflicting_pair.proof,
+            &[],
+        ),
+        Err(DatasetError::InvalidInput(_)) | Err(DatasetError::SplitLeakage)
+    ));
 }

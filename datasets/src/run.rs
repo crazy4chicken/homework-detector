@@ -6,10 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::validation::{is_sha256_hex, require_present};
+use crate::validation::{is_lower_sha256_hex, require_present};
 use crate::{DatasetError, EvaluationBundle};
 
-/// Run plan frozen before any locked-test execution.
+/// Run plan frozen before any held-out test execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvaluationRunPlan {
     pub run_id: String,
@@ -46,15 +46,15 @@ fn validate_named_values(
 
 impl EvaluationRunPlan {
     pub fn validate(&self) -> Result<(), DatasetError> {
-        require_present(&self.run_id, "missing_run_id")?;
+        crate::validation::validate_token(&self.run_id, "missing_run_id")?;
         require_present(&self.bundle_id, "missing_bundle_id")?;
         require_present(&self.bundle_version, "missing_bundle_version")?;
-        if !is_sha256_hex(&self.bundle_sha256) {
+        if !is_lower_sha256_hex(&self.bundle_sha256) {
             return Err(DatasetError::InvalidInput("invalid_bundle_sha256"));
         }
         require_present(&self.pipeline_version, "missing_pipeline_version")?;
         require_present(&self.encoder_artifact_id, "missing_encoder_artifact_id")?;
-        if !is_sha256_hex(&self.encoder_artifact_sha256) {
+        if !is_lower_sha256_hex(&self.encoder_artifact_sha256) {
             return Err(DatasetError::InvalidInput(
                 "invalid_encoder_artifact_sha256",
             ));
@@ -69,7 +69,7 @@ impl EvaluationRunPlan {
             "missing_threshold_policy_version",
         )?;
         require_present(&self.evaluator_version, "missing_evaluator_version")?;
-        if !is_sha256_hex(&self.evaluator_sha256) {
+        if !is_lower_sha256_hex(&self.evaluator_sha256) {
             return Err(DatasetError::InvalidInput("invalid_evaluator_sha256"));
         }
         validate_named_values(
@@ -77,7 +77,13 @@ impl EvaluationRunPlan {
             "missing_configuration_key",
             "missing_configuration_value",
         )?;
+        if self.configuration.is_empty() {
+            return Err(DatasetError::InvalidInput("missing_configuration"));
+        }
         validate_named_values(&self.seeds, "missing_seed_key", "missing_seed_value")?;
+        if self.seeds.is_empty() {
+            return Err(DatasetError::InvalidInput("missing_seeds"));
+        }
         require_present(
             &self.runtime_environment_summary,
             "missing_runtime_environment_summary",
@@ -90,9 +96,14 @@ impl EvaluationRunPlan {
     /// the content-addressing layer that froze the bundle bytes.
     pub fn validate_for_bundle(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
         self.validate()?;
-        bundle.validate()?;
+        bundle.verify_split_proof_hashes()?;
         if self.bundle_id != bundle.bundle_id || self.bundle_version != bundle.bundle_version {
             return Err(DatasetError::InvalidInput("run_plan_bundle_mismatch"));
+        }
+        if self.bundle_sha256 != bundle.compute_bundle_sha256() {
+            return Err(DatasetError::InvalidInput(
+                "run_plan_bundle_sha256_mismatch",
+            ));
         }
         Ok(())
     }
@@ -128,12 +139,12 @@ impl EvaluationRunRecord {
         self.plan.validate()?;
 
         if let Some(hash) = &self.result_sha256
-            && !is_sha256_hex(hash)
+            && !is_lower_sha256_hex(hash)
         {
             return Err(DatasetError::InvalidInput("invalid_result_sha256"));
         }
         if let Some(hash) = &self.report_sha256
-            && !is_sha256_hex(hash)
+            && !is_lower_sha256_hex(hash)
         {
             return Err(DatasetError::InvalidInput("invalid_report_sha256"));
         }

@@ -5,10 +5,10 @@ use homework_datasets::{
     ContentAccessLogEntry, ContentManifest, ContentManifestEntry, ContentRequest, DatasetError,
     DatasetScope, DatasetSplitExchange, DevelopmentFixture, EvaluationBundle, EvaluationReport,
     EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus,
-    ExampleMetadata, ExampleStratum, ForcedConstraints, GenerationProvenance, HardNegativeClass,
-    HeldOutUnitKind, InMemoryAuthorizedContentResolver, Label, LeakageUnit, LeakageUnitKind,
-    PackageKind, ReportValue, ResolvedContent, Side, Split, SplitExample, SplitProof,
-    StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
+    ExampleMetadata, ExampleStratum, FixtureManifest, ForcedConstraints, GenerationProvenance,
+    HardNegativeClass, HeldOutUnitKind, InMemoryAuthorizedContentResolver, Label, LeakageUnit,
+    LeakageUnitKind, PackageKind, ReportValue, ResolvedContent, Side, Split, SplitExample,
+    SplitProof, StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -70,7 +70,20 @@ fn valid_bundle() -> EvaluationBundle {
                     .then_some(HardNegativeClass::StarterFileOrTemplate),
                 synthetic: index == 1,
                 adjudication_id: adjudication_id.clone(),
-                component_id: format!("bundle-component-{index}"),
+                component_id: match index {
+                    1 => {
+                        "component-eb96ef5b50ab45b31376c57805f36c565c2016d7b02ebaaa3d6a29d734a91711"
+                            .to_owned()
+                    }
+                    2 => {
+                        "component-9a8d0896a0eff1fcbd53c2d586a40c7752cc78e59aafc830db5f4d5bfc19f5f2"
+                            .to_owned()
+                    }
+                    _ => {
+                        "component-b5b8b18487e9a9ac89812c65fb47bea3c1879f55690239ad3f9c56879eb6a76e"
+                            .to_owned()
+                    }
+                },
             },
         );
         adjudications.insert(
@@ -200,7 +213,10 @@ fn valid_bundle() -> EvaluationBundle {
                 (Split::Calibration, 0),
                 (Split::Test, 1),
             ]),
-            forced_constraints: ForcedConstraints::default(),
+            forced_constraints: ForcedConstraints {
+                synthetic_components_to_train: 1,
+                held_out_components_to_test: 1,
+            },
             hard_negative_class_counts: HardNegativeClass::ALL
                 .into_iter()
                 .map(|class| {
@@ -215,7 +231,10 @@ fn valid_bundle() -> EvaluationBundle {
                     (class, counts)
                 })
                 .collect(),
-            calibration_fit_component_ids: vec!["bundle-group-2".to_owned()],
+            calibration_fit_component_ids: vec![
+                "component-9a8d0896a0eff1fcbd53c2d586a40c7752cc78e59aafc830db5f4d5bfc19f5f2"
+                    .to_owned(),
+            ],
             calibration_check_component_ids: Vec::new(),
             calibration_fit_group_count: 1,
             calibration_check_group_count: 0,
@@ -284,6 +303,37 @@ fn valid_bundle_passes_relational_validation() {
     );
     let mut subset_without_source = valid_bundle();
     subset_without_source.split_proof.package_kind = PackageKind::DevelopmentSubset;
+    subset_without_source
+        .split_proof
+        .counts_by_split
+        .remove(&Split::Test);
+    subset_without_source
+        .split_proof
+        .target_group_counts
+        .remove(&Split::Test);
+    subset_without_source
+        .split_proof
+        .actual_group_counts
+        .remove(&Split::Test);
+    subset_without_source
+        .split_proof
+        .target_example_counts
+        .remove(&Split::Test);
+    subset_without_source
+        .split_proof
+        .group_count_deviations
+        .remove(&Split::Test);
+    subset_without_source
+        .split_proof
+        .unit_assignments
+        .remove(&Split::Test);
+    for counts in subset_without_source
+        .split_proof
+        .hard_negative_class_counts
+        .values_mut()
+    {
+        counts.remove(&Split::Test);
+    }
     assert_invalid(
         &subset_without_source,
         DatasetError::InvalidInput("invalid_package_source_hashes"),
@@ -342,7 +392,9 @@ fn every_exchange_row_needs_exact_companion_metadata_and_strata() {
             hard_negative_class: None,
             synthetic: false,
             adjudication_id: "bundle-adj-1".to_owned(),
-            component_id: "bundle-component-1".to_owned(),
+            component_id:
+                "component-eb96ef5b50ab45b31376c57805f36c565c2016d7b02ebaaa3d6a29d734a91711"
+                    .to_owned(),
         },
     );
     assert_invalid(
@@ -498,11 +550,19 @@ fn bundle_rejects_split_leakage_and_synthetic_rows_outside_train() {
 
 #[test]
 fn split_proof_requires_zero_crossing_hashes_counts_and_version_agreement() {
+    let mut unsupported_policy = valid_bundle();
+    unsupported_policy.split_proof.policy_version = "other-policy/1".to_owned();
+    unsupported_policy.policy_version = "other-policy/1".to_owned();
+    assert_invalid(
+        &unsupported_policy,
+        DatasetError::InvalidInput("unsupported_policy_version"),
+    );
+
     let mut wrong_policy = valid_bundle();
     wrong_policy.split_proof.policy_version = "other-policy/1".to_owned();
     assert_invalid(
         &wrong_policy,
-        DatasetError::InvalidInput("split_proof_policy_version_mismatch"),
+        DatasetError::InvalidInput("unsupported_policy_version"),
     );
 
     let mut wrong_seed = valid_bundle();
@@ -580,6 +640,7 @@ const SHA_ALPHA: &str = "7665e7b94c02d23ed7338c3ae2c44ebf04e43370e61de907b34f36f
 fn resolver_fixture() -> InMemoryAuthorizedContentResolver {
     InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "res-example-1".to_owned(),
+        assignment_id: "bundle-assignment".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-a".to_owned(),
         files: vec![
@@ -674,6 +735,7 @@ fn resolver_returns_verified_full_content_or_excerpt_without_logging_raw_content
 fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authorization() {
     let mut resolver = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "cross-example".to_owned(),
+        assignment_id: "bundle-assignment".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-b".to_owned(),
         files: vec![StoredContentFile {
@@ -821,12 +883,14 @@ fn resolver_rejects_structural_duplicates_and_missing_identifiers() {
     let duplicate_example = InMemoryAuthorizedContentResolver::new(vec![
         StoredExampleContent {
             example_id: "dup".to_owned(),
+            assignment_id: "bundle-assignment".to_owned(),
             left_cohort_id: "cohort-a".to_owned(),
             right_cohort_id: "cohort-a".to_owned(),
             files: vec![],
         },
         StoredExampleContent {
             example_id: "dup".to_owned(),
+            assignment_id: "bundle-assignment".to_owned(),
             left_cohort_id: "cohort-a".to_owned(),
             right_cohort_id: "cohort-a".to_owned(),
             files: vec![],
@@ -839,6 +903,7 @@ fn resolver_rejects_structural_duplicates_and_missing_identifiers() {
 
     let duplicate_file = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "one".to_owned(),
+        assignment_id: "bundle-assignment".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-a".to_owned(),
         files: vec![
@@ -865,6 +930,7 @@ fn resolver_rejects_structural_duplicates_and_missing_identifiers() {
 
     let missing_id = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: String::new(),
+        assignment_id: "bundle-assignment".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-a".to_owned(),
         files: vec![],
@@ -897,7 +963,7 @@ fn valid_run_plan() -> EvaluationRunPlan {
         run_id: "bundle-run-1".to_owned(),
         bundle_id: "bundle-fixture-1".to_owned(),
         bundle_version: "1.0.0".to_owned(),
-        bundle_sha256: hex_hash(240),
+        bundle_sha256: valid_bundle().compute_bundle_sha256(),
         pipeline_version: "pipeline/1".to_owned(),
         encoder_artifact_id: "encoder-fixture-1".to_owned(),
         encoder_artifact_sha256: hex_hash(241),
@@ -942,6 +1008,15 @@ fn run_plan_pins_all_artifact_versions_and_binds_to_the_bundle() {
     assert_eq!(
         wrong_bundle.validate_for_bundle(&bundle),
         Err(DatasetError::InvalidInput("run_plan_bundle_mismatch"))
+    );
+
+    let mut wrong_bundle_sha = valid_run_plan();
+    wrong_bundle_sha.bundle_sha256 = hex_hash(240);
+    assert_eq!(
+        wrong_bundle_sha.validate_for_bundle(&bundle),
+        Err(DatasetError::InvalidInput(
+            "run_plan_bundle_sha256_mismatch"
+        ))
     );
 
     let mut bad_encoder_hash = valid_run_plan();
@@ -1061,6 +1136,14 @@ fn valid_synthetic_fixture() -> DevelopmentFixture {
         fixture_version: "1.0.0".to_owned(),
         ontology_version: ONTOLOGY.to_owned(),
         scope: None,
+        manifest: FixtureManifest {
+            package_id: "fixture-synthetic-unit-test".to_owned(),
+            package_version: "1.0.0".to_owned(),
+            schema_version: "1".to_owned(),
+            package_kind: PackageKind::Full,
+            ontology_version: ONTOLOGY.to_owned(),
+        },
+        expected_properties: BTreeMap::from([("synthetic_only".to_owned(), "true".to_owned())]),
         synthetic: true,
         generation_provenance: Some(valid_provenance()),
         content_hashes: BTreeMap::from([
@@ -1431,6 +1514,7 @@ fn resolver_rejects_unsafe_package_paths_and_symlinks_at_construction() {
         assert!(!is_safe_package_path(path), "{path}");
         let result = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
             example_id: "path-example".to_owned(),
+            assignment_id: "bundle-assignment".to_owned(),
             left_cohort_id: "cohort-a".to_owned(),
             right_cohort_id: "cohort-a".to_owned(),
             files: vec![StoredContentFile {
@@ -1450,6 +1534,7 @@ fn resolver_rejects_unsafe_package_paths_and_symlinks_at_construction() {
 
     let symlink = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "path-example".to_owned(),
+        assignment_id: "bundle-assignment".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-a".to_owned(),
         files: vec![StoredContentFile {
@@ -1470,6 +1555,7 @@ fn resolver_rejects_unsafe_package_paths_and_symlinks_at_construction() {
 fn resolver_denies_non_utf8_content_and_honors_revocation() {
     let mut resolver = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "non-utf8-example".to_owned(),
+        assignment_id: "bundle-assignment".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-a".to_owned(),
         files: vec![StoredContentFile {
@@ -1521,14 +1607,37 @@ fn evaluation_report_binds_to_the_sealed_bundle_identity_and_digest() {
     let report = EvaluationReport {
         report_id: "report-fixture-1".to_owned(),
         report_version: "1.0.0".to_owned(),
+        supersedes_report_id: None,
+        revision_reason: None,
         status: EvaluationReportStatus::Draft,
         bundle_id: bundle.bundle_id.clone(),
         bundle_version: bundle.bundle_version.clone(),
         bundle_sha256: bundle.compute_bundle_sha256(),
         run_record_ids: vec!["bundle-run-record-1".to_owned()],
-        artifact_versions: BTreeMap::from([("evaluator".to_owned(), "evaluator/1".to_owned())]),
+        artifact_versions: BTreeMap::from([
+            ("pipeline_version".to_owned(), "pipeline/1".to_owned()),
+            (
+                "encoder_artifact_id".to_owned(),
+                "encoder-fixture-1".to_owned(),
+            ),
+            ("encoder_artifact_sha256".to_owned(), hex_hash(241)),
+            ("tokenizer_revision".to_owned(), "tokenizer/1".to_owned()),
+            (
+                "normalization_version".to_owned(),
+                "normalization/1".to_owned(),
+            ),
+            ("chunking_version".to_owned(), "chunking/1".to_owned()),
+            ("scorer_version".to_owned(), "scorer/1".to_owned()),
+            ("calibration_version".to_owned(), "calibration/1".to_owned()),
+            (
+                "threshold_policy_version".to_owned(),
+                "threshold-policy/1".to_owned(),
+            ),
+            ("evaluator_version".to_owned(), "evaluator/1".to_owned()),
+            ("evaluator_sha256".to_owned(), hex_hash(242)),
+        ]),
         evaluator_version: "evaluator/1".to_owned(),
-        split: "locked_test".to_owned(),
+        split: "test".to_owned(),
         dataset: empty(),
         label_definitions: [
             "copying_positive",
@@ -1543,7 +1652,7 @@ fn evaluation_report_binds_to_the_sealed_bundle_identity_and_digest() {
         split_provenance: empty(),
         metrics: empty(),
         slices: empty(),
-        hard_negative_fpr: empty(),
+        hard_negative_fpr: ReportValue::Object(BTreeMap::new()),
         calibration: empty(),
         evidence: empty(),
         groups: empty(),

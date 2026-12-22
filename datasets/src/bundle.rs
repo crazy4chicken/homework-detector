@@ -1,4 +1,4 @@
-//! Offline evaluation bundle, split proof, and locked-custody records (REQ-065).
+//! Offline evaluation bundle and split-proof records (REQ-065).
 //!
 //! These are content-addressed data contracts for B-controlled evaluation. They
 //! never embed raw content in the six-field exchange or companion metadata and
@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::validation::{is_sha256_hex, require_present, validate_adjudication, validate_scope};
+use crate::validation::component_id_for_members;
+use crate::validation::{
+    is_lower_sha256_hex, is_sha256_hex, require_present, validate_adjudication, validate_scope,
+};
 use crate::{
     Adjudication, CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange,
     ExampleMetadata, ForcedConstraints, HardNegativeClass, LeakageUnit, Side, Split,
@@ -129,12 +132,50 @@ impl SplitProof {
     /// content-addressing responsibility.
     pub fn validate(&self) -> Result<(), DatasetError> {
         require_present(&self.policy_version, "missing_policy_version")?;
+        if self.policy_version != crate::GROUPED_SPLIT_POLICY_VERSION {
+            return Err(DatasetError::InvalidInput("unsupported_policy_version"));
+        }
         require_present(&self.seed, "missing_seed")?;
         require_present(&self.ontology_version, "missing_ontology_version")?;
         if self.near_duplicate_version != crate::NEAR_DUPLICATE_VERSION {
             return Err(DatasetError::InvalidInput("invalid_near_duplicate_version"));
         }
         require_present(&self.immutable_version, "missing_immutable_version")?;
+        let included_splits: &[Split] = match self.package_kind {
+            crate::PackageKind::Full => &[Split::Train, Split::Calibration, Split::Test],
+            crate::PackageKind::DevelopmentSubset => &[Split::Train, Split::Calibration],
+        };
+        let has_exact_split_keys = |keys: BTreeSet<Split>| {
+            keys == included_splits.iter().copied().collect::<BTreeSet<_>>()
+        };
+        for keys in [
+            self.counts_by_split.keys().copied().collect(),
+            self.target_group_counts.keys().copied().collect(),
+            self.actual_group_counts.keys().copied().collect(),
+            self.target_example_counts.keys().copied().collect(),
+        ] {
+            if !has_exact_split_keys(keys) {
+                return Err(DatasetError::InvalidInput("split_proof_key_mismatch"));
+            }
+        }
+        if self
+            .group_count_deviations
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            != included_splits.iter().copied().collect::<BTreeSet<_>>()
+        {
+            return Err(DatasetError::InvalidInput("split_proof_key_mismatch"));
+        }
+        if self
+            .unit_assignments
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            != included_splits.iter().copied().collect::<BTreeSet<_>>()
+        {
+            return Err(DatasetError::InvalidInput("split_proof_key_mismatch"));
+        }
         let valid_source_hash = |value: &Option<String>| {
             value.as_deref().is_some_and(|digest| {
                 is_sha256_hex(digest)
@@ -181,32 +222,36 @@ impl SplitProof {
             }
         }
 
-        if !is_sha256_hex(&self.exchange_sha256) {
+        if !is_lower_sha256_hex(&self.exchange_sha256) {
             return Err(DatasetError::InvalidInput("invalid_exchange_sha256"));
         }
-        if !is_sha256_hex(&self.metadata_sha256) {
+        if !is_lower_sha256_hex(&self.metadata_sha256) {
             return Err(DatasetError::InvalidInput("invalid_metadata_sha256"));
         }
-        if !is_sha256_hex(&self.adjudication_sha256) {
+        if !is_lower_sha256_hex(&self.adjudication_sha256) {
             return Err(DatasetError::InvalidInput("invalid_adjudication_sha256"));
         }
-        if !is_sha256_hex(&self.content_manifest_sha256) {
+        if !is_lower_sha256_hex(&self.content_manifest_sha256) {
             return Err(DatasetError::InvalidInput(
                 "invalid_content_manifest_sha256",
             ));
         }
 
-        for split in [Split::Train, Split::Calibration, Split::Test] {
-            let target = self.target_group_counts.get(&split).copied().unwrap_or(0);
-            let actual = self.actual_group_counts.get(&split).copied().unwrap_or(0);
-            let deviation = self
-                .group_count_deviations
-                .get(&split)
-                .copied()
-                .unwrap_or(0);
+        for split in included_splits {
+            let target = self.target_group_counts[split];
+            let actual = self.actual_group_counts[split];
+            let deviation = self.group_count_deviations[split];
             if deviation != actual as i64 - target as i64 {
                 return Err(DatasetError::InvalidInput("group_count_deviation_mismatch"));
             }
+            if self.counts_by_split[split] == 0 && self.package_kind == crate::PackageKind::Full {
+                return Err(DatasetError::SplitLeakage);
+            }
+        }
+        if self.actual_group_counts[&included_splits[0]] == 0
+            || self.actual_group_counts[&included_splits[1]] == 0
+        {
+            return Err(DatasetError::SplitLeakage);
         }
         if self.calibration_fit_group_count != self.calibration_fit_component_ids.len() as u64
             || self.calibration_check_group_count
@@ -222,6 +267,41 @@ impl SplitProof {
             .any(|id| self.calibration_check_component_ids.contains(id));
         if calibration_ids_overlap {
             return Err(DatasetError::InvalidInput("calibration_component_overlap"));
+        }
+        let mut calibration_ids_seen = BTreeSet::new();
+        for id in self
+            .calibration_fit_component_ids
+            .iter()
+            .chain(self.calibration_check_component_ids.iter())
+        {
+            if !is_component_id(id) {
+                return Err(DatasetError::InvalidInput("invalid_component_id"));
+            }
+            if !calibration_ids_seen.insert(id.as_str()) {
+                return Err(DatasetError::InvalidInput(
+                    "duplicate_calibration_component",
+                ));
+            }
+        }
+        if self.calibration_fit_group_count != self.calibration_check_group_count
+            && self.calibration_fit_group_count != self.calibration_check_group_count + 1
+        {
+            return Err(DatasetError::InvalidInput(
+                "calibration_component_count_mismatch",
+            ));
+        }
+        match self.held_out_unit_kind {
+            Some(_) if self.forced_constraints.held_out_components_to_test == 0 => {
+                return Err(DatasetError::InvalidInput(
+                    "held_out_kind_without_held_out_components",
+                ));
+            }
+            None if self.forced_constraints.held_out_components_to_test != 0 => {
+                return Err(DatasetError::InvalidInput(
+                    "held_out_components_without_kind",
+                ));
+            }
+            _ => {}
         }
 
         if !self.zero_crossing_verified {
@@ -240,6 +320,12 @@ impl SplitProof {
 
         let mut assigned: BTreeMap<&LeakageUnit, Split> = BTreeMap::new();
         for (split, units) in &self.unit_assignments {
+            if !included_splits.contains(split) {
+                return Err(DatasetError::InvalidInput("unexpected_split_proof_key"));
+            }
+            if units.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(DatasetError::InvalidInput("unit_assignments_not_sorted"));
+            }
             for unit in units {
                 require_present(&unit.id, "empty_leakage_unit_id")?;
                 match assigned.get(unit) {
@@ -260,6 +346,12 @@ impl SplitProof {
     pub fn to_json_string(&self) -> String {
         crate::canonical::split_proof_json(self)
     }
+}
+
+pub(crate) fn is_component_id(value: &str) -> bool {
+    value
+        .strip_prefix("component-")
+        .is_some_and(is_lower_sha256_hex)
 }
 
 /// Offline, hash-sealed evaluation bundle for B-controlled evaluation.
@@ -337,7 +429,7 @@ impl EvaluationBundle {
             require_present(&entry.example_id, "missing_content_example_id")?;
             require_present(&entry.file_id, "missing_content_file_id")?;
             require_present(&entry.cohort_id, "missing_content_cohort_id")?;
-            if !is_sha256_hex(&entry.content_sha256) {
+            if !is_lower_sha256_hex(&entry.content_sha256) {
                 return Err(DatasetError::InvalidInput("invalid_content_sha256"));
             }
             if !manifest_keys.insert((entry.example_id.clone(), entry.side, entry.file_id.clone()))
@@ -366,6 +458,7 @@ impl EvaluationBundle {
         let mut source_group_splits: BTreeMap<&str, Split> = BTreeMap::new();
         let mut submission_splits: BTreeMap<&str, Split> = BTreeMap::new();
         let mut component_splits: BTreeMap<&str, Split> = BTreeMap::new();
+        let mut component_members: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut actual_counts: BTreeMap<Split, u64> = BTreeMap::new();
         actual_counts.insert(Split::Train, 0);
         actual_counts.insert(Split::Calibration, 0);
@@ -413,6 +506,9 @@ impl EvaluationBundle {
                 .get(&row.example_id)
                 .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
             require_present(&metadata.component_id, "missing_component_id")?;
+            if !is_component_id(&metadata.component_id) {
+                return Err(DatasetError::InvalidInput("invalid_component_id"));
+            }
             if let Some(existing) = component_splits.insert(&metadata.component_id, row.split)
                 && existing != row.split
             {
@@ -421,6 +517,20 @@ impl EvaluationBundle {
             if metadata.synthetic && row.split != Split::Train {
                 return Err(DatasetError::SplitLeakage);
             }
+            if metadata.hard_negative_class.is_some()
+                && matches!(
+                    row.label,
+                    crate::Label::CopyingPositive | crate::Label::Uncertain
+                )
+            {
+                return Err(DatasetError::InvalidInput(
+                    "hard_negative_on_positive_or_uncertain",
+                ));
+            }
+            component_members
+                .entry(metadata.component_id.as_str())
+                .or_default()
+                .insert(row.example_id.as_str());
             let adjudication = self
                 .adjudications
                 .get(&metadata.adjudication_id)
@@ -451,6 +561,11 @@ impl EvaluationBundle {
                 .all(|key| row_ids.contains(key.as_str()))
         {
             return Err(DatasetError::InvalidInput("metadata_key_mismatch"));
+        }
+        for (component_id, members) in &component_members {
+            if component_id_for_members(members) != **component_id {
+                return Err(DatasetError::InvalidInput("component_id_mismatch"));
+            }
         }
         if self.strata.len() != row_ids.len()
             || !self.strata.keys().all(|key| row_ids.contains(key.as_str()))
