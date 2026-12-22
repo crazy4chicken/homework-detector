@@ -163,6 +163,21 @@ class FrozenThreshold:
 
 
 @dataclass(frozen=True, slots=True)
+class PairJoin:
+    """Typed scoped pair join mapping an exchange example to canonical order."""
+
+    assignment_id: str
+    canonical_pair_id: str
+    orientation: str = "forward"
+
+    def __post_init__(self) -> None:
+        if not self.assignment_id or not self.canonical_pair_id:
+            raise EvaluationError("pair join requires assignment and canonical pair IDs", code="invalid_pair_join")
+        if self.orientation not in ("forward", "swapped"):
+            raise EvaluationError("orientation must be forward or swapped", code="invalid_pair_join")
+
+
+@dataclass(frozen=True, slots=True)
 class EvaluationContext:
     """Optional frozen inputs supplied by Lead/B for the declared split."""
 
@@ -182,6 +197,7 @@ class EvaluationContext:
     canonical_pair_ids: Mapping[str, str] = field(default_factory=dict)
     target_precision_available_on_calibration: bool | None = None
     frozen_threshold: FrozenThreshold | None = None
+    pair_joins: Mapping[str, PairJoin] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -474,10 +490,12 @@ def _rows_for(
     *,
     assignments: Mapping[str, str] | None = None,
     canonical_pair_ids: Mapping[str, str] | None = None,
+    pair_joins: Mapping[str, PairJoin] | None = None,
 ) -> list[_Ranked]:
     rows: list[_Ranked] = []
     assignments = assignments or {}
     canonical_pair_ids = canonical_pair_ids or {}
+    pair_joins = pair_joins or {}
     for example in examples:
         if example.label == Label.UNCERTAIN:
             continue
@@ -493,6 +511,13 @@ def _rows_for(
             else None
         )
         component_id = entry.component_id if entry is not None else ""
+        join = pair_joins.get(example.example_id)
+        if join is not None:
+            assignment_value = join.assignment_id
+            tie_key = join.canonical_pair_id
+        else:
+            assignment_value = assignments.get(example.example_id, "unassigned")
+            tie_key = canonical_pair_ids.get(example.example_id, example.example_id)
         rows.append(
             _Ranked(
                 example_id=example.example_id,
@@ -500,8 +525,8 @@ def _rows_for(
                 target=1 if example.label == Label.COPYING_POSITIVE else 0,
                 group=component_id,
                 hard_negative_class=hard_negative,
-                assignment=assignments.get(example.example_id, "unassigned"),
-                tie_key=canonical_pair_ids.get(example.example_id, example.example_id),
+                assignment=assignment_value,
+                tie_key=tie_key,
             )
         )
     rows.sort(key=lambda row: (-row.score, row.tie_key, row.example_id))
@@ -528,7 +553,7 @@ def _capacity_threshold(rows: Sequence[_Ranked], capacity: int) -> float | None:
     return top[-1].score if top else None
 
 
-def _coverage_section(context: EvaluationContext) -> dict[str, Any]:
+def _coverage_section(context: EvaluationContext, examples: Sequence[DatasetExample]) -> dict[str, Any]:
     ledger = {str(key): int(value) for key, value in context.coverage_ledger.items()}
     section: dict[str, Any] = {"mode": context.mode, "ledger": ledger}
     if context.mode not in ("exhaustive", "candidate", "unknown"):
@@ -563,6 +588,29 @@ def _coverage_section(context: EvaluationContext) -> dict[str, Any]:
                     "n": 0,
                     "status": "insufficient_data",
                 }
+            positive_reference = {
+                example.example_id
+                for example in examples
+                if example.example_id in reference and example.label == Label.COPYING_POSITIVE
+            }
+            if positive_reference:
+                covered_positives = len(positive_reference & evaluated)
+                missed = tuple(sorted(positive_reference - evaluated))
+                section["copying_positive_recall"] = {
+                    "value": covered_positives / len(positive_reference),
+                    "n": len(positive_reference),
+                    "status": "ok",
+                }
+                section["missed_positive_count"] = len(missed)
+                section["missed_positive_ids"] = missed
+            else:
+                section["copying_positive_recall"] = {
+                    "value": None,
+                    "n": len(positive_reference),
+                    "status": "insufficient_data",
+                }
+                section["missed_positive_count"] = 0
+                section["missed_positive_ids"] = ()
     elif context.mode == "exhaustive":
         section["status"] = "exhaustive"
         section["recall"] = {"value": 1.0, "ci_low": None, "ci_high": None, "n": 0, "status": "not_applicable"}
@@ -814,6 +862,7 @@ class ModelEvaluator:
                 metadata,
                 assignments=self._context.assignments,
                 canonical_pair_ids=self._context.canonical_pair_ids,
+                pair_joins=self._context.pair_joins,
             )
             primary = _primary_metrics(rows, config, bootstrap=False)
             results[config_name] = {
@@ -862,6 +911,7 @@ class ModelEvaluator:
             metadata,
             assignments=self._context.assignments,
             canonical_pair_ids=self._context.canonical_pair_ids,
+            pair_joins=self._context.pair_joins,
         )
         config = self._config
 
@@ -1050,7 +1100,7 @@ class ModelEvaluator:
                 self._context.content_resolver,
             ),
             groups=_group_section(rows, threshold, config.min_group_size),
-            coverage=_coverage_section(self._context),
+        coverage=_coverage_section(self._context, eligible_examples),
             synthetic_accounting=synthetic_accounting,
             ablations=ablations,
             ablation_matrix_missing=missing,

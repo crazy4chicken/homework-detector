@@ -16,6 +16,7 @@ from homework_model import (
     EvaluationError,
     EvidenceSpan,
     FrozenThreshold,
+    PairJoin,
     HardNegativeClass,
     Label,
     LinearScorer,
@@ -213,6 +214,20 @@ class CoverageAndAblationTests(unittest.TestCase):
         self.assertAlmostEqual(report.coverage["recall"]["value"], 3.0 / 5.0)
         self.assertEqual(report.coverage["recall"]["status"], "ok")
 
+    def test_candidate_copying_positive_recall_keeps_missed_positives_in_denominator(self) -> None:
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            candidate_evaluated_ids=frozenset({"p1", "n1"}),
+            coverage_ledger={"eligible": 4, "candidate": 2},
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertAlmostEqual(report.coverage["copying_positive_recall"]["value"], 0.5)
+        self.assertEqual(report.coverage["missed_positive_count"], 1)
+        self.assertEqual(report.coverage["missed_positive_ids"], ("p2",))
+
     def test_ablation_registry_has_twelve_required_families(self) -> None:
         self.assertEqual(len(REQUIRED_ABLATION_FAMILIES), 12)
         self.assertIn("cohort_normalization", REQUIRED_ABLATION_FAMILIES)
@@ -262,6 +277,21 @@ class CoverageAndAblationTests(unittest.TestCase):
         with self.assertRaises(EvaluationError) as context_error:
             ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
         self.assertEqual(context_error.exception.code, "unknown_ablation_family")
+
+    def test_pair_joins_supply_assignment_and_canonical_tie_key(self) -> None:
+        joins = {
+            "p1": PairJoin("assignment-a", "pair-1", "swapped"),
+            "n1": PairJoin("assignment-a", "pair-2"),
+            "p2": PairJoin("assignment-b", "pair-3"),
+            "n2": PairJoin("assignment-b", "pair-4"),
+            "u1": PairJoin("assignment-c", "pair-5"),
+        }
+        context = EvaluationContext(raw_scores=SCORES, strata=STRATA, pair_joins=joins)
+        report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
+        self.assertAlmostEqual(report.metrics["average_precision"].value, (1.0 + 2.0 / 3.0) / 2.0)
+        with self.assertRaises(EvaluationError) as invalid:
+            PairJoin("assignment-a", "pair-1", "sideways")
+        self.assertEqual(invalid.exception.code, "invalid_pair_join")
 
 
 class EvidenceTests(unittest.TestCase):
