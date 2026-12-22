@@ -13,6 +13,10 @@ use utoipa::OpenApi;
 use crate::dto::{HealthResponse, OpenApiDocument};
 
 pub mod dto;
+pub mod foundation;
+pub mod identity;
+pub mod policy;
+pub mod queue;
 mod declared;
 
 /// Assemble a fresh OpenAPI 3.1 document from the live declarations and the
