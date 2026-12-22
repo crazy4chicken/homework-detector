@@ -168,6 +168,11 @@ impl SplitProof {
                         "missing_hard_negative_class_counts",
                     ))?;
             for split in [Split::Train, Split::Calibration, Split::Test] {
+                if self.package_kind == crate::PackageKind::DevelopmentSubset
+                    && split == Split::Test
+                {
+                    continue;
+                }
                 if !counts.contains_key(&split) {
                     return Err(DatasetError::InvalidInput(
                         "missing_hard_negative_split_count",
@@ -249,6 +254,11 @@ impl SplitProof {
             }
         }
         Ok(())
+    }
+
+    /// Canonical `split_proof.json` bytes as a UTF-8 JSON string.
+    pub fn to_json_string(&self) -> String {
+        crate::canonical::split_proof_json(self)
     }
 }
 

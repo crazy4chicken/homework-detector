@@ -318,7 +318,7 @@ fn forced_constraints_json(forced: &ForcedConstraints) -> String {
     )
 }
 
-fn split_proof_json(proof: &SplitProof) -> String {
+pub(crate) fn split_proof_json(proof: &SplitProof) -> String {
     let mut output = String::from("{\"policy_version\":");
     push_json_string(&mut output, &proof.policy_version);
     output.push_str(",\"seed\":");
@@ -374,21 +374,21 @@ fn split_proof_json(proof: &SplitProof) -> String {
         }
         push_json_string(&mut output, hard_negative_name(*class));
         output.push_str(":{");
-        for (split_index, split) in [Split::Train, Split::Calibration, Split::Test]
-            .iter()
-            .enumerate()
-        {
-            if split_index > 0 {
-                output.push(',');
-            }
-            push_json_string(&mut output, split.as_str());
-            output.push(':');
-            let count = proof
+        let mut first_split = true;
+        for split in [Split::Train, Split::Calibration, Split::Test] {
+            let Some(count) = proof
                 .hard_negative_class_counts
                 .get(class)
-                .and_then(|counts| counts.get(split))
-                .copied()
-                .unwrap_or(0);
+                .and_then(|counts| counts.get(&split))
+            else {
+                continue;
+            };
+            if !first_split {
+                output.push(',');
+            }
+            first_split = false;
+            push_json_string(&mut output, split.as_str());
+            output.push(':');
             output.push_str(&count.to_string());
         }
         output.push('}');

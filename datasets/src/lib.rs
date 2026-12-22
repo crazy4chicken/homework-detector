@@ -6,13 +6,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod bundle;
 mod canonical;
 mod fixture;
 mod ingestor;
+mod json;
+mod near_duplicate;
 mod package;
+mod reader;
 mod report;
 mod resolver;
 mod run;
@@ -27,11 +30,22 @@ pub use bundle::{
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, GenerationProvenance};
 pub use ingestor::DefaultDatasetIngestor;
+pub use near_duplicate::{
+    NearDuplicateEdge, NearDuplicateResult, detect_near_duplicates, normalized_stripped_sequence,
+};
 pub use package::{
     ConflictResolutionRecord, MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES,
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
     PackageFileReference, PackageManifest, PackageSubmission, PackageSummary,
-    validate_annotations_and_companion, validate_conflict_resolutions,
+    annotations_to_json_string, build_full_package_files, companion_metadata_to_json_string,
+    read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
+    validate_content_manifest, verify_package_digests, write_package_files,
+};
+pub use reader::{
+    DecodedAnnotations, DecodedPackage, build_development_subset_files, decode_annotations_json,
+    decode_companion_metadata_json, decode_content_manifest_json, decode_exchange_json,
+    decode_full_package_files, decode_package_files, decode_package_manifest,
+    decode_split_proof_json,
 };
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{
@@ -39,6 +53,7 @@ pub use resolver::{
     InMemoryAuthorizedContentResolver, ResolvedContent, StoredContentFile, StoredExampleContent,
     is_safe_package_path,
 };
+mod unicode_tables;
 pub use run::{EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus};
 pub use splitter::{
     CalibrationPart, DeterministicGroupedSplitter, ForcedConstraints, GroupedSplitPlan,
@@ -51,6 +66,13 @@ pub const NEAR_DUPLICATE_VERSION: &str = "homework-datasets/near-duplicate/v1";
 pub enum PackageKind {
     Full,
     DevelopmentSubset,
+}
+
+/// Explicit held-out split input: unit kind plus forced-to-test example ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldOutInput {
+    pub unit_kind: HeldOutUnitKind,
+    pub example_ids: BTreeSet<String>,
 }
 
 impl PackageKind {
@@ -82,6 +104,14 @@ pub enum Label {
 }
 
 impl Label {
+    pub const ALL: [Self; 5] = [
+        Self::CopyingPositive,
+        Self::SharedSourceNegative,
+        Self::PermittedCollaborationNegative,
+        Self::UnrelatedNegative,
+        Self::Uncertain,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CopyingPositive => "copying_positive",

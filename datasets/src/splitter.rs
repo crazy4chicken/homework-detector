@@ -13,8 +13,8 @@ use crate::sha256::sha256_hex;
 use crate::validation::{is_sha256_hex, validate_ingested};
 use crate::{
     DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, HardNegativeClass,
-    HeldOutUnitKind, IngestedDataset, LabeledExample, LeakageSafeSplitter, LeakageUnitKind, Split,
-    SplitExample, SplitPolicy, SplitProof,
+    HeldOutInput, HeldOutUnitKind, IngestedDataset, LabeledExample, LeakageSafeSplitter,
+    LeakageUnitKind, Split, SplitExample, SplitPolicy, SplitProof,
 };
 
 /// Calibration partition recorded outside the six-field exchange.
@@ -659,6 +659,23 @@ impl DeterministicGroupedSplitter {
         }
         plan.held_out_unit_kind = held_out_unit_kind;
         Ok(plan)
+    }
+
+    /// Explicit held-out input wrapper using the unit kind and example ids.
+    pub fn assign_splits_with_plan_and_held_out_input(
+        &self,
+        dataset: &IngestedDataset,
+        policy: &SplitPolicy,
+        content_sha256_by_example: &BTreeMap<String, String>,
+        held_out: &HeldOutInput,
+    ) -> Result<GroupedSplitPlan, DatasetError> {
+        self.assign_splits_with_plan_and_held_out_kind(
+            dataset,
+            policy,
+            content_sha256_by_example,
+            &held_out.example_ids,
+            Some(held_out.unit_kind),
+        )
     }
 }
 

@@ -7,14 +7,18 @@
 //! that must survive that decoding.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
+use crate::json::{JsonValue, parse_json_bytes};
 use crate::resolver::is_safe_package_path;
 use crate::sha256::sha256_hex;
 use crate::validation::validate_span;
 use crate::validation::{is_sha256_hex, require_present, validate_scope};
 use crate::{
-    CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange, ExampleStratum,
-    HardNegativeClass, Label, Side, SupportingSpan,
+    CalibrationPart, ContentManifest, DatasetError, DatasetScope, DatasetSplitExchange,
+    ExampleStratum, GenerationProvenance, HardNegativeClass, Label, Side, SplitProof,
+    SupportingSpan,
 };
 
 /// Root-owned hard per-run limits (REQ-062).
@@ -206,6 +210,9 @@ impl PackageManifest {
             }
             for file in &submission.files {
                 file.validate_descriptor()?;
+                if RESERVED_ROOT_ARTIFACTS.contains(&file.path.as_str()) {
+                    return Err(DatasetError::InvalidInput("reserved_package_artifact_path"));
+                }
                 if !file_ids.insert(file.file_id.as_str()) {
                     return Err(DatasetError::InvalidInput("duplicate_file_id"));
                 }
@@ -378,6 +385,21 @@ impl PackageDigestManifest {
                 Some(actual_digest) if actual_digest == expected => {}
                 _ => return Err(DatasetError::InvalidInput("digest_mismatch")),
             }
+        }
+        Ok(())
+    }
+
+    /// Require the supplied package paths to be exactly the recorded entries
+    /// plus `digests.json` itself, with no missing, extra, or duplicate paths.
+    pub fn verify_exact_file_set(
+        &self,
+        actual_paths: &BTreeSet<String>,
+    ) -> Result<(), DatasetError> {
+        self.validate()?;
+        let mut expected: BTreeSet<String> = self.entries.keys().cloned().collect();
+        expected.insert("digests.json".to_owned());
+        if actual_paths != &expected {
+            return Err(DatasetError::InvalidInput("package_file_set_mismatch"));
         }
         Ok(())
     }
@@ -563,6 +585,7 @@ pub struct PackageCompanionRecord {
     pub component_id: String,
     pub stratum: ExampleStratum,
     pub calibration_part: Option<CalibrationPart>,
+    pub generation_provenance: Option<GenerationProvenance>,
 }
 
 /// One `annotations.json` record, keyed by `adjudication_id`.
@@ -683,6 +706,17 @@ pub fn validate_annotations_and_companion(
         if record.synthetic && row.split != crate::Split::Train {
             return Err(DatasetError::SplitLeakage);
         }
+        if record.synthetic {
+            record
+                .generation_provenance
+                .as_ref()
+                .ok_or(DatasetError::InvalidInput("missing_generation_provenance"))?
+                .validate()?;
+        } else if record.generation_provenance.is_some() {
+            return Err(DatasetError::InvalidInput(
+                "generation_provenance_on_non_synthetic",
+            ));
+        }
         let annotation = annotations
             .get(&record.adjudication_id)
             .ok_or(DatasetError::InvalidInput("missing_annotation_record"))?;
@@ -766,4 +800,496 @@ pub fn validate_conflict_resolutions(
         }
     }
     Ok(())
+}
+
+/// Canonical `annotations.json`: versioned adjudication map plus sorted
+/// conflict-resolution history.
+pub fn annotations_to_json_string(
+    ontology_version: &str,
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+    resolutions: &[ConflictResolutionRecord],
+) -> String {
+    let mut annotation_parts = Vec::new();
+    for (id, record) in annotations {
+        let spans = {
+            let mut spans: Vec<&SupportingSpan> = record.supporting_spans.iter().collect();
+            spans.sort_by(|left, right| {
+                let side = |side: Side| match side {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                (
+                    side(left.side),
+                    left.file_id.as_str(),
+                    left.start_byte,
+                    left.end_byte,
+                )
+                    .cmp(&(
+                        side(right.side),
+                        right.file_id.as_str(),
+                        right.start_byte,
+                        right.end_byte,
+                    ))
+            });
+            spans
+                .into_iter()
+                .map(|span| {
+                    let side = match span.side {
+                        Side::Left => "left",
+                        Side::Right => "right",
+                    };
+                    format!(
+                        "{{\"side\":{},\"file_id\":{},\"content_sha256\":{},\"start_byte\":{},\"end_byte\":{}}}",
+                        json_quote(side),
+                        json_quote(&span.file_id),
+                        json_quote(&span.content_sha256),
+                        span.start_byte,
+                        span.end_byte
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let hard_negative = match record.hard_negative_class {
+            Some(class) => json_quote(class.as_str()),
+            None => "null".to_owned(),
+        };
+        let group_id = match &record.group_id {
+            Some(group_id) => json_quote(group_id),
+            None => "null".to_owned(),
+        };
+        annotation_parts.push(format!(
+            "{}:{{\"adjudication_id\":{},\"left_id\":{},\"right_id\":{},\"group_id\":{},\"label\":{},\"hard_negative_class\":{},\"adjudicator\":{},\"adjudicated_on\":{},\"definition_version\":{},\"rationale\":{},\"supporting_spans\":[{}]}}",
+            json_quote(id),
+            json_quote(&record.adjudication_id),
+            json_quote(&record.left_id),
+            json_quote(&record.right_id),
+            group_id,
+            json_quote(record.label.as_str()),
+            hard_negative,
+            json_quote(&record.adjudicator),
+            json_quote(&record.adjudicated_on),
+            json_quote(&record.definition_version),
+            json_quote(&record.rationale),
+            spans
+        ));
+    }
+    let mut resolutions: Vec<&ConflictResolutionRecord> = resolutions.iter().collect();
+    resolutions.sort_by(|left, right| left.conflict_key.cmp(&right.conflict_key));
+    let resolutions = resolutions
+        .into_iter()
+        .map(|resolution| {
+            let mut prior = resolution.prior_adjudication_ids.clone();
+            prior.sort();
+            let prior = prior
+                .iter()
+                .map(|id| json_quote(id))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"conflict_key\":{},\"prior_adjudication_ids\":[{}],\"resolved_adjudication_id\":{},\"resolved_label\":{},\"resolving_adjudicator\":{},\"resolved_on\":{},\"definition_version\":{},\"rationale\":{}}}",
+                json_quote(&resolution.conflict_key),
+                prior,
+                json_quote(&resolution.resolved_adjudication_id),
+                json_quote(resolution.resolved_label.as_str()),
+                json_quote(&resolution.resolving_adjudicator),
+                json_quote(&resolution.resolved_on),
+                json_quote(&resolution.definition_version),
+                json_quote(&resolution.rationale)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schema_version\":\"1\",\"ontology_version\":{},\"annotations\":{{{}}},\"conflict_resolutions\":[{}]}}",
+        json_quote(ontology_version),
+        annotation_parts.join(","),
+        resolutions
+    )
+}
+
+fn optional_string_json(value: &Option<String>) -> String {
+    value
+        .as_deref()
+        .map(json_quote)
+        .unwrap_or_else(|| "null".to_owned())
+}
+
+/// Canonical `companion_metadata.json`: top-level map keyed by example_id.
+pub fn companion_metadata_to_json_string(
+    companion: &BTreeMap<String, PackageCompanionRecord>,
+) -> String {
+    let entries = companion
+        .iter()
+        .map(|(example_id, record)| {
+            let hard_negative = match record.hard_negative_class {
+                Some(class) => json_quote(class.as_str()),
+                None => "null".to_owned(),
+            };
+            let calibration = match record.calibration_part {
+                Some(CalibrationPart::Fit) => "\"fit\"",
+                Some(CalibrationPart::Check) => "\"check\"",
+                None => "null",
+            };
+            let stratum = &record.stratum;
+            let stratum = format!(
+                "{{\"modality\":{},\"language\":{},\"length_regime\":{},\"cohort_size_regime\":{},\"group_size_regime\":{},\"assignment_family\":{}}}",
+                optional_string_json(&stratum.modality),
+                optional_string_json(&stratum.language),
+                optional_string_json(&stratum.length_regime),
+                optional_string_json(&stratum.cohort_size_regime),
+                optional_string_json(&stratum.group_size_regime),
+                optional_string_json(&stratum.assignment_family)
+            );
+            let provenance = match &record.generation_provenance {
+                Some(provenance) => format!(
+                    "{{\"generator_name\":{},\"generator_source\":{},\"generator_source_sha256\":{},\"command\":{},\"deterministic\":{},\"seed\":{},\"generated_on\":{},\"method\":{}}}",
+                    json_quote(&provenance.generator_name),
+                    json_quote(&provenance.generator_source),
+                    json_quote(&provenance.generator_source_sha256),
+                    json_quote(&provenance.command),
+                    if provenance.deterministic { "true" } else { "false" },
+                    optional_string_json(&provenance.seed),
+                    json_quote(&provenance.generated_on),
+                    json_quote(&provenance.method)
+                ),
+                None => "null".to_owned(),
+            };
+            format!(
+                "{}:{{\"hard_negative_class\":{},\"synthetic\":{},\"adjudication_id\":{},\"component_id\":{},\"stratum\":{},\"calibration_part\":{},\"generation_provenance\":{}}}",
+                json_quote(example_id),
+                hard_negative,
+                if record.synthetic { "true" } else { "false" },
+                json_quote(&record.adjudication_id),
+                json_quote(&record.component_id),
+                stratum,
+                calibration,
+                provenance
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{{}}}", entries)
+}
+
+pub(crate) const RESERVED_ROOT_ARTIFACTS: [&str; 7] = [
+    "manifest.json",
+    "annotations.json",
+    "companion_metadata.json",
+    "content_manifest.json",
+    "exchange.json",
+    "split_proof.json",
+    "digests.json",
+];
+
+/// Validate content references against the manifest and exchange rows.
+pub fn validate_content_manifest(
+    manifest: &PackageManifest,
+    exchange: &DatasetSplitExchange,
+    content_manifest: &ContentManifest,
+) -> Result<(), DatasetError> {
+    manifest.validate()?;
+    let rows: BTreeMap<&str, &crate::SplitExample> = exchange
+        .examples
+        .iter()
+        .map(|row| (row.example_id.as_str(), row))
+        .collect();
+    if rows.len() != exchange.examples.len() {
+        return Err(DatasetError::InvalidInput("duplicate_example_id"));
+    }
+    let submissions: BTreeMap<&str, &PackageSubmission> = manifest
+        .submissions
+        .iter()
+        .map(|submission| (submission.submission_id.as_str(), submission))
+        .collect();
+    let mut seen: BTreeSet<(&str, Side, &str)> = BTreeSet::new();
+    let mut covered: BTreeSet<(&str, Side)> = BTreeSet::new();
+    let mut referenced_files: BTreeSet<&str> = BTreeSet::new();
+    for entry in &content_manifest.entries {
+        let row = rows
+            .get(entry.example_id.as_str())
+            .ok_or(DatasetError::InvalidInput("orphan_content_reference"))?;
+        let submission_id = match entry.side {
+            Side::Left => row.left_id.as_str(),
+            Side::Right => row.right_id.as_str(),
+        };
+        let submission = submissions
+            .get(submission_id)
+            .ok_or(DatasetError::InvalidInput("unknown_content_submission"))?;
+        let file = submission
+            .files
+            .iter()
+            .find(|file| file.file_id == entry.file_id)
+            .ok_or(DatasetError::InvalidInput("unknown_content_file"))?;
+        if entry.cohort_id != submission.cohort_id {
+            return Err(DatasetError::InvalidInput("content_cohort_mismatch"));
+        }
+        if entry.content_sha256 != file.content_sha256 || entry.byte_length != file.byte_length {
+            return Err(DatasetError::InvalidInput("content_descriptor_mismatch"));
+        }
+        if !seen.insert((
+            entry.example_id.as_str(),
+            entry.side,
+            entry.file_id.as_str(),
+        )) {
+            return Err(DatasetError::InvalidInput("duplicate_content_reference"));
+        }
+        covered.insert((entry.example_id.as_str(), entry.side));
+        referenced_files.insert(file.file_id.as_str());
+    }
+    for row in &exchange.examples {
+        for side in [Side::Left, Side::Right] {
+            if !covered.contains(&(row.example_id.as_str(), side)) {
+                return Err(DatasetError::InvalidInput("missing_side_content_reference"));
+            }
+        }
+    }
+    for submission in &manifest.submissions {
+        for file in &submission.files {
+            if !referenced_files.contains(file.file_id.as_str()) {
+                return Err(DatasetError::InvalidInput("unreferenced_package_file"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the exact in-memory file map for a full dataset package.
+///
+/// The canonical artifact digests and package digest manifest are recomputed
+/// from the emitted bytes; on-disk writing and independent reading remain
+/// separate adapters.
+#[allow(clippy::too_many_arguments)]
+pub fn build_full_package_files(
+    manifest: &PackageManifest,
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+    companion: &BTreeMap<String, PackageCompanionRecord>,
+    content_manifest: &ContentManifest,
+    exchange: &DatasetSplitExchange,
+    split_proof: &SplitProof,
+    conflict_resolutions: &[ConflictResolutionRecord],
+    original_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
+    if manifest.package_kind != crate::PackageKind::Full {
+        return Err(DatasetError::InvalidInput(
+            "package_writer_requires_full_package",
+        ));
+    }
+    if split_proof.package_kind != crate::PackageKind::Full {
+        return Err(DatasetError::InvalidInput(
+            "split_proof_package_kind_mismatch",
+        ));
+    }
+    manifest.validate_contents(original_files)?;
+    validate_content_manifest(manifest, exchange, content_manifest)?;
+    if original_files
+        .keys()
+        .any(|path| RESERVED_ROOT_ARTIFACTS.contains(&path.as_str()))
+    {
+        return Err(DatasetError::InvalidInput("reserved_package_artifact_path"));
+    }
+    validate_annotations_and_companion(manifest, exchange, companion, annotations)?;
+    validate_conflict_resolutions(conflict_resolutions, annotations)?;
+    split_proof.validate()?;
+    if split_proof.ontology_version != manifest.ontology_version {
+        return Err(DatasetError::InvalidInput(
+            "split_proof_ontology_version_mismatch",
+        ));
+    }
+    if split_proof.immutable_version != format!("split-proof/{}", manifest.package_version) {
+        return Err(DatasetError::InvalidInput("immutable_version_mismatch"));
+    }
+
+    let annotations = annotations_to_json_string(
+        &manifest.ontology_version,
+        annotations,
+        conflict_resolutions,
+    );
+    let companion = companion_metadata_to_json_string(companion);
+    let content_manifest = content_manifest.to_json_string();
+    let exchange = exchange.to_json_string();
+    let mut proof = split_proof.clone();
+    proof.exchange_sha256 = sha256_hex(exchange.as_bytes());
+    proof.metadata_sha256 = sha256_hex(companion.as_bytes());
+    proof.adjudication_sha256 = sha256_hex(annotations.as_bytes());
+    proof.content_manifest_sha256 = sha256_hex(content_manifest.as_bytes());
+    proof.validate()?;
+
+    let mut files = original_files.clone();
+    files.insert("manifest.json".to_owned(), manifest.to_json_bytes());
+    files.insert("annotations.json".to_owned(), annotations.into_bytes());
+    files.insert("companion_metadata.json".to_owned(), companion.into_bytes());
+    files.insert(
+        "content_manifest.json".to_owned(),
+        content_manifest.into_bytes(),
+    );
+    files.insert("exchange.json".to_owned(), exchange.into_bytes());
+    files.insert(
+        "split_proof.json".to_owned(),
+        proof.to_json_string().into_bytes(),
+    );
+    let digest = PackageDigestManifest::from_artifact_bytes(
+        &manifest.package_id,
+        &manifest.package_version,
+        &files,
+    )?;
+    files.insert(
+        "digests.json".to_owned(),
+        digest.to_json_string().into_bytes(),
+    );
+    Ok(files)
+}
+
+/// Write a validated in-memory package file map to a fresh directory.
+///
+/// The destination must not exist. Paths are confined to the new root and
+/// partial output is removed on a write failure.
+pub fn write_package_files(
+    root: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), DatasetError> {
+    if fs::symlink_metadata(root).is_ok() {
+        return Err(DatasetError::InvalidInput("package_root_exists"));
+    }
+    if files.is_empty() {
+        return Err(DatasetError::InvalidInput("empty_package_files"));
+    }
+    if files.keys().any(|path| !is_safe_package_path(path)) {
+        return Err(DatasetError::InvalidInput("unsafe_package_path"));
+    }
+    if fs::create_dir_all(root).is_err() {
+        return Err(DatasetError::InvalidInput("package_write_failed"));
+    }
+    for (path, bytes) in files {
+        let full = root.join(path);
+        let Some(parent) = full.parent() else {
+            let _ = fs::remove_dir_all(root);
+            return Err(DatasetError::InvalidInput("package_write_failed"));
+        };
+        if fs::create_dir_all(parent).is_err() || fs::write(&full, bytes).is_err() {
+            let _ = fs::remove_dir_all(root);
+            return Err(DatasetError::InvalidInput("package_write_failed"));
+        }
+    }
+    Ok(())
+}
+
+/// Read all regular files below a package root without following symlinks.
+///
+/// Paths are returned as canonical `/`-separated package-relative names.
+/// All seven root artifacts must be present; semantic JSON validation remains
+/// a separate independent reader step.
+pub fn read_package_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|_| DatasetError::InvalidInput("missing_package_root"))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(DatasetError::InvalidInput("package_root_symlink"));
+    }
+    if !root_meta.is_dir() {
+        return Err(DatasetError::InvalidInput("missing_package_root"));
+    }
+    let mut files = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        let entries = fs::read_dir(&directory)
+            .map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+            if metadata.file_type().is_symlink() {
+                return Err(DatasetError::InvalidInput("symlink_escape"));
+            }
+            if metadata.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                return Err(DatasetError::InvalidInput("unsupported_package_entry"));
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| DatasetError::InvalidInput("unsafe_package_path"))?;
+            let mut parts = Vec::new();
+            for component in relative.components() {
+                let std::path::Component::Normal(part) = component else {
+                    return Err(DatasetError::InvalidInput("unsafe_package_path"));
+                };
+                let part = part
+                    .to_str()
+                    .ok_or(DatasetError::InvalidInput("unsafe_package_path"))?;
+                parts.push(part);
+            }
+            let relative = parts.join("/");
+            if !is_safe_package_path(&relative) {
+                return Err(DatasetError::InvalidInput("unsafe_package_path"));
+            }
+            let bytes =
+                fs::read(&path).map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+            files.insert(relative, bytes);
+        }
+    }
+    for required in RESERVED_ROOT_ARTIFACTS {
+        if !files.contains_key(required) {
+            return Err(DatasetError::InvalidInput("missing_package_artifact"));
+        }
+    }
+    Ok(files)
+}
+
+fn malformed_digest() -> DatasetError {
+    DatasetError::InvalidInput("malformed_digest_manifest")
+}
+
+/// Independently decode `digests.json` from raw package files, require
+/// canonical JSON bytes, then verify the exact file set and every file hash.
+pub fn verify_package_digests(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<PackageDigestManifest, DatasetError> {
+    let raw = files
+        .get("digests.json")
+        .ok_or(DatasetError::InvalidInput("missing_package_artifact"))?;
+    let value = parse_json_bytes(raw)?;
+    let object = value.as_object().ok_or_else(malformed_digest)?;
+    let string_field = |name: &str| {
+        object
+            .get(name)
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+            .ok_or_else(malformed_digest)
+    };
+    let package_id = string_field("package_id")?;
+    let package_version = string_field("package_version")?;
+    let package_sha256 = string_field("package_sha256")?;
+    let entries_object = object
+        .get("entries")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(malformed_digest)?;
+    let mut entries = BTreeMap::new();
+    for (path, value) in entries_object {
+        let digest = value.as_str().ok_or_else(malformed_digest)?;
+        entries.insert(path.clone(), digest.to_owned());
+    }
+    let digest = PackageDigestManifest {
+        package_id,
+        package_version,
+        package_sha256,
+        entries,
+    };
+    digest.validate()?;
+    if digest.to_json_string().as_bytes() != raw.as_slice() {
+        return Err(DatasetError::InvalidInput(
+            "non_canonical_package_digest_json",
+        ));
+    }
+    let paths: BTreeSet<String> = files.keys().cloned().collect();
+    digest.verify_exact_file_set(&paths)?;
+    let actual: BTreeMap<String, String> = files
+        .iter()
+        .filter(|(path, _)| path.as_str() != "digests.json")
+        .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
+        .collect();
+    digest.verify_recorded_digests(&actual)?;
+    Ok(digest)
 }

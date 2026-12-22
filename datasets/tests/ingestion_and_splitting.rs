@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use homework_datasets::{
     Adjudication, CalibrationPart, DatasetError, DatasetIngestor, DatasetScope, DatasetSplitResult,
     DefaultDatasetIngestor, DeterministicGroupedSplitter, ExampleMetadata, HardNegativeClass,
-    HeldOutUnitKind, IngestedDataset, IngestionBatch, Label, LabeledExample, LeakageSafeSplitter,
-    LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy, SupportingSpan,
+    HeldOutInput, HeldOutUnitKind, IngestedDataset, IngestionBatch, Label, LabeledExample,
+    LeakageSafeSplitter, LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy, SupportingSpan,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -978,6 +978,19 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
     assert_eq!(plan.forced_constraints.held_out_components_to_test, 1);
     assert_eq!(plan.held_out_unit_kind, Some(HeldOutUnitKind::Offering));
     assert!(plan.actual_group_counts.values().all(|count| *count > 0));
+    let explicit_input = HeldOutInput {
+        unit_kind: HeldOutUnitKind::Offering,
+        example_ids: held_out.clone(),
+    };
+    let explicit_plan = DeterministicGroupedSplitter
+        .assign_splits_with_plan_and_held_out_input(
+            &dataset,
+            &policy("seed-forced"),
+            &BTreeMap::new(),
+            &explicit_input,
+        )
+        .expect("explicit held-out input should plan");
+    assert_eq!(explicit_plan, plan);
     let kind_without_held_out = DeterministicGroupedSplitter
         .assign_splits_with_plan_and_held_out_kind(
             &dataset,

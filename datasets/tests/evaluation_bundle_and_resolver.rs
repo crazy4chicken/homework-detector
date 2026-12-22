@@ -258,6 +258,13 @@ fn valid_bundle_passes_relational_validation() {
     let bundle_hash = bundle.compute_bundle_sha256();
     assert_eq!(bundle_hash.len(), 64);
     assert!(bundle_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let proof_json = bundle.split_proof.to_json_string();
+    assert!(
+        proof_json.contains("\"near_duplicate_version\":\"homework-datasets/near-duplicate/v1\"")
+    );
+    assert!(proof_json.contains("\"hard_negative_class_counts\":{"));
+    assert!(proof_json.contains("\"package_kind\":\"full\""));
+    assert!(!proof_json.contains("lock_id"));
     let mut wrong_counts = valid_bundle();
     wrong_counts
         .split_proof
