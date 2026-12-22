@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use homework_datasets::{
     CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
-    DatasetScope, DatasetSplitExchange, ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE,
-    PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
-    PackageKind, PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
-    annotations_to_json_string, companion_metadata_to_json_string,
+    DatasetScope, DatasetSplitExchange, ExampleStratum, HardNegativeClass, Label,
+    MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
+    PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
+    Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
+    build_full_package_files, companion_metadata_to_json_string,
     validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
@@ -522,6 +523,139 @@ fn companion_metadata_json_serializes_stratum_and_provenance_fields() {
     assert!(json.contains(
         "\"stratum\":{\"modality\":null,\"language\":null,\"length_regime\":null,\"cohort_size_regime\":null,\"group_size_regime\":null,\"assignment_family\":null}"
     ));
+}
+
+#[test]
+fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
+    let manifest = two_submission_manifest();
+    let annotations = valid_annotations();
+    let companion = valid_companion();
+    let content_manifest = ContentManifest {
+        entries: vec![
+            ContentManifestEntry {
+                example_id: "ex-1".to_owned(),
+                side: Side::Left,
+                file_id: "file-1".to_owned(),
+                cohort_id: "cohort-a".to_owned(),
+                content_sha256: SHA_ABC.to_owned(),
+                byte_length: 3,
+            },
+            ContentManifestEntry {
+                example_id: "ex-1".to_owned(),
+                side: Side::Right,
+                file_id: "file-2".to_owned(),
+                cohort_id: "cohort-a".to_owned(),
+                content_sha256: SHA_ABC.to_owned(),
+                byte_length: 3,
+            },
+        ],
+    };
+    let proof = SplitProof {
+        policy_version: "grouped-split/1".to_owned(),
+        seed: "fixture-seed".to_owned(),
+        ontology_version: "homework-ontology/1".to_owned(),
+        near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
+        counts_by_split: BTreeMap::from([
+            (Split::Train, 0),
+            (Split::Calibration, 1),
+            (Split::Test, 0),
+        ]),
+        unit_assignments: BTreeMap::new(),
+        target_group_counts: BTreeMap::from([
+            (Split::Train, 0),
+            (Split::Calibration, 1),
+            (Split::Test, 0),
+        ]),
+        actual_group_counts: BTreeMap::from([
+            (Split::Train, 0),
+            (Split::Calibration, 1),
+            (Split::Test, 0),
+        ]),
+        target_example_counts: BTreeMap::from([
+            (Split::Train, 0),
+            (Split::Calibration, 1),
+            (Split::Test, 0),
+        ]),
+        group_count_deviations: BTreeMap::from([
+            (Split::Train, 0),
+            (Split::Calibration, 0),
+            (Split::Test, 0),
+        ]),
+        forced_constraints: Default::default(),
+        hard_negative_class_counts: HardNegativeClass::ALL
+            .into_iter()
+            .map(|class| {
+                (
+                    class,
+                    BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]),
+                )
+            })
+            .collect(),
+        calibration_fit_component_ids: vec!["component-fixture-1".to_owned()],
+        calibration_check_component_ids: Vec::new(),
+        calibration_fit_group_count: 1,
+        calibration_check_group_count: 0,
+        calibration_fit_example_count: 1,
+        calibration_check_example_count: 0,
+        blocked_or_unsupported_strata: Vec::new(),
+        zero_crossing_verified: true,
+        near_duplicate_edges_crossing_splits: 0,
+        synthetic_train_only_verified: true,
+        held_out_unit_kind: None,
+        exchange_sha256: "0".repeat(64),
+        metadata_sha256: "0".repeat(64),
+        adjudication_sha256: "0".repeat(64),
+        content_manifest_sha256: "0".repeat(64),
+        immutable_version: "split-proof/1.0.0".to_owned(),
+        package_kind: PackageKind::Full,
+        source_package_sha256: None,
+        source_split_proof_sha256: None,
+    };
+    let originals = BTreeMap::from([
+        ("content/sample.txt".to_owned(), b"abc".to_vec()),
+        ("content/sample-2.txt".to_owned(), b"abc".to_vec()),
+    ]);
+    let files = build_full_package_files(
+        &manifest,
+        &annotations,
+        &companion,
+        &content_manifest,
+        &calibration_exchange(),
+        &proof,
+        &[],
+        &originals,
+    )
+    .expect("valid full package inputs should build");
+    assert_eq!(files.len(), 9);
+    for root in [
+        "manifest.json",
+        "annotations.json",
+        "companion_metadata.json",
+        "content_manifest.json",
+        "exchange.json",
+        "split_proof.json",
+        "digests.json",
+    ] {
+        assert!(files.contains_key(root), "missing root artifact {root}");
+    }
+    for (path, bytes) in &originals {
+        assert_eq!(files.get(path), Some(bytes));
+    }
+    let without_digests: BTreeMap<String, Vec<u8>> = files
+        .iter()
+        .filter(|(path, _)| path.as_str() != "digests.json")
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect();
+    let expected_digest = PackageDigestManifest::from_artifact_bytes(
+        &manifest.package_id,
+        &manifest.package_version,
+        &without_digests,
+    )
+    .expect("built artifacts should yield a valid digest manifest");
+    assert_eq!(
+        files["digests.json"],
+        expected_digest.to_json_string().into_bytes()
+    );
 }
 
 #[test]

@@ -13,8 +13,9 @@ use crate::sha256::sha256_hex;
 use crate::validation::validate_span;
 use crate::validation::{is_sha256_hex, require_present, validate_scope};
 use crate::{
-    CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange, ExampleStratum,
-    GenerationProvenance, HardNegativeClass, Label, Side, SupportingSpan,
+    CalibrationPart, ContentManifest, DatasetError, DatasetScope, DatasetSplitExchange,
+    ExampleStratum, GenerationProvenance, HardNegativeClass, Label, Side, SplitProof,
+    SupportingSpan,
 };
 
 /// Root-owned hard per-run limits (REQ-062).
@@ -948,4 +949,99 @@ pub fn companion_metadata_to_json_string(
         .collect::<Vec<_>>()
         .join(",");
     format!("{{{}}}", entries)
+}
+
+const RESERVED_ROOT_ARTIFACTS: [&str; 7] = [
+    "manifest.json",
+    "annotations.json",
+    "companion_metadata.json",
+    "content_manifest.json",
+    "exchange.json",
+    "split_proof.json",
+    "digests.json",
+];
+
+/// Build the exact in-memory file map for a full dataset package.
+///
+/// The canonical artifact digests and package digest manifest are recomputed
+/// from the emitted bytes; on-disk writing and independent reading remain
+/// separate adapters.
+#[allow(clippy::too_many_arguments)]
+pub fn build_full_package_files(
+    manifest: &PackageManifest,
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+    companion: &BTreeMap<String, PackageCompanionRecord>,
+    content_manifest: &ContentManifest,
+    exchange: &DatasetSplitExchange,
+    split_proof: &SplitProof,
+    conflict_resolutions: &[ConflictResolutionRecord],
+    original_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
+    if manifest.package_kind != crate::PackageKind::Full {
+        return Err(DatasetError::InvalidInput(
+            "package_writer_requires_full_package",
+        ));
+    }
+    if split_proof.package_kind != crate::PackageKind::Full {
+        return Err(DatasetError::InvalidInput(
+            "split_proof_package_kind_mismatch",
+        ));
+    }
+    manifest.validate_contents(original_files)?;
+    if original_files
+        .keys()
+        .any(|path| RESERVED_ROOT_ARTIFACTS.contains(&path.as_str()))
+    {
+        return Err(DatasetError::InvalidInput("reserved_package_artifact_path"));
+    }
+    validate_annotations_and_companion(manifest, exchange, companion, annotations)?;
+    validate_conflict_resolutions(conflict_resolutions, annotations)?;
+    split_proof.validate()?;
+    if split_proof.ontology_version != manifest.ontology_version {
+        return Err(DatasetError::InvalidInput(
+            "split_proof_ontology_version_mismatch",
+        ));
+    }
+    if split_proof.immutable_version != format!("split-proof/{}", manifest.package_version) {
+        return Err(DatasetError::InvalidInput("immutable_version_mismatch"));
+    }
+
+    let annotations = annotations_to_json_string(
+        &manifest.ontology_version,
+        annotations,
+        conflict_resolutions,
+    );
+    let companion = companion_metadata_to_json_string(companion);
+    let content_manifest = content_manifest.to_json_string();
+    let exchange = exchange.to_json_string();
+    let mut proof = split_proof.clone();
+    proof.exchange_sha256 = sha256_hex(exchange.as_bytes());
+    proof.metadata_sha256 = sha256_hex(companion.as_bytes());
+    proof.adjudication_sha256 = sha256_hex(annotations.as_bytes());
+    proof.content_manifest_sha256 = sha256_hex(content_manifest.as_bytes());
+    proof.validate()?;
+
+    let mut files = original_files.clone();
+    files.insert("manifest.json".to_owned(), manifest.to_json_bytes());
+    files.insert("annotations.json".to_owned(), annotations.into_bytes());
+    files.insert("companion_metadata.json".to_owned(), companion.into_bytes());
+    files.insert(
+        "content_manifest.json".to_owned(),
+        content_manifest.into_bytes(),
+    );
+    files.insert("exchange.json".to_owned(), exchange.into_bytes());
+    files.insert(
+        "split_proof.json".to_owned(),
+        proof.to_json_string().into_bytes(),
+    );
+    let digest = PackageDigestManifest::from_artifact_bytes(
+        &manifest.package_id,
+        &manifest.package_version,
+        &files,
+    )?;
+    files.insert(
+        "digests.json".to_owned(),
+        digest.to_json_string().into_bytes(),
+    );
+    Ok(files)
 }
