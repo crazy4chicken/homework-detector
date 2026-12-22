@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use crate::json::{JsonValue, parse_json_bytes};
 use crate::resolver::is_safe_package_path;
 use crate::sha256::sha256_hex;
 use crate::validation::validate_span;
@@ -1235,4 +1236,60 @@ pub fn read_package_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, Data
         }
     }
     Ok(files)
+}
+
+fn malformed_digest() -> DatasetError {
+    DatasetError::InvalidInput("malformed_digest_manifest")
+}
+
+/// Independently decode `digests.json` from raw package files, require
+/// canonical JSON bytes, then verify the exact file set and every file hash.
+pub fn verify_package_digests(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<PackageDigestManifest, DatasetError> {
+    let raw = files
+        .get("digests.json")
+        .ok_or(DatasetError::InvalidInput("missing_package_artifact"))?;
+    let value = parse_json_bytes(raw)?;
+    let object = value.as_object().ok_or_else(malformed_digest)?;
+    let string_field = |name: &str| {
+        object
+            .get(name)
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+            .ok_or_else(malformed_digest)
+    };
+    let package_id = string_field("package_id")?;
+    let package_version = string_field("package_version")?;
+    let package_sha256 = string_field("package_sha256")?;
+    let entries_object = object
+        .get("entries")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(malformed_digest)?;
+    let mut entries = BTreeMap::new();
+    for (path, value) in entries_object {
+        let digest = value.as_str().ok_or_else(malformed_digest)?;
+        entries.insert(path.clone(), digest.to_owned());
+    }
+    let digest = PackageDigestManifest {
+        package_id,
+        package_version,
+        package_sha256,
+        entries,
+    };
+    digest.validate()?;
+    if digest.to_json_string().as_bytes() != raw.as_slice() {
+        return Err(DatasetError::InvalidInput(
+            "non_canonical_package_digest_json",
+        ));
+    }
+    let paths: BTreeSet<String> = files.keys().cloned().collect();
+    digest.verify_exact_file_set(&paths)?;
+    let actual: BTreeMap<String, String> = files
+        .iter()
+        .filter(|(path, _)| path.as_str() != "digests.json")
+        .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
+        .collect();
+    digest.verify_recorded_digests(&actual)?;
+    Ok(digest)
 }

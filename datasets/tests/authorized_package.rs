@@ -9,7 +9,7 @@ use homework_datasets::{
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
     build_full_package_files, companion_metadata_to_json_string, read_package_files,
     validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
-    write_package_files,
+    verify_package_digests, write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -680,6 +680,28 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
     assert_eq!(
         files["digests.json"],
         expected_digest.to_json_string().into_bytes()
+    );
+    let verified = verify_package_digests(&files).expect("canonical package digests should verify");
+    assert_eq!(verified, expected_digest);
+    let mut tampered = files.clone();
+    tampered.get_mut("content/sample.txt").unwrap().push(b'x');
+    assert_eq!(
+        verify_package_digests(&tampered).unwrap_err(),
+        DatasetError::InvalidInput("digest_mismatch")
+    );
+    let mut non_canonical = files.clone();
+    let mut raw_digests = b" ".to_vec();
+    raw_digests.extend_from_slice(&files["digests.json"]);
+    non_canonical.insert("digests.json".to_owned(), raw_digests);
+    assert_eq!(
+        verify_package_digests(&non_canonical).unwrap_err(),
+        DatasetError::InvalidInput("non_canonical_package_digest_json")
+    );
+    let mut malformed = files;
+    malformed.insert("digests.json".to_owned(), b"{".to_vec());
+    assert_eq!(
+        verify_package_digests(&malformed).unwrap_err(),
+        DatasetError::InvalidInput("invalid_json")
     );
 }
 
