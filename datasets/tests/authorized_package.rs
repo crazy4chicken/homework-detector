@@ -5,7 +5,7 @@ use homework_datasets::{
     DatasetScope, DatasetSplitExchange, ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE,
     PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
     PackageKind, PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
-    validate_annotations_and_companion, validate_conflict_resolutions,
+    annotations_to_json_string, validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -480,6 +480,34 @@ fn content_manifest_json_sorts_references_and_embeds_no_content() {
     assert!(json.contains("\"content_sha256\":\""));
     assert!(json.contains("\"byte_length\":3"));
     assert!(!json.contains("synthetic"));
+}
+
+#[test]
+fn annotations_json_serializes_sorted_annotations_and_conflict_history() {
+    let annotations = valid_annotations();
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "z-pair".to_owned(),
+        prior_adjudication_ids: vec!["z-old".to_owned(), "a-old".to_owned()],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
+    };
+    let mut earlier = resolution.clone();
+    earlier.conflict_key = "a-pair".to_owned();
+    let json =
+        annotations_to_json_string("homework-ontology/1", &annotations, &[resolution, earlier]);
+    assert!(json.starts_with(
+        "{\"schema_version\":\"1\",\"ontology_version\":\"homework-ontology/1\",\"annotations\":{\"adj-1\":{\"adjudication_id\":\"adj-1\","
+    ));
+    assert!(json.contains("\"conflict_resolutions\":[{\"conflict_key\":\"a-pair\""));
+    assert!(json.contains("\"prior_adjudication_ids\":[\"a-old\",\"z-old\"]"));
+    assert!(
+        json.find("\"conflict_key\":\"a-pair\"").unwrap()
+            < json.find("\"conflict_key\":\"z-pair\"").unwrap()
+    );
 }
 
 #[test]

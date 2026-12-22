@@ -767,3 +767,109 @@ pub fn validate_conflict_resolutions(
     }
     Ok(())
 }
+
+/// Canonical `annotations.json`: versioned adjudication map plus sorted
+/// conflict-resolution history.
+pub fn annotations_to_json_string(
+    ontology_version: &str,
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+    resolutions: &[ConflictResolutionRecord],
+) -> String {
+    let mut annotation_parts = Vec::new();
+    for (id, record) in annotations {
+        let spans = {
+            let mut spans: Vec<&SupportingSpan> = record.supporting_spans.iter().collect();
+            spans.sort_by(|left, right| {
+                let side = |side: Side| match side {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                (
+                    side(left.side),
+                    left.file_id.as_str(),
+                    left.start_byte,
+                    left.end_byte,
+                )
+                    .cmp(&(
+                        side(right.side),
+                        right.file_id.as_str(),
+                        right.start_byte,
+                        right.end_byte,
+                    ))
+            });
+            spans
+                .into_iter()
+                .map(|span| {
+                    let side = match span.side {
+                        Side::Left => "left",
+                        Side::Right => "right",
+                    };
+                    format!(
+                        "{{\"side\":{},\"file_id\":{},\"content_sha256\":{},\"start_byte\":{},\"end_byte\":{}}}",
+                        json_quote(side),
+                        json_quote(&span.file_id),
+                        json_quote(&span.content_sha256),
+                        span.start_byte,
+                        span.end_byte
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let hard_negative = match record.hard_negative_class {
+            Some(class) => json_quote(class.as_str()),
+            None => "null".to_owned(),
+        };
+        let group_id = match &record.group_id {
+            Some(group_id) => json_quote(group_id),
+            None => "null".to_owned(),
+        };
+        annotation_parts.push(format!(
+            "{}:{{\"adjudication_id\":{},\"left_id\":{},\"right_id\":{},\"group_id\":{},\"label\":{},\"hard_negative_class\":{},\"adjudicator\":{},\"adjudicated_on\":{},\"definition_version\":{},\"rationale\":{},\"supporting_spans\":[{}]}}",
+            json_quote(id),
+            json_quote(&record.adjudication_id),
+            json_quote(&record.left_id),
+            json_quote(&record.right_id),
+            group_id,
+            json_quote(record.label.as_str()),
+            hard_negative,
+            json_quote(&record.adjudicator),
+            json_quote(&record.adjudicated_on),
+            json_quote(&record.definition_version),
+            json_quote(&record.rationale),
+            spans
+        ));
+    }
+    let mut resolutions: Vec<&ConflictResolutionRecord> = resolutions.iter().collect();
+    resolutions.sort_by(|left, right| left.conflict_key.cmp(&right.conflict_key));
+    let resolutions = resolutions
+        .into_iter()
+        .map(|resolution| {
+            let mut prior = resolution.prior_adjudication_ids.clone();
+            prior.sort();
+            let prior = prior
+                .iter()
+                .map(|id| json_quote(id))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"conflict_key\":{},\"prior_adjudication_ids\":[{}],\"resolved_adjudication_id\":{},\"resolved_label\":{},\"resolving_adjudicator\":{},\"resolved_on\":{},\"definition_version\":{},\"rationale\":{}}}",
+                json_quote(&resolution.conflict_key),
+                prior,
+                json_quote(&resolution.resolved_adjudication_id),
+                json_quote(resolution.resolved_label.as_str()),
+                json_quote(&resolution.resolving_adjudicator),
+                json_quote(&resolution.resolved_on),
+                json_quote(&resolution.definition_version),
+                json_quote(&resolution.rationale)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schema_version\":\"1\",\"ontology_version\":{},\"annotations\":{{{}}},\"conflict_resolutions\":[{}]}}",
+        json_quote(ontology_version),
+        annotation_parts.join(","),
+        resolutions
+    )
+}
