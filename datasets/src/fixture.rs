@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::validation::{is_sha256_hex, require_present, validate_scope};
+use crate::validation::{is_iso_date, is_lower_sha256_hex, require_present, validate_scope};
 use crate::{DatasetError, DatasetScope, DatasetSplitExchange, ExampleMetadata, Split};
 
 /// Recorded origin of a synthetic fixture. Raw content is never stored here.
@@ -28,19 +28,32 @@ impl GenerationProvenance {
     pub fn validate(&self) -> Result<(), DatasetError> {
         require_present(&self.generator_name, "missing_generator_name")?;
         require_present(&self.generator_source, "missing_generator_source")?;
-        if !is_sha256_hex(&self.generator_source_sha256) {
+        if !is_lower_sha256_hex(&self.generator_source_sha256) {
             return Err(DatasetError::InvalidInput(
                 "invalid_generator_source_sha256",
             ));
         }
         require_present(&self.command, "missing_generator_command")?;
         require_present(&self.generated_on, "missing_generated_on")?;
+        if !is_iso_date(&self.generated_on) {
+            return Err(DatasetError::InvalidInput("invalid_generated_on"));
+        }
         require_present(&self.method, "missing_generation_method")?;
         if let Some(seed) = &self.seed {
             require_present(seed, "empty_generation_seed")?;
         }
         Ok(())
     }
+}
+
+/// Minimal manifest identity expected from a standalone development fixture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureManifest {
+    pub package_id: String,
+    pub package_version: String,
+    pub schema_version: String,
+    pub package_kind: crate::PackageKind,
+    pub ontology_version: String,
 }
 
 /// Versioned M1 development fixture handed to the model subproject.
@@ -50,6 +63,10 @@ pub struct DevelopmentFixture {
     pub fixture_version: String,
     pub ontology_version: String,
     pub scope: Option<DatasetScope>,
+    /// Manifest identity carried by the standalone M1 sample.
+    pub manifest: FixtureManifest,
+    /// Explicit expected fixture properties exercised by consumers.
+    pub expected_properties: BTreeMap<String, String>,
     pub synthetic: bool,
     pub generation_provenance: Option<GenerationProvenance>,
     /// Opaque content reference (for example file ID or relative path) to the
@@ -61,9 +78,24 @@ pub struct DevelopmentFixture {
 
 impl DevelopmentFixture {
     pub fn validate(&self) -> Result<(), DatasetError> {
-        require_present(&self.fixture_id, "missing_fixture_id")?;
-        require_present(&self.fixture_version, "missing_fixture_version")?;
-        require_present(&self.ontology_version, "missing_ontology_version")?;
+        crate::validation::validate_token(&self.fixture_id, "missing_fixture_id")?;
+        crate::validation::validate_token(&self.fixture_version, "missing_fixture_version")?;
+        crate::validation::validate_token(&self.ontology_version, "missing_ontology_version")?;
+        if self.manifest.package_id != self.fixture_id
+            || self.manifest.package_version != self.fixture_version
+            || self.manifest.ontology_version != self.ontology_version
+            || self.manifest.schema_version != "1"
+            || self.manifest.package_kind != crate::PackageKind::Full
+        {
+            return Err(DatasetError::InvalidInput("fixture_manifest_mismatch"));
+        }
+        if self.expected_properties.is_empty() {
+            return Err(DatasetError::InvalidInput("missing_expected_properties"));
+        }
+        for (property, value) in &self.expected_properties {
+            require_present(property, "empty_expected_property_key")?;
+            require_present(value, "empty_expected_property_value")?;
+        }
 
         if self.synthetic {
             if self.scope.is_some() {
@@ -90,7 +122,7 @@ impl DevelopmentFixture {
         }
         for (reference, hash) in &self.content_hashes {
             require_present(reference, "missing_content_hash_reference")?;
-            if !is_sha256_hex(hash) {
+            if !is_lower_sha256_hex(hash) {
                 return Err(DatasetError::InvalidInput("invalid_content_sha256"));
             }
         }

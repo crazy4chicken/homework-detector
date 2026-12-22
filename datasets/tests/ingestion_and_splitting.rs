@@ -172,7 +172,7 @@ fn accepts_complete_traceable_labels_and_preserves_them_exactly() {
         .push(SupportingSpan {
             side: Side::Right,
             file_id: "fixture-file-right".to_owned(),
-            content_sha256: "0123456789ABCDEF".repeat(4),
+            content_sha256: "0123456789abcdef".repeat(4),
             start_byte: 4,
             end_byte: 9,
         });

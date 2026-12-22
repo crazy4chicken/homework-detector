@@ -216,7 +216,10 @@ fn scope_json(scope: &DatasetScope) -> String {
     output.push_str(",\"assignment_id\":");
     push_json_string(&mut output, &scope.assignment_id);
     output.push_str(",\"cohort_ids\":[");
-    for (index, cohort) in scope.cohort_ids.iter().enumerate() {
+    let mut cohorts: Vec<&String> = scope.cohort_ids.iter().collect();
+    cohorts.sort();
+    cohorts.dedup();
+    for (index, cohort) in cohorts.into_iter().enumerate() {
         if index > 0 {
             output.push(',');
         }

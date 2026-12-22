@@ -11,8 +11,7 @@ use crate::{
     PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
     PackageKind, PackageManifest, PackageSubmission, Side, Split, SplitExample, SplitProof,
     SupportingSpan, annotations_to_json_string, companion_metadata_to_json_string,
-    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
-    verify_package_digests,
+    validate_conflict_resolutions, verify_package_digests,
 };
 
 fn malformed() -> DatasetError {
@@ -607,17 +606,15 @@ pub fn decode_package_files(
             ));
         }
     }
-    validate_annotations_and_companion(
+    crate::package::validate_package_records(
         &manifest,
-        &exchange,
+        &decoded_annotations.annotations,
         &companion,
-        &decoded_annotations.annotations,
-    )?;
-    validate_conflict_resolutions(
+        &content_manifest,
+        &exchange,
+        &split_proof,
         &decoded_annotations.conflict_resolutions,
-        &decoded_annotations.annotations,
     )?;
-    validate_content_manifest(&manifest, &exchange, &content_manifest)?;
     if split_proof.ontology_version != manifest.ontology_version {
         return Err(DatasetError::InvalidInput(
             "split_proof_ontology_version_mismatch",
@@ -646,7 +643,17 @@ pub fn decode_package_files(
         .filter(|(path, _)| !crate::package::RESERVED_ROOT_ARTIFACTS.contains(&path.as_str()))
         .map(|(path, bytes)| (path.clone(), bytes.clone()))
         .collect();
-    manifest.validate_contents(&originals)?;
+    let summary = manifest.validate_contents(&originals)?;
+    if !summary.oversized_file_ids.is_empty() {
+        return Err(DatasetError::InvalidInput("per_file_size_limit_exceeded"));
+    }
+    crate::package::validate_package_near_duplicates(
+        &manifest,
+        &content_manifest,
+        &companion,
+        &exchange,
+        &originals,
+    )?;
     Ok(DecodedPackage {
         manifest,
         annotations: decoded_annotations.annotations,
@@ -679,6 +686,11 @@ pub fn build_development_subset_files(
     package_version: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
     let full = decode_full_package_files(full_files)?;
+    if package_id == full.manifest.package_id || package_version == full.manifest.package_version {
+        return Err(DatasetError::InvalidInput(
+            "subset_requires_new_package_identity",
+        ));
+    }
     let included_ids: BTreeSet<&str> = full
         .exchange
         .examples

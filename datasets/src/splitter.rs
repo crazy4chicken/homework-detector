@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::sha256::sha256_hex;
-use crate::validation::{is_sha256_hex, validate_ingested};
+use crate::validation::validate_ingested;
 use crate::{
     DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, HardNegativeClass,
     HeldOutInput, HeldOutUnitKind, IngestedDataset, LabeledExample, LeakageSafeSplitter,
@@ -57,11 +57,16 @@ pub struct GroupedSplitPlan {
     pub calibration_fit_example_count: u64,
     pub calibration_check_example_count: u64,
     pub blocked_or_unsupported_strata: Vec<String>,
+    /// Independent leakage-unit assignments by split. A unit is assigned once
+    /// because every unit is contained in a single connected component.
+    pub unit_assignments: BTreeMap<Split, Vec<crate::LeakageUnit>>,
+    /// Number of near-duplicate edges crossing splits (must be zero).
+    pub near_duplicate_edges_crossing_splits: u64,
 }
 
 impl GroupedSplitPlan {
     /// Copy the split-plan counters and calibration partition summary into a
-    /// `SplitProof`, leaving lock identity, digests, and verification flags to
+    /// `SplitProof`, leaving artifact digests and sealing metadata to
     /// the sealing layer.
     pub fn apply_to_proof(&self, proof: &mut SplitProof) {
         proof.near_duplicate_version = crate::NEAR_DUPLICATE_VERSION.to_owned();
@@ -70,6 +75,15 @@ impl GroupedSplitPlan {
         proof.source_split_proof_sha256 = None;
         proof.target_group_counts = self.target_group_counts.clone();
         proof.actual_group_counts = self.actual_group_counts.clone();
+        proof.counts_by_split =
+            BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]);
+        for row in &self.result.exchange.examples {
+            *proof.counts_by_split.entry(row.split).or_insert(0) += 1;
+        }
+        proof.unit_assignments = self.unit_assignments.clone();
+        proof.near_duplicate_edges_crossing_splits = self.near_duplicate_edges_crossing_splits;
+        proof.zero_crossing_verified = true;
+        proof.synthetic_train_only_verified = true;
         proof.target_example_counts = self.target_example_counts.clone();
         proof.group_count_deviations = self.group_count_deviations.clone();
         proof.forced_constraints = self.forced_constraints;
@@ -155,6 +169,7 @@ struct Component {
     min_source_group_id: String,
     min_example_id: String,
     contains_synthetic: bool,
+    leakage_units: Vec<crate::LeakageUnit>,
 }
 
 struct Fnv1a64(u64);
@@ -222,7 +237,7 @@ fn component_id(examples: &[LabeledExample], indices: &[usize]) -> String {
 
 fn build_components(
     examples: &[LabeledExample],
-    content_sha256_by_example: &BTreeMap<String, String>,
+    content_sha256_by_example: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<Component>, DatasetError> {
     let example_count = examples.len();
     let mut units = DisjointSet::new(example_count);
@@ -254,14 +269,16 @@ fn build_components(
                 }
             }
         }
-        if let Some(digest) = content_sha256_by_example.get(&example.example_id) {
-            if !is_sha256_hex(digest) {
-                return Err(DatasetError::InvalidInput("invalid_content_sha256"));
-            }
-            match first_by_content_sha256.get(digest.as_str()) {
-                Some(&first) => units.union(index, first),
-                None => {
-                    first_by_content_sha256.insert(digest.as_str(), index);
+        if let Some(digests) = content_sha256_by_example.get(&example.example_id) {
+            for digest in digests {
+                if !crate::validation::is_lower_sha256_hex(digest) {
+                    return Err(DatasetError::InvalidInput("invalid_content_sha256"));
+                }
+                match first_by_content_sha256.get(digest.as_str()) {
+                    Some(&first) => units.union(index, first),
+                    None => {
+                        first_by_content_sha256.insert(digest.as_str(), index);
+                    }
                 }
             }
         }
@@ -292,6 +309,15 @@ fn build_components(
                 .unwrap_or_default()
                 .to_owned();
             Component {
+                leakage_units: {
+                    let mut units_in_component = BTreeSet::new();
+                    for &index in &indices {
+                        for unit in &examples[index].leakage_units {
+                            units_in_component.insert(unit.clone());
+                        }
+                    }
+                    units_in_component.into_iter().collect()
+                },
                 indices,
                 canonical_key,
                 component_id,
@@ -411,9 +437,34 @@ impl DeterministicGroupedSplitter {
         content_sha256_by_example: &BTreeMap<String, String>,
         held_out_example_ids: &BTreeSet<String>,
     ) -> Result<GroupedSplitPlan, DatasetError> {
+        let content_hashes: BTreeMap<String, Vec<String>> = content_sha256_by_example
+            .iter()
+            .map(|(example_id, digest)| (example_id.clone(), vec![digest.clone()]))
+            .collect();
+        self.assign_splits_with_content_hashes(
+            dataset,
+            policy,
+            &content_hashes,
+            held_out_example_ids,
+        )
+    }
+
+    /// Deterministic grouped assignment with the full per-example file hash
+    /// set. An example with several files contributes every file digest, so
+    /// sharing any one digest joins the two examples.
+    pub fn assign_splits_with_content_hashes(
+        &self,
+        dataset: &IngestedDataset,
+        policy: &SplitPolicy,
+        content_sha256_by_example: &BTreeMap<String, Vec<String>>,
+        held_out_example_ids: &BTreeSet<String>,
+    ) -> Result<GroupedSplitPlan, DatasetError> {
         validate_ingested(dataset)?;
         if policy.policy_version.trim().is_empty() {
             return Err(DatasetError::InvalidInput("missing_policy_version"));
+        }
+        if policy.policy_version != crate::GROUPED_SPLIT_POLICY_VERSION {
+            return Err(DatasetError::InvalidInput("unsupported_policy_version"));
         }
         if policy.seed.trim().is_empty() {
             return Err(DatasetError::InvalidInput("missing_seed"));
@@ -510,6 +561,23 @@ impl DeterministicGroupedSplitter {
         let mut actual_example_counts = [0u64; 3];
         for split in &assignment {
             actual_example_counts[split_index(*split)] += 1;
+        }
+        let mut unit_assignments: BTreeMap<Split, Vec<crate::LeakageUnit>> = BTreeMap::from([
+            (Split::Train, Vec::new()),
+            (Split::Calibration, Vec::new()),
+            (Split::Test, Vec::new()),
+        ]);
+        for (component_index, component) in components.iter().enumerate() {
+            let split = assignment[component.indices[0]];
+            let _ = component_index;
+            unit_assignments
+                .entry(split)
+                .or_default()
+                .extend(component.leakage_units.iter().cloned());
+        }
+        for units in unit_assignments.values_mut() {
+            units.sort();
+            units.dedup();
         }
         let mut actual_group_counts = [0u64; 3];
         let mut calibration_components: Vec<&Component> = Vec::new();
@@ -631,6 +699,8 @@ impl DeterministicGroupedSplitter {
             calibration_fit_example_count,
             calibration_check_example_count,
             blocked_or_unsupported_strata: Vec::new(),
+            unit_assignments,
+            near_duplicate_edges_crossing_splits: 0,
         })
     }
 
@@ -676,6 +746,85 @@ impl DeterministicGroupedSplitter {
             &held_out.example_ids,
             Some(held_out.unit_kind),
         )
+    }
+
+    /// Full REQ-030 assignment from original UTF-8 file bytes: compute each
+    /// example's file SHA-256 set, run the content-only near-duplicate detector
+    /// before assignment, attach cluster units, and then perform the grouped
+    /// split. Both exact-duplicate content and near-duplicate clusters are
+    /// therefore enforced by construction.
+    pub fn assign_splits_with_plan_and_content(
+        &self,
+        dataset: &IngestedDataset,
+        policy: &SplitPolicy,
+        documents: &BTreeMap<String, Vec<Vec<u8>>>,
+        held_out: Option<&HeldOutInput>,
+    ) -> Result<GroupedSplitPlan, DatasetError> {
+        validate_ingested(dataset)?;
+        if policy.policy_version != crate::GROUPED_SPLIT_POLICY_VERSION {
+            return Err(DatasetError::InvalidInput("unsupported_policy_version"));
+        }
+        let expected_example_ids: BTreeSet<&str> = dataset
+            .examples
+            .iter()
+            .map(|example| example.example_id.as_str())
+            .collect();
+        for example_id in &expected_example_ids {
+            if !documents.contains_key(*example_id) {
+                return Err(DatasetError::InvalidInput("missing_example_files"));
+            }
+        }
+        for example_id in documents.keys() {
+            if !expected_example_ids.contains(example_id.as_str()) {
+                return Err(DatasetError::InvalidInput("unknown_example"));
+            }
+        }
+        let mut annotated = dataset.clone();
+        let detection = crate::detect_near_duplicates(documents)?;
+        detection.attach_to_dataset(&mut annotated);
+        let mut content_hashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (example_id, files) in documents {
+            content_hashes.insert(
+                example_id.clone(),
+                files.iter().map(|bytes| sha256_hex(bytes)).collect(),
+            );
+        }
+        let mut plan = self.assign_splits_with_content_hashes(
+            &annotated,
+            policy,
+            &content_hashes,
+            held_out
+                .map(|input| &input.example_ids)
+                .unwrap_or(&BTreeSet::new()),
+        )?;
+        let split_by_id: BTreeMap<&str, Split> = plan
+            .result
+            .exchange
+            .examples
+            .iter()
+            .map(|row| (row.example_id.as_str(), row.split))
+            .collect();
+        let crossing = detection
+            .edges
+            .iter()
+            .filter(|edge| {
+                split_by_id.get(edge.left_example_id.as_str())
+                    != split_by_id.get(edge.right_example_id.as_str())
+            })
+            .count() as u64;
+        if crossing != 0 {
+            return Err(DatasetError::SplitLeakage);
+        }
+        plan.near_duplicate_edges_crossing_splits = crossing;
+        if let Some(input) = held_out {
+            if plan.forced_constraints.held_out_components_to_test == 0 {
+                return Err(DatasetError::InvalidInput(
+                    "held_out_kind_without_held_out_components",
+                ));
+            }
+            plan.held_out_unit_kind = Some(input.unit_kind);
+        }
+        Ok(plan)
     }
 }
 

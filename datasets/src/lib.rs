@@ -28,7 +28,7 @@ pub use bundle::{
     SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
-pub use fixture::{DevelopmentFixture, GenerationProvenance};
+pub use fixture::{DevelopmentFixture, FixtureManifest, GenerationProvenance};
 pub use ingestor::DefaultDatasetIngestor;
 pub use near_duplicate::{
     NearDuplicateEdge, NearDuplicateResult, detect_near_duplicates, normalized_stripped_sequence,
@@ -38,8 +38,10 @@ pub use package::{
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
     PackageFileReference, PackageManifest, PackageSubmission, PackageSummary,
     annotations_to_json_string, build_full_package_files, companion_metadata_to_json_string,
-    read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
-    validate_content_manifest, verify_package_digests, write_package_files,
+    read_package_files, validate_annotations_and_companion,
+    validate_annotations_and_companion_with_resolutions, validate_conflict_resolutions,
+    validate_content_manifest, validate_package_records, verify_package_digests,
+    write_package_files,
 };
 pub use reader::{
     DecodedAnnotations, DecodedPackage, build_development_subset_files, decode_annotations_json,
@@ -47,7 +49,9 @@ pub use reader::{
     decode_full_package_files, decode_package_files, decode_package_manifest,
     decode_split_proof_json,
 };
-pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
+pub use report::{
+    EvaluationReport, EvaluationReportStatus, ReportValue, validate_report_bundle_and_run,
+};
 pub use resolver::{
     AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,
     InMemoryAuthorizedContentResolver, ResolvedContent, StoredContentFile, StoredExampleContent,
@@ -60,6 +64,7 @@ pub use splitter::{
 };
 
 pub const NEAR_DUPLICATE_VERSION: &str = "homework-datasets/near-duplicate/v1";
+pub const GROUPED_SPLIT_POLICY_VERSION: &str = "grouped-split/1";
 
 /// Package scope kind recorded in the split proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

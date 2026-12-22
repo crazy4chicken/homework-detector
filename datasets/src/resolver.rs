@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::sha256::sha256_hex;
-use crate::validation::{is_sha256_hex, require_present, validate_scope};
+use crate::validation::{require_present, validate_scope};
 use crate::{DatasetError, DatasetScope, Side};
 
 /// Zero-based, half-open raw byte range.
@@ -129,6 +129,9 @@ impl fmt::Debug for StoredContentFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredExampleContent {
     pub example_id: String,
+    /// Assignment this example belongs to. A resolver scope must name the
+    /// same assignment before any content can be read.
+    pub assignment_id: String,
     pub left_cohort_id: String,
     pub right_cohort_id: String,
     pub files: Vec<StoredContentFile>,
@@ -172,6 +175,7 @@ impl InMemoryAuthorizedContentResolver {
         let mut example_ids: BTreeSet<&str> = BTreeSet::new();
         for example in &examples {
             require_present(&example.example_id, "missing_example_id")?;
+            require_present(&example.assignment_id, "missing_assignment_id")?;
             require_present(&example.left_cohort_id, "missing_left_cohort_id")?;
             require_present(&example.right_cohort_id, "missing_right_cohort_id")?;
             if !example_ids.insert(example.example_id.as_str()) {
@@ -207,7 +211,7 @@ impl InMemoryAuthorizedContentResolver {
 }
 
 fn expected_hash_is_valid(request: &ContentRequest) -> bool {
-    is_sha256_hex(&request.expected_content_sha256)
+    crate::validation::is_lower_sha256_hex(&request.expected_content_sha256)
 }
 
 fn resolve_inner(
@@ -229,6 +233,9 @@ fn resolve_inner(
         .iter()
         .find(|example| example.example_id == request.example_id)
         .ok_or(DatasetError::InvalidInput("unknown_example"))?;
+    if example.assignment_id != authorization.assignment_id {
+        return Err(DatasetError::Unauthorized);
+    }
     if revoked_examples.contains(&example.example_id) {
         return Err(DatasetError::InvalidInput("access_revoked"));
     }
