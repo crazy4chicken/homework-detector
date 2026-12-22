@@ -6,10 +6,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::package::parse_iso_date;
 use crate::sha256::sha256_hex;
-use crate::validation::{is_sha256_hex, require_present, validate_authorization};
-use crate::{DatasetError, IngestionAuthorization, Side};
+use crate::validation::{is_sha256_hex, require_present, validate_scope};
+use crate::{DatasetError, DatasetScope, Side};
 
 /// Zero-based, half-open raw byte range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +32,7 @@ pub struct ContentRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedContent {
     pub bytes: Vec<u8>,
-    pub authorization_id: String,
+    pub scope_id: String,
     pub example_id: String,
     pub side: Side,
     pub file_id: String,
@@ -50,7 +49,7 @@ impl fmt::Debug for ResolvedContent {
                 "bytes",
                 &format_args!("<{} bytes redacted>", self.bytes.len()),
             )
-            .field("authorization_id", &self.authorization_id)
+            .field("scope_id", &self.scope_id)
             .field("example_id", &self.example_id)
             .field("side", &self.side)
             .field("file_id", &self.file_id)
@@ -72,7 +71,7 @@ pub enum AccessDecision {
 /// identity mappings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentAccessLogEntry {
-    pub authorization_id: String,
+    pub scope_id: String,
     pub example_id: String,
     pub side: Side,
     pub file_id: String,
@@ -91,7 +90,7 @@ pub struct ContentAccessLogEntry {
 pub trait AuthorizedContentResolver {
     fn resolve(
         &mut self,
-        authorization: &IngestionAuthorization,
+        authorization: &DatasetScope,
         request: &ContentRequest,
     ) -> Result<ResolvedContent, DatasetError>;
 
@@ -145,7 +144,6 @@ pub struct InMemoryAuthorizedContentResolver {
     examples: Vec<StoredExampleContent>,
     access_log: Vec<ContentAccessLogEntry>,
     revoked_examples: BTreeSet<String>,
-    retention_context: Option<(String, String)>,
 }
 
 /// A canonical package-relative path is non-empty, uses `/`, has no drive
@@ -198,26 +196,7 @@ impl InMemoryAuthorizedContentResolver {
             examples,
             access_log: Vec::new(),
             revoked_examples: BTreeSet::new(),
-            retention_context: None,
         })
-    }
-
-    /// Record the approved retention expiry and the date used for deterministic
-    /// expiry comparison. Until set, resolution is denied closed.
-    pub fn set_retention_context(
-        &mut self,
-        approved_retention_expiry: &str,
-        as_of_date: &str,
-    ) -> Result<(), DatasetError> {
-        if parse_iso_date(approved_retention_expiry).is_none() {
-            return Err(DatasetError::InvalidInput("invalid_retention_expiry"));
-        }
-        if parse_iso_date(as_of_date).is_none() {
-            return Err(DatasetError::InvalidInput("invalid_as_of_date"));
-        }
-        self.retention_context =
-            Some((approved_retention_expiry.to_owned(), as_of_date.to_owned()));
-        Ok(())
     }
 
     /// Revoke future access to one example (for example after a withdrawal).
@@ -233,22 +212,11 @@ fn expected_hash_is_valid(request: &ContentRequest) -> bool {
 
 fn resolve_inner(
     examples: &[StoredExampleContent],
-    authorization: &IngestionAuthorization,
+    authorization: &DatasetScope,
     request: &ContentRequest,
     revoked_examples: &BTreeSet<String>,
-    retention_context: &Option<(String, String)>,
 ) -> Result<ResolvedContent, DatasetError> {
-    validate_authorization(authorization)?;
-    let (retention_expiry, as_of_date) = retention_context
-        .as_ref()
-        .ok_or(DatasetError::InvalidInput("retention_not_approved"))?;
-    let expiry = parse_iso_date(retention_expiry)
-        .ok_or(DatasetError::InvalidInput("invalid_retention_expiry"))?;
-    let today =
-        parse_iso_date(as_of_date).ok_or(DatasetError::InvalidInput("invalid_as_of_date"))?;
-    if today >= expiry {
-        return Err(DatasetError::InvalidInput("retention_expired"));
-    }
+    validate_scope(authorization)?;
     require_present(&request.example_id, "missing_example_id")?;
     require_present(&request.file_id, "missing_content_file_id")?;
     if !expected_hash_is_valid(request) {
@@ -305,7 +273,7 @@ fn resolve_inner(
     let end = end_byte as usize;
     Ok(ResolvedContent {
         bytes: file.bytes[start..end].to_vec(),
-        authorization_id: authorization.authorization_id.clone(),
+        scope_id: authorization.scope_id.clone(),
         example_id: example.example_id.clone(),
         side: file.side,
         file_id: file.file_id.clone(),
@@ -326,7 +294,7 @@ fn denial_reason(error: &DatasetError) -> &'static str {
 impl AuthorizedContentResolver for InMemoryAuthorizedContentResolver {
     fn resolve(
         &mut self,
-        authorization: &IngestionAuthorization,
+        authorization: &DatasetScope,
         request: &ContentRequest,
     ) -> Result<ResolvedContent, DatasetError> {
         let outcome = resolve_inner(
@@ -334,14 +302,13 @@ impl AuthorizedContentResolver for InMemoryAuthorizedContentResolver {
             authorization,
             request,
             &self.revoked_examples,
-            &self.retention_context,
         );
         let (decision, reason_code) = match &outcome {
             Ok(_) => (AccessDecision::Allowed, "allowed"),
             Err(error) => (AccessDecision::Denied, denial_reason(error)),
         };
         self.access_log.push(ContentAccessLogEntry {
-            authorization_id: authorization.authorization_id.clone(),
+            scope_id: authorization.scope_id.clone(),
             example_id: request.example_id.clone(),
             side: request.side,
             file_id: request.file_id.clone(),

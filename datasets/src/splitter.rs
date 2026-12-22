@@ -9,11 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::sha256::sha256_hex;
 use crate::validation::{is_sha256_hex, validate_ingested};
 use crate::{
-    DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, IngestedDataset,
-    LabeledExample, LeakageSafeSplitter, LeakageUnitKind, Split, SplitExample, SplitPolicy,
-    SplitProof,
+    DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, HardNegativeClass,
+    HeldOutUnitKind, IngestedDataset, LabeledExample, LeakageSafeSplitter, LeakageUnitKind, Split,
+    SplitExample, SplitPolicy, SplitProof,
 };
 
 /// Calibration partition recorded outside the six-field exchange.
@@ -48,6 +49,7 @@ pub struct GroupedSplitPlan {
     pub target_example_counts: BTreeMap<Split, u64>,
     pub group_count_deviations: BTreeMap<Split, i64>,
     pub forced_constraints: ForcedConstraints,
+    pub held_out_unit_kind: Option<HeldOutUnitKind>,
     pub calibration_fit_component_ids: Vec<String>,
     pub calibration_check_component_ids: Vec<String>,
     pub calibration_fit_group_count: u64,
@@ -62,11 +64,40 @@ impl GroupedSplitPlan {
     /// `SplitProof`, leaving lock identity, digests, and verification flags to
     /// the sealing layer.
     pub fn apply_to_proof(&self, proof: &mut SplitProof) {
+        proof.near_duplicate_version = crate::NEAR_DUPLICATE_VERSION.to_owned();
+        proof.package_kind = crate::PackageKind::Full;
+        proof.source_package_sha256 = None;
+        proof.source_split_proof_sha256 = None;
         proof.target_group_counts = self.target_group_counts.clone();
         proof.actual_group_counts = self.actual_group_counts.clone();
         proof.target_example_counts = self.target_example_counts.clone();
         proof.group_count_deviations = self.group_count_deviations.clone();
         proof.forced_constraints = self.forced_constraints;
+        let mut counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> = HardNegativeClass::ALL
+            .into_iter()
+            .map(|class| {
+                (
+                    class,
+                    BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]),
+                )
+            })
+            .collect();
+        for row in &self.result.exchange.examples {
+            if let Some(class) = self
+                .result
+                .metadata
+                .get(&row.example_id)
+                .and_then(|metadata| metadata.hard_negative_class)
+            {
+                *counts
+                    .get_mut(&class)
+                    .expect("all classes initialized")
+                    .get_mut(&row.split)
+                    .expect("all splits initialized") += 1;
+            }
+        }
+        proof.hard_negative_class_counts = counts;
+        proof.held_out_unit_kind = self.held_out_unit_kind;
         proof.calibration_fit_component_ids = self.calibration_fit_component_ids.clone();
         proof.calibration_check_component_ids = self.calibration_check_component_ids.clone();
         proof.calibration_fit_group_count = self.calibration_fit_group_count;
@@ -120,6 +151,7 @@ impl DisjointSet {
 struct Component {
     indices: Vec<usize>,
     canonical_key: String,
+    component_id: String,
     min_source_group_id: String,
     min_example_id: String,
     contains_synthetic: bool,
@@ -170,6 +202,22 @@ fn canonical_component_key(examples: &[LabeledExample], indices: &[usize]) -> St
         key.push('|');
     }
     key
+}
+
+fn component_id(examples: &[LabeledExample], indices: &[usize]) -> String {
+    let mut ids: Vec<&str> = indices
+        .iter()
+        .map(|index| examples[*index].example_id.as_str())
+        .collect();
+    ids.sort_unstable();
+    let mut bytes = b"homework-datasets/component-id/v1\n".to_vec();
+    for id in ids {
+        bytes.extend_from_slice(id.len().to_string().as_bytes());
+        bytes.push(b':');
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.push(b'\n');
+    }
+    format!("component-{}", sha256_hex(&bytes))
 }
 
 fn build_components(
@@ -230,6 +278,7 @@ fn build_components(
         .map(|indices| {
             let contains_synthetic = indices.iter().any(|index| examples[*index].synthetic);
             let canonical_key = canonical_component_key(examples, &indices);
+            let component_id = component_id(examples, &indices);
             let min_source_group_id = indices
                 .iter()
                 .map(|index| examples[*index].source_group_id.as_str())
@@ -245,6 +294,7 @@ fn build_components(
             Component {
                 indices,
                 canonical_key,
+                component_id,
                 min_source_group_id,
                 min_example_id,
                 contains_synthetic,
@@ -488,10 +538,10 @@ impl DeterministicGroupedSplitter {
                 CalibrationPart::Check
             };
             if part == CalibrationPart::Fit {
-                calibration_fit_component_ids.push(component.min_source_group_id.clone());
+                calibration_fit_component_ids.push(component.component_id.clone());
                 calibration_fit_example_count += component.indices.len() as u64;
             } else {
-                calibration_check_component_ids.push(component.min_source_group_id.clone());
+                calibration_check_component_ids.push(component.component_id.clone());
                 calibration_check_example_count += component.indices.len() as u64;
             }
             for &index in &component.indices {
@@ -514,21 +564,34 @@ impl DeterministicGroupedSplitter {
             ),
         ]);
 
+        let mut exchange_rows: Vec<SplitExample> = examples
+            .iter()
+            .enumerate()
+            .map(|(index, example)| SplitExample {
+                example_id: example.example_id.clone(),
+                left_id: example.left_id.clone(),
+                right_id: example.right_id.clone(),
+                label: example.label,
+                split: assignment[index],
+                source_group_id: example.source_group_id.clone(),
+            })
+            .collect();
+        exchange_rows.sort_by(|left, right| left.example_id.cmp(&right.example_id));
         let exchange = DatasetSplitExchange {
-            examples: examples
-                .iter()
-                .enumerate()
-                .map(|(index, example)| SplitExample {
-                    example_id: example.example_id.clone(),
-                    left_id: example.left_id.clone(),
-                    right_id: example.right_id.clone(),
-                    label: example.label,
-                    split: assignment[index],
-                    source_group_id: example.source_group_id.clone(),
-                })
-                .collect(),
+            examples: exchange_rows,
         };
         let mut metadata = BTreeMap::new();
+        let component_id_by_example: BTreeMap<&str, &str> = components
+            .iter()
+            .flat_map(|component| {
+                component.indices.iter().map(move |index| {
+                    (
+                        examples[*index].example_id.as_str(),
+                        component.component_id.as_str(),
+                    )
+                })
+            })
+            .collect();
         for example in examples {
             metadata.insert(
                 example.example_id.clone(),
@@ -536,6 +599,10 @@ impl DeterministicGroupedSplitter {
                     hard_negative_class: example.hard_negative,
                     synthetic: example.synthetic,
                     adjudication_id: example.adjudication.adjudication_id.clone(),
+                    component_id: component_id_by_example
+                        .get(example.example_id.as_str())
+                        .expect("every example belongs to a component")
+                        .to_string(),
                 },
             );
         }
@@ -556,6 +623,7 @@ impl DeterministicGroupedSplitter {
                 synthetic_components_to_train: forced_train,
                 held_out_components_to_test: forced_test,
             },
+            held_out_unit_kind: None,
             calibration_fit_component_ids,
             calibration_check_component_ids,
             calibration_fit_group_count: fit_group_count,
@@ -564,6 +632,33 @@ impl DeterministicGroupedSplitter {
             calibration_check_example_count,
             blocked_or_unsupported_strata: Vec::new(),
         })
+    }
+
+    /// Split with held-out components forced to `test` and record whether the
+    /// held-out unit is time- or offering-based. A kind without any forced
+    /// held-out component is rejected.
+    pub fn assign_splits_with_plan_and_held_out_kind(
+        &self,
+        dataset: &IngestedDataset,
+        policy: &SplitPolicy,
+        content_sha256_by_example: &BTreeMap<String, String>,
+        held_out_example_ids: &BTreeSet<String>,
+        held_out_unit_kind: Option<HeldOutUnitKind>,
+    ) -> Result<GroupedSplitPlan, DatasetError> {
+        let mut plan = self.assign_splits_with_plan(
+            dataset,
+            policy,
+            content_sha256_by_example,
+            held_out_example_ids,
+        )?;
+        if held_out_unit_kind.is_some() && plan.forced_constraints.held_out_components_to_test == 0
+        {
+            return Err(DatasetError::InvalidInput(
+                "held_out_kind_without_held_out_components",
+            ));
+        }
+        plan.held_out_unit_kind = held_out_unit_kind;
+        Ok(plan)
     }
 }
 

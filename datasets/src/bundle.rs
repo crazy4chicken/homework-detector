@@ -6,12 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::validation::{
-    is_sha256_hex, require_present, validate_adjudication, validate_authorization,
-};
+use crate::validation::{is_sha256_hex, require_present, validate_adjudication, validate_scope};
 use crate::{
-    Adjudication, CalibrationPart, DatasetError, DatasetSplitExchange, ExampleMetadata,
-    ForcedConstraints, IngestionAuthorization, LeakageUnit, Side, Split,
+    Adjudication, CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange,
+    ExampleMetadata, ForcedConstraints, HardNegativeClass, LeakageUnit, Side, Split,
 };
 
 /// Per-example slice tags carried beside the exchange, keyed by `example_id`.
@@ -95,6 +93,7 @@ pub struct SplitProof {
     pub policy_version: String,
     pub seed: String,
     pub ontology_version: String,
+    pub near_duplicate_version: String,
     pub counts_by_split: BTreeMap<Split, u64>,
     pub unit_assignments: BTreeMap<Split, Vec<LeakageUnit>>,
     pub target_group_counts: BTreeMap<Split, u64>,
@@ -102,6 +101,7 @@ pub struct SplitProof {
     pub target_example_counts: BTreeMap<Split, u64>,
     pub group_count_deviations: BTreeMap<Split, i64>,
     pub forced_constraints: ForcedConstraints,
+    pub hard_negative_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>>,
     pub calibration_fit_component_ids: Vec<String>,
     pub calibration_check_component_ids: Vec<String>,
     pub calibration_fit_group_count: u64,
@@ -117,10 +117,10 @@ pub struct SplitProof {
     pub metadata_sha256: String,
     pub adjudication_sha256: String,
     pub content_manifest_sha256: String,
-    pub lock_id: String,
-    pub locked_by: String,
-    pub locked_on: String,
     pub immutable_version: String,
+    pub package_kind: crate::PackageKind,
+    pub source_package_sha256: Option<String>,
+    pub source_split_proof_sha256: Option<String>,
 }
 
 impl SplitProof {
@@ -131,10 +131,50 @@ impl SplitProof {
         require_present(&self.policy_version, "missing_policy_version")?;
         require_present(&self.seed, "missing_seed")?;
         require_present(&self.ontology_version, "missing_ontology_version")?;
-        require_present(&self.lock_id, "missing_lock_id")?;
-        require_present(&self.locked_by, "missing_locked_by")?;
-        require_present(&self.locked_on, "missing_locked_on")?;
+        if self.near_duplicate_version != crate::NEAR_DUPLICATE_VERSION {
+            return Err(DatasetError::InvalidInput("invalid_near_duplicate_version"));
+        }
         require_present(&self.immutable_version, "missing_immutable_version")?;
+        let valid_source_hash = |value: &Option<String>| {
+            value.as_deref().is_some_and(|digest| {
+                is_sha256_hex(digest)
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        };
+        match self.package_kind {
+            crate::PackageKind::Full => {
+                if self.source_package_sha256.is_some() || self.source_split_proof_sha256.is_some()
+                {
+                    return Err(DatasetError::InvalidInput(
+                        "full_package_source_hash_present",
+                    ));
+                }
+            }
+            crate::PackageKind::DevelopmentSubset => {
+                if !valid_source_hash(&self.source_package_sha256)
+                    || !valid_source_hash(&self.source_split_proof_sha256)
+                {
+                    return Err(DatasetError::InvalidInput("invalid_package_source_hashes"));
+                }
+            }
+        }
+        for class in HardNegativeClass::ALL {
+            let counts =
+                self.hard_negative_class_counts
+                    .get(&class)
+                    .ok_or(DatasetError::InvalidInput(
+                        "missing_hard_negative_class_counts",
+                    ))?;
+            for split in [Split::Train, Split::Calibration, Split::Test] {
+                if !counts.contains_key(&split) {
+                    return Err(DatasetError::InvalidInput(
+                        "missing_hard_negative_split_count",
+                    ));
+                }
+            }
+        }
 
         if !is_sha256_hex(&self.exchange_sha256) {
             return Err(DatasetError::InvalidInput("invalid_exchange_sha256"));
@@ -220,7 +260,7 @@ impl SplitProof {
 pub struct EvaluationBundle {
     pub bundle_id: String,
     pub bundle_version: String,
-    pub authorization: IngestionAuthorization,
+    pub scope: DatasetScope,
     pub ontology_version: String,
     pub policy_version: String,
     pub seed: String,
@@ -247,7 +287,7 @@ impl EvaluationBundle {
         require_present(&self.ontology_version, "missing_ontology_version")?;
         require_present(&self.policy_version, "missing_policy_version")?;
         require_present(&self.seed, "missing_seed")?;
-        validate_authorization(&self.authorization)?;
+        validate_scope(&self.scope)?;
         self.split_proof.validate()?;
 
         if self.split_proof.policy_version != self.policy_version {
@@ -276,12 +316,8 @@ impl EvaluationBundle {
             validate_adjudication(adjudication)?;
         }
 
-        let authorized_cohorts: BTreeSet<&str> = self
-            .authorization
-            .cohort_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let authorized_cohorts: BTreeSet<&str> =
+            self.scope.cohort_ids.iter().map(String::as_str).collect();
 
         // Validate manifest entries and derive per-example left/right cohorts.
         let mut manifest_keys: BTreeSet<(String, Side, String)> = BTreeSet::new();
@@ -319,6 +355,7 @@ impl EvaluationBundle {
         let mut row_ids: BTreeSet<&str> = BTreeSet::new();
         let mut source_group_splits: BTreeMap<&str, Split> = BTreeMap::new();
         let mut submission_splits: BTreeMap<&str, Split> = BTreeMap::new();
+        let mut component_splits: BTreeMap<&str, Split> = BTreeMap::new();
         let mut actual_counts: BTreeMap<Split, u64> = BTreeMap::new();
         actual_counts.insert(Split::Train, 0);
         actual_counts.insert(Split::Calibration, 0);
@@ -343,7 +380,7 @@ impl EvaluationBundle {
             let right_cohort = right_cohorts
                 .get(row.example_id.as_str())
                 .ok_or(DatasetError::InvalidInput("missing_content_reference"))?;
-            if left_cohort != right_cohort && !self.authorization.cross_cohort_authorized {
+            if left_cohort != right_cohort && !self.scope.cross_cohort_authorized {
                 return Err(DatasetError::Unauthorized);
             }
 
@@ -365,6 +402,12 @@ impl EvaluationBundle {
                 .metadata
                 .get(&row.example_id)
                 .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+            require_present(&metadata.component_id, "missing_component_id")?;
+            if let Some(existing) = component_splits.insert(&metadata.component_id, row.split)
+                && existing != row.split
+            {
+                return Err(DatasetError::SplitLeakage);
+            }
             if metadata.synthetic && row.split != Split::Train {
                 return Err(DatasetError::SplitLeakage);
             }
@@ -441,6 +484,38 @@ impl EvaluationBundle {
                 return Err(DatasetError::InvalidInput("split_proof_count_mismatch"));
             }
         }
+        let mut expected_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
+            HardNegativeClass::ALL
+                .into_iter()
+                .map(|class| {
+                    (
+                        class,
+                        BTreeMap::from([
+                            (Split::Train, 0),
+                            (Split::Calibration, 0),
+                            (Split::Test, 0),
+                        ]),
+                    )
+                })
+                .collect();
+        for row in &self.exchange.examples {
+            if let Some(class) = self
+                .metadata
+                .get(&row.example_id)
+                .and_then(|metadata| metadata.hard_negative_class)
+            {
+                *expected_class_counts
+                    .get_mut(&class)
+                    .expect("all classes initialized")
+                    .get_mut(&row.split)
+                    .expect("all splits initialized") += 1;
+            }
+        }
+        if self.split_proof.hard_negative_class_counts != expected_class_counts {
+            return Err(DatasetError::InvalidInput(
+                "hard_negative_class_count_mismatch",
+            ));
+        }
         let calibration_group_total = self
             .split_proof
             .calibration_fit_group_count
@@ -504,8 +579,7 @@ impl EvaluationBundle {
     /// Compute SHA-256 over the entire canonical bundle
     /// (`homework-datasets/canonical-json/v1`), including authorization,
     /// ontology/policy/seed, exchange, metadata, adjudications, strata, split
-    /// proof, and content manifest. This is the value a `LockedCustodyRecord`
-    /// records as `bundle_sha256`.
+    /// proof, and content manifest.
     pub fn compute_bundle_sha256(&self) -> String {
         crate::canonical::bundle_sha256(self)
     }
@@ -517,8 +591,7 @@ impl EvaluationBundle {
     /// The bundle is consumed so a failed sealing attempt cannot leave a
     /// half-sealed value behind. All other split-proof fields must already be
     /// correct. When content changes, the caller must assign a new
-    /// `bundle_version` (and matching proof version); a custody record issued
-    /// for the previous sealed bytes will no longer verify.
+    /// `bundle_version` (and matching proof version).
     pub fn seal(mut self) -> Result<Self, DatasetError> {
         let digests = self.compute_artifact_digests();
         self.split_proof.exchange_sha256 = digests.exchange_sha256;
@@ -527,91 +600,5 @@ impl EvaluationBundle {
         self.split_proof.content_manifest_sha256 = digests.content_manifest_sha256;
         self.verify_split_proof_hashes()?;
         Ok(self)
-    }
-}
-
-/// B-controlled locked-test custody record. The record binds a sealed bundle to
-/// its lock identity, policy versions, and access-log reference.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LockedCustodyRecord {
-    pub lock_id: String,
-    pub bundle_id: String,
-    pub bundle_version: String,
-    pub bundle_sha256: String,
-    pub locked_on: String,
-    pub locked_by: String,
-    pub access_policy_version: String,
-    pub retention_policy_version: String,
-    pub access_log_reference: String,
-}
-
-impl LockedCustodyRecord {
-    /// Build a custody record bound to an already sealed bundle, filling the
-    /// bundle identity, version, and canonical bundle digest automatically.
-    /// The lock identity, locker, date, policy versions, and access-log
-    /// reference must match the sealed proof where applicable.
-    pub fn for_bundle(
-        bundle: &EvaluationBundle,
-        lock_id: &str,
-        locked_by: &str,
-        locked_on: &str,
-        access_policy_version: &str,
-        retention_policy_version: &str,
-        access_log_reference: &str,
-    ) -> Result<Self, DatasetError> {
-        bundle.verify_split_proof_hashes()?;
-        let record = Self {
-            lock_id: lock_id.to_owned(),
-            bundle_id: bundle.bundle_id.clone(),
-            bundle_version: bundle.bundle_version.clone(),
-            bundle_sha256: bundle.compute_bundle_sha256(),
-            locked_on: locked_on.to_owned(),
-            locked_by: locked_by.to_owned(),
-            access_policy_version: access_policy_version.to_owned(),
-            retention_policy_version: retention_policy_version.to_owned(),
-            access_log_reference: access_log_reference.to_owned(),
-        };
-        record.validate_for_bundle(bundle)?;
-        Ok(record)
-    }
-
-    pub fn validate(&self) -> Result<(), DatasetError> {
-        require_present(&self.lock_id, "missing_lock_id")?;
-        require_present(&self.bundle_id, "missing_bundle_id")?;
-        require_present(&self.bundle_version, "missing_bundle_version")?;
-        if !is_sha256_hex(&self.bundle_sha256) {
-            return Err(DatasetError::InvalidInput("invalid_bundle_sha256"));
-        }
-        require_present(&self.locked_on, "missing_locked_on")?;
-        require_present(&self.locked_by, "missing_locked_by")?;
-        require_present(&self.access_policy_version, "missing_access_policy_version")?;
-        require_present(
-            &self.retention_policy_version,
-            "missing_retention_policy_version",
-        )?;
-        require_present(&self.access_log_reference, "missing_access_log_reference")?;
-        Ok(())
-    }
-
-    /// Validate the custody record and its binding to the bundle and split
-    /// proof, including recomputing the canonical bundle SHA-256 and checking
-    /// the proof's four artifact digests.
-    pub fn validate_for_bundle(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
-        bundle.verify_split_proof_hashes()?;
-        self.validate()?;
-        if self.bundle_id != bundle.bundle_id || self.bundle_version != bundle.bundle_version {
-            return Err(DatasetError::InvalidInput("custody_bundle_mismatch"));
-        }
-        let proof = &bundle.split_proof;
-        if self.lock_id != proof.lock_id
-            || self.locked_by != proof.locked_by
-            || self.locked_on != proof.locked_on
-        {
-            return Err(DatasetError::InvalidInput("custody_lock_mismatch"));
-        }
-        if self.bundle_sha256 != bundle.compute_bundle_sha256() {
-            return Err(DatasetError::InvalidInput("bundle_sha256_mismatch"));
-        }
-        Ok(())
     }
 }

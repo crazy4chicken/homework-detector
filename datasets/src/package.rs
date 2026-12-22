@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::resolver::is_safe_package_path;
 use crate::sha256::sha256_hex;
 use crate::validation::validate_span;
-use crate::validation::{is_sha256_hex, require_present, validate_authorization};
+use crate::validation::{is_sha256_hex, require_present, validate_scope};
 use crate::{
-    CalibrationPart, DatasetError, DatasetSplitExchange, ExampleStratum, HardNegativeClass,
-    IngestionAuthorization, Label, Side, SupportingSpan,
+    CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange, ExampleStratum,
+    HardNegativeClass, Label, Side, SupportingSpan,
 };
 
 /// Root-owned hard per-run limits (REQ-062).
@@ -24,31 +24,6 @@ pub const MAX_TOTAL_DECODED_BYTES: u64 = 33_554_432;
 /// Shared pilot-package schema version used by the model-side standalone
 /// resolver (`model/src/homework_model/pilot_package.py`).
 pub const PACKAGE_SCHEMA_VERSION: &str = "1";
-
-pub(crate) fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
-    if !value.is_ascii() {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let year: i32 = value[0..4].parse().ok()?;
-    let month: u32 = value[5..7].parse().ok()?;
-    let day: u32 = value[8..10].parse().ok()?;
-    if !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => unreachable!(),
-    };
-    (day <= days_in_month).then_some((year, month, day))
-}
 
 fn require_lower_sha256(value: &str, reason: &'static str) -> Result<(), DatasetError> {
     if is_sha256_hex(value)
@@ -175,9 +150,9 @@ pub struct PackageManifest {
     pub package_id: String,
     pub package_version: String,
     pub schema_version: String,
+    pub package_kind: crate::PackageKind,
     pub ontology_version: String,
-    pub authorization: IngestionAuthorization,
-    pub approved_retention_expiry: String,
+    pub scope: DatasetScope,
     pub submissions: Vec<PackageSubmission>,
 }
 
@@ -192,14 +167,7 @@ impl PackageManifest {
             return Err(DatasetError::InvalidInput("invalid_package_schema_version"));
         }
         require_present(&self.ontology_version, "missing_ontology_version")?;
-        require_present(
-            &self.approved_retention_expiry,
-            "missing_approved_retention_expiry",
-        )?;
-        if parse_iso_date(&self.approved_retention_expiry).is_none() {
-            return Err(DatasetError::InvalidInput("invalid_retention_expiry"));
-        }
-        validate_authorization(&self.authorization)?;
+        validate_scope(&self.scope)?;
 
         if self.submissions.is_empty() {
             return Err(DatasetError::InvalidInput("empty_submissions"));
@@ -207,12 +175,8 @@ impl PackageManifest {
         if self.submissions.len() > MAX_SUBMISSIONS {
             return Err(DatasetError::InvalidInput("submission_limit_exceeded"));
         }
-        let authorized_cohorts: BTreeSet<&str> = self
-            .authorization
-            .cohort_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let authorized_cohorts: BTreeSet<&str> =
+            self.scope.cohort_ids.iter().map(String::as_str).collect();
         let mut submission_ids: BTreeSet<&str> = BTreeSet::new();
         let mut file_ids: BTreeSet<&str> = BTreeSet::new();
         let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -233,7 +197,7 @@ impl PackageManifest {
                 return Err(DatasetError::InvalidInput("duplicate_submission_id"));
             }
             if !authorized_cohorts.contains(submission.cohort_id.as_str())
-                || submission.assignment_id != self.authorization.assignment_id
+                || submission.assignment_id != self.scope.assignment_id
             {
                 return Err(DatasetError::Unauthorized);
             }
@@ -266,27 +230,6 @@ impl PackageManifest {
             total_decoded_bytes,
             oversized_file_ids,
         })
-    }
-
-    /// Return whether the approved retention has expired as of `as_of_date`
-    /// (an ISO `YYYY-MM-DD` date). The bundle is expired on the expiry date
-    /// itself. This is a pure comparison: no clock is read.
-    pub fn retention_expired_on(&self, as_of_date: &str) -> Result<bool, DatasetError> {
-        let expiry = parse_iso_date(&self.approved_retention_expiry)
-            .ok_or(DatasetError::InvalidInput("invalid_retention_expiry"))?;
-        let today =
-            parse_iso_date(as_of_date).ok_or(DatasetError::InvalidInput("invalid_as_of_date"))?;
-        Ok(today >= expiry)
-    }
-
-    /// Fail closed when the retention approval is missing, malformed, or
-    /// expired on the supplied date.
-    pub fn validate_retention_on(&self, as_of_date: &str) -> Result<(), DatasetError> {
-        self.validate()?;
-        if self.retention_expired_on(as_of_date)? {
-            return Err(DatasetError::InvalidInput("retention_expired"));
-        }
-        Ok(())
     }
 
     /// Validate an exact set of on-disk file bytes against the manifest.
@@ -339,13 +282,36 @@ pub struct PackageDigestManifest {
 }
 
 impl PackageDigestManifest {
-    pub const REQUIRED_ARTIFACTS: [&'static str; 5] = [
+    pub const REQUIRED_ARTIFACTS: [&'static str; 6] = [
         "manifest.json",
         "annotations.json",
         "companion_metadata.json",
+        "content_manifest.json",
         "exchange.json",
         "split_proof.json",
     ];
+
+    /// Domain-separated preimage hash for a package digest manifest.
+    pub fn compute_package_sha256(
+        package_id: &str,
+        package_version: &str,
+        entries: &BTreeMap<String, String>,
+    ) -> String {
+        let entries = entries
+            .iter()
+            .map(|(path, digest)| format!("{}:{}", json_quote(path), json_quote(digest)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let payload = format!(
+            "{{\"package_id\":{},\"package_version\":{},\"entries\":{{{}}}}}",
+            json_quote(package_id),
+            json_quote(package_version),
+            entries
+        );
+        let mut bytes = b"homework-datasets/package-digest/v1\n".to_vec();
+        bytes.extend_from_slice(payload.as_bytes());
+        sha256_hex(&bytes)
+    }
 
     pub fn validate(&self) -> Result<(), DatasetError> {
         require_present(&self.package_id, "missing_package_id")?;
@@ -364,6 +330,11 @@ impl PackageDigestManifest {
             if !self.entries.contains_key(required) {
                 return Err(DatasetError::InvalidInput("missing_required_digest_entry"));
             }
+        }
+        if self.package_sha256
+            != Self::compute_package_sha256(&self.package_id, &self.package_version, &self.entries)
+        {
+            return Err(DatasetError::InvalidInput("package_sha256_mismatch"));
         }
         Ok(())
     }
@@ -422,17 +393,16 @@ impl PackageDigestManifest {
     pub fn from_artifact_bytes(
         package_id: &str,
         package_version: &str,
-        package_sha256: &str,
         artifacts: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Self, DatasetError> {
-        let entries = artifacts
+        let entries: BTreeMap<String, String> = artifacts
             .iter()
             .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
             .collect();
         let digest = Self {
             package_id: package_id.to_owned(),
             package_version: package_version.to_owned(),
-            package_sha256: package_sha256.to_owned(),
+            package_sha256: Self::compute_package_sha256(package_id, package_version, &entries),
             entries,
         };
         digest.validate()?;
@@ -461,9 +431,10 @@ impl PackageDigestManifest {
 impl PackageSubmission {
     /// Deterministic JSON object for one manifest submission.
     pub fn to_json_string(&self) -> String {
-        let files = self
-            .files
-            .iter()
+        let mut files: Vec<&PackageFileReference> = self.files.iter().collect();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let files = files
+            .into_iter()
             .map(PackageFileReference::to_json_string)
             .collect::<Vec<_>>()
             .join(",");
@@ -472,11 +443,11 @@ impl PackageSubmission {
             None => String::new(),
         };
         format!(
-            "{{\"submission_id\":{},\"cohort_id\":{},\"assignment_id\":{}{},\"files\":[{}]}}",
+            "{{\"submission_id\":{}{},\"cohort_id\":{},\"assignment_id\":{},\"files\":[{}]}}",
             json_quote(&self.submission_id),
+            author_key,
             json_quote(&self.cohort_id),
             json_quote(&self.assignment_id),
-            author_key,
             files
         )
     }
@@ -485,37 +456,36 @@ impl PackageSubmission {
 impl PackageManifest {
     /// Deterministic compact JSON accepted by the shared M1 pilot resolver.
     pub fn to_json_string(&self) -> String {
-        let authorization = &self.authorization;
-        let cohort_ids = authorization
-            .cohort_ids
-            .iter()
+        let scope = &self.scope;
+        let mut cohort_ids: Vec<&String> = scope.cohort_ids.iter().collect();
+        cohort_ids.sort();
+        let cohort_ids = cohort_ids
+            .into_iter()
             .map(|cohort| json_quote(cohort))
             .collect::<Vec<_>>()
             .join(",");
-        let submissions = self
-            .submissions
-            .iter()
+        let mut submissions: Vec<&PackageSubmission> = self.submissions.iter().collect();
+        submissions.sort_by(|left, right| left.submission_id.cmp(&right.submission_id));
+        let submissions = submissions
+            .into_iter()
             .map(PackageSubmission::to_json_string)
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"authorization\":{{\"authorization_id\":{},\"policy_version\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{},\"authorized_by\":{},\"authorized_on\":{}}},\"approved_retention_expiry\":{},\"submissions\":[{}]}}",
+            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"package_kind\":{},\"ontology_version\":{},\"scope\":{{\"scope_id\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{}}},\"submissions\":[{}]}}",
             json_quote(&self.schema_version),
             json_quote(&self.package_id),
             json_quote(&self.package_version),
+            json_quote(self.package_kind.as_str()),
             json_quote(&self.ontology_version),
-            json_quote(&authorization.authorization_id),
-            json_quote(&authorization.policy_version),
-            json_quote(&authorization.assignment_id),
+            json_quote(&scope.scope_id),
+            json_quote(&scope.assignment_id),
             cohort_ids,
-            if authorization.cross_cohort_authorized {
+            if scope.cross_cohort_authorized {
                 "true"
             } else {
                 "false"
             },
-            json_quote(&authorization.authorized_by),
-            json_quote(&authorization.authorized_on),
-            json_quote(&self.approved_retention_expiry),
             submissions
         )
     }
@@ -525,12 +495,72 @@ impl PackageManifest {
     }
 }
 
+impl DatasetSplitExchange {
+    /// Canonical `exchange.json`: six fields per row, sorted by example_id.
+    pub fn to_json_string(&self) -> String {
+        let mut rows: Vec<_> = self.examples.iter().collect();
+        rows.sort_by(|left, right| left.example_id.cmp(&right.example_id));
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                format!(
+                    "{{\"example_id\":{},\"left_id\":{},\"right_id\":{},\"label\":{},\"split\":{},\"source_group_id\":{}}}",
+                    json_quote(&row.example_id),
+                    json_quote(&row.left_id),
+                    json_quote(&row.right_id),
+                    json_quote(row.label.as_str()),
+                    json_quote(row.split.as_str()),
+                    json_quote(&row.source_group_id)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"examples\":[{}]}}", rows)
+    }
+}
+
+impl crate::ContentManifest {
+    /// Canonical `content_manifest.json`: references sorted by
+    /// `(example_id, side, file_id)` with no embedded raw content.
+    pub fn to_json_string(&self) -> String {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by(|left, right| {
+            (&left.example_id, left.side, &left.file_id).cmp(&(
+                &right.example_id,
+                right.side,
+                &right.file_id,
+            ))
+        });
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let side = match entry.side {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                format!(
+                    "{{\"example_id\":{},\"side\":{},\"file_id\":{},\"cohort_id\":{},\"content_sha256\":{},\"byte_length\":{}}}",
+                    json_quote(&entry.example_id),
+                    json_quote(side),
+                    json_quote(&entry.file_id),
+                    json_quote(&entry.cohort_id),
+                    json_quote(&entry.content_sha256),
+                    entry.byte_length
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"entries\":[{}]}}", entries)
+    }
+}
+
 /// Restricted companion metadata record for one `example_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageCompanionRecord {
     pub hard_negative_class: Option<HardNegativeClass>,
     pub synthetic: bool,
     pub adjudication_id: String,
+    pub component_id: String,
     pub stratum: ExampleStratum,
     pub calibration_part: Option<CalibrationPart>,
 }
@@ -631,11 +661,18 @@ pub fn validate_annotations_and_companion(
     {
         return Err(DatasetError::InvalidInput("companion_key_mismatch"));
     }
+    let mut component_splits: BTreeMap<&str, crate::Split> = BTreeMap::new();
     for row in &exchange.examples {
         let record = companion
             .get(&row.example_id)
             .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
         require_present(&record.adjudication_id, "missing_adjudication_id")?;
+        require_present(&record.component_id, "missing_component_id")?;
+        if let Some(existing) = component_splits.insert(record.component_id.as_str(), row.split)
+            && existing != row.split
+        {
+            return Err(DatasetError::SplitLeakage);
+        }
         if row.split == crate::Split::Calibration {
             if record.calibration_part.is_none() {
                 return Err(DatasetError::InvalidInput("missing_calibration_part"));

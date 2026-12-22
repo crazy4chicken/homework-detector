@@ -1,9 +1,8 @@
 # m1-synthetic-v2 - expanded pure synthetic development fixture
 
-Status: **development-only, all content synthetic**. This fixture was created for
-the Lead/user's OD-04 follow-up selection of option 1: expand the pure synthetic
-development fixture. It is a supplementary fixture to `m1-synthetic-v1` and does
-not replace or modify it.
+Status: **development-only, all content synthetic**. This supplementary fixture
+expands the pure synthetic development fixture; it is not real data and is not
+M1/M2 acceptance evidence. It does not replace or modify `m1-synthetic-v1`.
 
 Every row is `synthetic = true` and `split = train`. There are no real
 submissions, no calibration or test rows, no locked-test content, and no resolver
@@ -28,7 +27,7 @@ development-only structural checks.
 
 ## Files
 
-- `manifest.json` - identity, approval, generation provenance, counts, hashes.
+- `manifest.json` - identity, generation provenance, counts, hashes.
 - `exchange.json` - the unchanged six-field exchange rows only:
   `example_id`, `left_id`, `right_id`, `label`, `split`, `source_group_id`.
 - `companion_metadata.json` - map keyed by `example_id` with

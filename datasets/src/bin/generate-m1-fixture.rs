@@ -1,4 +1,4 @@
-//! Deterministic generator for the approved pure-synthetic M1 development fixture.
+//! Deterministic generator for the pure-synthetic M1 development fixture.
 //!
 //! Usage (from the repository root):
 //!   cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture -- --write
@@ -1316,18 +1316,7 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
     manifest.push_str("  \"status\": \"development-only\",\n");
     manifest.push_str("  \"synthetic\": true,\n");
     manifest.push_str("  \"real_content\": false,\n");
-    manifest.push_str("  \"authorization\": null,\n");
-    manifest.push_str("  \"authorization_note\": \"No real data is used. This fixture is created under OD-04 approval for a pure synthetic development fixture; it is not an IngestionAuthorization for real content.\",\n");
-    manifest.push_str("  \"approval\": {\n");
-    manifest.push_str("    \"decision_id\": \"OD-04\",\n");
-    manifest.push_str("    \"decision\": \"approved\",\n");
-    manifest.push_str("    \"approved_by\": \"Lead/user\",\n");
-    manifest.push_str(&format!(
-        "    \"approved_on\": {},\n",
-        json_string(DECISION_DATE)
-    ));
-    manifest.push_str("    \"scope\": \"Create a pure synthetic development-only fixture for development/debugging; all rows train-only; never effectiveness evidence.\"\n");
-    manifest.push_str("  },\n");
+    manifest.push_str("  \"synthetic_scope_note\": \"Pure synthetic development-only fixture; not real data and not M1/M2 acceptance evidence.\",\n");
     manifest.push_str("  \"generation_provenance\": {\n");
     manifest.push_str(&format!(
         "    \"generator_name\": {},\n",
@@ -1451,10 +1440,9 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
 fn render_readme() -> &'static str {
     r#"# m1-synthetic-v1 - pure synthetic development fixture
 
-Status: **development-only, all content synthetic**. This fixture was created under the
-Lead/user-approved OD-04 decision recorded in
-`datasets/decisions/M0-B1-authorized-data-custody-and-evaluation-protocol.md`.
-It is not an authorization for real content and it contains no real student work.
+Status: **development-only, all content synthetic**. This fixture was created as a pure
+synthetic development fixture for offline model debugging. It is not real data and is
+not M1/M2 acceptance evidence. It contains no real student work.
 
 Every row is `synthetic = true` and `split = train`. There are no calibration or test
 rows. The fixture must never be the sole evidence of effectiveness, must not be
@@ -1464,7 +1452,7 @@ debugged independently through `uv` without building Rust.
 
 ## Files
 
-- `manifest.json` - fixture identity, approval, generation provenance, counts, and
+- `manifest.json` - fixture identity, generation provenance, counts, and
   SHA-256 hashes of the generated artifacts.
 - `exchange.json` - the unchanged six-field exchange rows only:
   `example_id`, `left_id`, `right_id`, `label`, `split`, `source_group_id`.

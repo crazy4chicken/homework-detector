@@ -1,6 +1,6 @@
 //! Typed development-fixture record for the M1 model handoff (REQ-065).
 //!
-//! A fixture is either an authorized real-content fixture (with authorization
+//! A fixture is either a real-content fixture (with a declared scope
 //! and no locked-test rows) or an explicitly synthetic development-only fixture
 //! with recorded generation provenance. It carries the six-field exchange and
 //! companion metadata only; adjudications and resolver access are not part of
@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::validation::{is_sha256_hex, require_present, validate_authorization};
-use crate::{DatasetError, DatasetSplitExchange, ExampleMetadata, IngestionAuthorization, Split};
+use crate::validation::{is_sha256_hex, require_present, validate_scope};
+use crate::{DatasetError, DatasetScope, DatasetSplitExchange, ExampleMetadata, Split};
 
 /// Recorded origin of a synthetic fixture. Raw content is never stored here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +49,7 @@ pub struct DevelopmentFixture {
     pub fixture_id: String,
     pub fixture_version: String,
     pub ontology_version: String,
-    pub authorization: Option<IngestionAuthorization>,
+    pub scope: Option<DatasetScope>,
     pub synthetic: bool,
     pub generation_provenance: Option<GenerationProvenance>,
     /// Opaque content reference (for example file ID or relative path) to the
@@ -66,10 +66,8 @@ impl DevelopmentFixture {
         require_present(&self.ontology_version, "missing_ontology_version")?;
 
         if self.synthetic {
-            if self.authorization.is_some() {
-                return Err(DatasetError::InvalidInput(
-                    "synthetic_fixture_has_authorization",
-                ));
+            if self.scope.is_some() {
+                return Err(DatasetError::InvalidInput("synthetic_fixture_has_scope"));
             }
             let provenance = self
                 .generation_provenance
@@ -77,13 +75,11 @@ impl DevelopmentFixture {
                 .ok_or(DatasetError::InvalidInput("missing_generation_provenance"))?;
             provenance.validate()?;
         } else {
-            let authorization = self
-                .authorization
+            let scope = self
+                .scope
                 .as_ref()
-                .ok_or(DatasetError::InvalidInput(
-                    "real_fixture_missing_authorization",
-                ))?;
-            validate_authorization(authorization)?;
+                .ok_or(DatasetError::InvalidInput("real_fixture_missing_scope"))?;
+            validate_scope(scope)?;
             if let Some(provenance) = &self.generation_provenance {
                 provenance.validate()?;
             }

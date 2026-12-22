@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 
 mod bundle;
 mod canonical;
-mod cleanup;
 mod fixture;
 mod ingestor;
 mod package;
@@ -23,12 +22,11 @@ mod validation;
 
 pub use bundle::{
     ContentManifest, ContentManifestEntry, EvaluationBundle, ExampleStratum, HeldOutUnitKind,
-    LockedCustodyRecord, SplitProof,
+    SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
-pub use cleanup::{CleanupObject, CleanupRecord};
 pub use fixture::{DevelopmentFixture, GenerationProvenance};
-pub use ingestor::AuthorizedDatasetIngestor;
+pub use ingestor::DefaultDatasetIngestor;
 pub use package::{
     ConflictResolutionRecord, MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES,
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
@@ -46,16 +44,31 @@ pub use splitter::{
     CalibrationPart, DeterministicGroupedSplitter, ForcedConstraints, GroupedSplitPlan,
 };
 
-/// Authorization scope for ingesting labeled examples (REQ-006, REQ-046).
+pub const NEAR_DUPLICATE_VERSION: &str = "homework-datasets/near-duplicate/v1";
+
+/// Package scope kind recorded in the split proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageKind {
+    Full,
+    DevelopmentSubset,
+}
+
+impl PackageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::DevelopmentSubset => "development_subset",
+        }
+    }
+}
+
+/// Assignment/cohort data scope for ingesting labeled examples (REQ-006, REQ-046).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IngestionAuthorization {
-    pub authorization_id: String,
-    pub policy_version: String,
+pub struct DatasetScope {
+    pub scope_id: String,
     pub assignment_id: String,
     pub cohort_ids: Vec<String>,
     pub cross_cohort_authorized: bool,
-    pub authorized_by: String,
-    pub authorized_on: String,
 }
 
 /// Exact label ontology (REQ-027).
@@ -89,6 +102,28 @@ pub enum HardNegativeClass {
     PermittedGroupWork,
     PriorYearAuthorizedReuse,
     GeneratedCode,
+}
+
+impl HardNegativeClass {
+    pub const ALL: [Self; 6] = [
+        Self::StarterFileOrTemplate,
+        Self::CommonLibraryOrBoilerplate,
+        Self::CitedOrLicensedMaterial,
+        Self::PermittedGroupWork,
+        Self::PriorYearAuthorizedReuse,
+        Self::GeneratedCode,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StarterFileOrTemplate => "StarterFileOrTemplate",
+            Self::CommonLibraryOrBoilerplate => "CommonLibraryOrBoilerplate",
+            Self::CitedOrLicensedMaterial => "CitedOrLicensedMaterial",
+            Self::PermittedGroupWork => "PermittedGroupWork",
+            Self::PriorYearAuthorizedReuse => "PriorYearAuthorizedReuse",
+            Self::GeneratedCode => "GeneratedCode",
+        }
+    }
 }
 
 /// Independent leakage unit that must not cross dataset splits (REQ-030).
@@ -158,10 +193,10 @@ pub struct IngestionBatch {
     pub examples: Vec<LabeledExample>,
 }
 
-/// Validated dataset accepted within the authorization scope.
+/// Validated dataset accepted within the declared data scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestedDataset {
-    pub authorization: IngestionAuthorization,
+    pub scope: DatasetScope,
     pub ontology_version: String,
     pub examples: Vec<LabeledExample>,
 }
@@ -215,6 +250,7 @@ pub struct ExampleMetadata {
     pub hard_negative_class: Option<HardNegativeClass>,
     pub synthetic: bool,
     pub adjudication_id: String,
+    pub component_id: String,
 }
 
 /// Typed split result carrying the exchange, applied policy provenance, and
@@ -241,11 +277,11 @@ pub enum DatasetError {
     SplitLeakage,
 }
 
-/// Authorized ingestion port.
-pub trait AuthorizedIngestor {
+/// Dataset ingestion port.
+pub trait DatasetIngestor {
     fn ingest(
         &self,
-        authorization: &IngestionAuthorization,
+        scope: &DatasetScope,
         batch: IngestionBatch,
     ) -> Result<IngestedDataset, DatasetError>;
 }

@@ -1,15 +1,13 @@
-//! Deterministic generator for the approved expanded synthetic development fixture.
+//! Deterministic generator for the expanded synthetic development fixture.
 //!
 //! Usage (from the repository root):
 //!   cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --write
 //!   cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --check
 //!
-//! This is a supplementary synthetic development fixture created under the
-//! Lead/user's OD-04 approval and their follow-up selection of option 1
-//! (expand the pure synthetic development fixture). It is not real data, is not
-//! a replacement for m1-synthetic-v1, and must never be used as calibration or
-//! locked-test data or as sole effectiveness evidence. All generated rows are
-//! `synthetic = true` and `split = train`.
+//! This is a supplementary synthetic development fixture. It is not real data,
+//! is not a replacement for m1-synthetic-v1, and must never be used as
+//! calibration or locked-test data or as sole effectiveness evidence. All
+//! generated rows are `synthetic = true` and `split = train`.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -1179,10 +1177,9 @@ fn push_count_object(output: &mut String, name: &str, counts: &BTreeMap<&str, us
 fn render_readme() -> &'static str {
     r##"# m1-synthetic-v2 - expanded pure synthetic development fixture
 
-Status: **development-only, all content synthetic**. This fixture was created for
-the Lead/user's OD-04 follow-up selection of option 1: expand the pure synthetic
-development fixture. It is a supplementary fixture to `m1-synthetic-v1` and does
-not replace or modify it.
+Status: **development-only, all content synthetic**. This supplementary fixture
+expands the pure synthetic development fixture; it is not real data and is not
+M1/M2 acceptance evidence. It does not replace or modify `m1-synthetic-v1`.
 
 Every row is `synthetic = true` and `split = train`. There are no real
 submissions, no calibration or test rows, no locked-test content, and no resolver
@@ -1207,7 +1204,7 @@ development-only structural checks.
 
 ## Files
 
-- `manifest.json` - identity, approval, generation provenance, counts, hashes.
+- `manifest.json` - identity, generation provenance, counts, hashes.
 - `exchange.json` - the unchanged six-field exchange rows only:
   `example_id`, `left_id`, `right_id`, `label`, `split`, `source_group_id`.
 - `companion_metadata.json` - map keyed by `example_id` with
@@ -1428,20 +1425,8 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
     manifest.push_str("  \"status\": \"development-only\",\n");
     manifest.push_str("  \"synthetic\": true,\n");
     manifest.push_str("  \"real_content\": false,\n");
-    manifest.push_str("  \"authorization\": null,\n");
-    manifest.push_str("  \"authorization_note\": \"No real data is used. This supplementary fixture is created under OD-04 approval and the Lead/user follow-up selection of option 1 to expand pure synthetic development fixtures; it is not an IngestionAuthorization for real content.\",\n");
+    manifest.push_str("  \"synthetic_scope_note\": \"Pure synthetic development-only fixture; not real data and not M1/M2 acceptance evidence.\",\n");
     manifest.push_str("  \"relationship_to_v1\": \"Independent supplementary synthetic development fixture; does not replace or modify m1-synthetic-v1.\",\n");
-    manifest.push_str("  \"approval\": {\n");
-    manifest.push_str("    \"decision_id\": \"OD-04\",\n");
-    manifest.push_str("    \"follow_up_selection\": \"option 1: expand the pure synthetic development fixture\",\n");
-    manifest.push_str("    \"decision\": \"approved\",\n");
-    manifest.push_str("    \"approved_by\": \"Lead/user\",\n");
-    manifest.push_str(&format!(
-        "    \"approved_on\": {},\n",
-        json_string(DECISION_DATE)
-    ));
-    manifest.push_str("    \"scope\": \"Supplementary pure synthetic development-only fixture m1-synthetic-v2; all rows train-only; never effectiveness evidence.\"\n");
-    manifest.push_str("  },\n");
     manifest.push_str("  \"generation_provenance\": {\n");
     manifest.push_str(&format!(
         "    \"generator_name\": {},\n",

@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use homework_datasets::{
-    Adjudication, AuthorizedDatasetIngestor, AuthorizedIngestor, CalibrationPart, DatasetError,
-    DatasetSplitResult, DeterministicGroupedSplitter, ExampleMetadata, HardNegativeClass,
-    IngestedDataset, IngestionAuthorization, IngestionBatch, Label, LabeledExample,
-    LeakageSafeSplitter, LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy, SupportingSpan,
+    Adjudication, CalibrationPart, DatasetError, DatasetIngestor, DatasetScope, DatasetSplitResult,
+    DefaultDatasetIngestor, DeterministicGroupedSplitter, ExampleMetadata, HardNegativeClass,
+    HeldOutUnitKind, IngestedDataset, IngestionBatch, Label, LabeledExample, LeakageSafeSplitter,
+    LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy, SupportingSpan,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -14,15 +14,12 @@ fn sha256_hex() -> String {
     "0123456789abcdef".repeat(4)
 }
 
-fn authorization() -> IngestionAuthorization {
-    IngestionAuthorization {
-        authorization_id: "fixture-authorization-1".to_owned(),
-        policy_version: "fixture-authorization-policy/1".to_owned(),
+fn authorization() -> DatasetScope {
+    DatasetScope {
+        scope_id: "fixture-authorization-1".to_owned(),
         assignment_id: "fixture-assignment".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned(), "cohort-b".to_owned()],
         cross_cohort_authorized: false,
-        authorized_by: "fixture-authorizer".to_owned(),
-        authorized_on: "2026-12-21".to_owned(),
     }
 }
 
@@ -68,7 +65,7 @@ fn policy(seed: &str) -> SplitPolicy {
 }
 
 fn ingest_result(examples: Vec<LabeledExample>) -> Result<IngestedDataset, DatasetError> {
-    AuthorizedDatasetIngestor.ingest(
+    DefaultDatasetIngestor.ingest(
         &authorization(),
         IngestionBatch {
             ontology_version: ONTOLOGY.to_owned(),
@@ -181,7 +178,7 @@ fn accepts_complete_traceable_labels_and_preserves_them_exactly() {
         });
     let submitted = examples.clone();
 
-    let accepted = AuthorizedDatasetIngestor
+    let accepted = DefaultDatasetIngestor
         .ingest(
             &authorization(),
             IngestionBatch {
@@ -192,7 +189,7 @@ fn accepts_complete_traceable_labels_and_preserves_them_exactly() {
         .expect("complete adjudicated labels should be accepted");
 
     assert_eq!(accepted.examples, submitted);
-    assert_eq!(accepted.authorization, authorization());
+    assert_eq!(accepted.scope, authorization());
     assert_eq!(accepted.ontology_version, ONTOLOGY);
     assert_eq!(accepted.examples[1].label, Label::SharedSourceNegative);
     assert_eq!(
@@ -323,7 +320,7 @@ fn rejects_unauthorized_and_out_of_scope_cohorts() {
     let mut cross_authorization = authorization();
     cross_authorization.cross_cohort_authorized = true;
     assert!(
-        AuthorizedDatasetIngestor
+        DefaultDatasetIngestor
             .ingest(
                 &cross_authorization,
                 IngestionBatch {
@@ -340,19 +337,15 @@ fn rejects_unauthorized_and_out_of_scope_cohorts() {
     assert!(ingest_result(vec![same_other_cohort]).is_ok());
 
     for mutate in [
-        (|value: &mut IngestionAuthorization| value.authorization_id.clear())
-            as fn(&mut IngestionAuthorization),
-        |value: &mut IngestionAuthorization| value.policy_version.clear(),
-        |value: &mut IngestionAuthorization| value.assignment_id.clear(),
-        |value: &mut IngestionAuthorization| value.authorized_by.clear(),
-        |value: &mut IngestionAuthorization| value.authorized_on.clear(),
-        |value: &mut IngestionAuthorization| value.cohort_ids.clear(),
-        |value: &mut IngestionAuthorization| value.cohort_ids.push(" ".to_owned()),
+        (|value: &mut DatasetScope| value.scope_id.clear()) as fn(&mut DatasetScope),
+        |value: &mut DatasetScope| value.assignment_id.clear(),
+        |value: &mut DatasetScope| value.cohort_ids.clear(),
+        |value: &mut DatasetScope| value.cohort_ids.push(" ".to_owned()),
     ] {
         let mut incomplete = authorization();
         mutate(&mut incomplete);
         assert_eq!(
-            AuthorizedDatasetIngestor.ingest(
+            DefaultDatasetIngestor.ingest(
                 &incomplete,
                 IngestionBatch {
                     ontology_version: ONTOLOGY.to_owned(),
@@ -442,7 +435,7 @@ fn rejects_structurally_invalid_examples() {
     );
 
     assert_eq!(
-        AuthorizedDatasetIngestor.ingest(
+        DefaultDatasetIngestor.ingest(
             &authorization(),
             IngestionBatch {
                 ontology_version: " ".to_owned(),
@@ -506,7 +499,14 @@ fn assigns_whole_units_and_preserves_exchange_and_companion_metadata() {
                 labels[(unit * 2 + member) % labels.len()],
             );
             record.source_group_id = format!("source-group-{unit}");
-            if unit % 2 == 0 {
+            if unit % 2 == 0
+                && matches!(
+                    record.label,
+                    Label::SharedSourceNegative
+                        | Label::PermittedCollaborationNegative
+                        | Label::UnrelatedNegative
+                )
+            {
                 record.hard_negative = hard_negatives[(unit + member) % hard_negatives.len()];
             }
             if id == "ex-3-1" {
@@ -552,8 +552,10 @@ fn assigns_whole_units_and_preserves_exchange_and_companion_metadata() {
                 hard_negative_class: original.hard_negative,
                 synthetic: original.synthetic,
                 adjudication_id: original.adjudication.adjudication_id.clone(),
+                component_id: metadata.component_id.clone(),
             }
         );
+        assert!(metadata.component_id.starts_with("component-"));
         let output = result
             .exchange
             .examples
@@ -690,6 +692,15 @@ fn split_is_reproducible_order_independent_and_seed_sensitive() {
     let reversed = assign_result(&reversed_dataset, &first_policy)
         .expect("reordered input with the same policy should split");
     assert_eq!(splits_by_example(&first), splits_by_example(&reversed));
+    assert_eq!(first.exchange.examples, reversed.exchange.examples);
+    assert_eq!(first.metadata, reversed.metadata);
+    assert!(
+        first
+            .exchange
+            .examples
+            .windows(2)
+            .all(|pair| { pair[0].example_id.as_bytes() <= pair[1].example_id.as_bytes() })
+    );
 
     let other_seed =
         assign_result(&dataset, &policy("seed-beta")).expect("the other fixture seed should split");
@@ -785,7 +796,7 @@ fn splitter_revalidates_directly_constructed_datasets_and_policy() {
         example("direct-5", "left-d5", "right-d5", Label::UnrelatedNegative),
     ];
     let dataset = IngestedDataset {
-        authorization: authorization(),
+        scope: authorization(),
         ontology_version: ONTOLOGY.to_owned(),
         examples: base_examples,
     };
@@ -952,11 +963,12 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
     let held_out = BTreeSet::from(["forced-ex-1".to_owned()]);
     let dataset = ingest_ok(examples.clone());
     let plan = DeterministicGroupedSplitter
-        .assign_splits_with_plan(
+        .assign_splits_with_plan_and_held_out_kind(
             &dataset,
             &policy("seed-forced"),
             &BTreeMap::new(),
             &held_out,
+            Some(HeldOutUnitKind::Offering),
         )
         .expect("forced constraints should remain feasible");
     let by_id = splits_by_example(&plan.result);
@@ -964,7 +976,20 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
     assert_eq!(by_id["forced-ex-1"], Split::Test);
     assert_eq!(plan.forced_constraints.synthetic_components_to_train, 1);
     assert_eq!(plan.forced_constraints.held_out_components_to_test, 1);
+    assert_eq!(plan.held_out_unit_kind, Some(HeldOutUnitKind::Offering));
     assert!(plan.actual_group_counts.values().all(|count| *count > 0));
+    let kind_without_held_out = DeterministicGroupedSplitter
+        .assign_splits_with_plan_and_held_out_kind(
+            &dataset,
+            &policy("seed-forced"),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            Some(HeldOutUnitKind::Time),
+        );
+    assert_eq!(
+        kind_without_held_out.unwrap_err(),
+        DatasetError::InvalidInput("held_out_kind_without_held_out_components")
+    );
 
     let mut conflicting_examples = examples;
     conflicting_examples[0].synthetic = true;
@@ -976,4 +1001,24 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
         &BTreeSet::from(["forced-ex-0".to_owned()]),
     );
     assert_eq!(conflict, Err(DatasetError::SplitLeakage));
+}
+
+#[test]
+fn ingestion_rejects_hard_negative_class_on_positive_or_uncertain_examples() {
+    for label in [Label::CopyingPositive, Label::Uncertain] {
+        let mut record = example("hard-negative-guard", "guard-left", "guard-right", label);
+        record.hard_negative = Some(HardNegativeClass::GeneratedCode);
+        assert_eq!(
+            ingest_result(vec![record]).unwrap_err(),
+            DatasetError::InvalidInput("hard_negative_on_positive_or_uncertain")
+        );
+    }
+    let mut negative = example(
+        "hard-negative-valid",
+        "negative-left",
+        "negative-right",
+        Label::SharedSourceNegative,
+    );
+    negative.hard_negative = Some(HardNegativeClass::GeneratedCode);
+    assert!(ingest_result(vec![negative]).is_ok());
 }

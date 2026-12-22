@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use homework_datasets::{
-    CalibrationPart, ConflictResolutionRecord, DatasetError, DatasetSplitExchange, ExampleStratum,
-    IngestionAuthorization, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
-    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageManifest,
-    PackageSubmission, Side, Split, SplitExample, SupportingSpan,
+    CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
+    DatasetScope, DatasetSplitExchange, ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE,
+    PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
+    PackageKind, PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
     validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
@@ -12,15 +12,12 @@ const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f
 const SHA_HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const SHA_NON_UTF8: &str = "b3d510ef04275ca8e698e5b3cbb0ece3949ef9252f0cdc839e9ee347409a2209";
 
-fn authorization() -> IngestionAuthorization {
-    IngestionAuthorization {
-        authorization_id: "package-auth-1".to_owned(),
-        policy_version: "authorization-policy/1".to_owned(),
+fn authorization() -> DatasetScope {
+    DatasetScope {
+        scope_id: "package-auth-1".to_owned(),
         assignment_id: "assignment-1".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned()],
         cross_cohort_authorized: false,
-        authorized_by: "fixture-authorizer".to_owned(),
-        authorized_on: "2026-12-21".to_owned(),
     }
 }
 
@@ -40,9 +37,9 @@ fn valid_manifest() -> PackageManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
         schema_version: "1".to_owned(),
+        package_kind: PackageKind::Full,
         ontology_version: "homework-ontology/1".to_owned(),
-        authorization: authorization(),
-        approved_retention_expiry: "2027-01-01".to_owned(),
+        scope: authorization(),
         submissions: vec![PackageSubmission {
             submission_id: "submission-1".to_owned(),
             author_key: Some("author-key-1".to_owned()),
@@ -71,14 +68,7 @@ fn valid_manifest_and_contents_pass_standalone_validation() {
 }
 
 #[test]
-fn manifest_requires_retention_expiry_and_authorization_scope() {
-    let mut no_retention = valid_manifest();
-    no_retention.approved_retention_expiry.clear();
-    assert_eq!(
-        no_retention.validate().unwrap_err(),
-        DatasetError::InvalidInput("missing_approved_retention_expiry")
-    );
-
+fn manifest_requires_shared_schema_version() {
     let mut wrong_schema = valid_manifest();
     wrong_schema.schema_version = "datasets-package/1".to_owned();
     assert_eq!(
@@ -216,10 +206,12 @@ fn valid_digest_manifest() -> PackageDigestManifest {
         entries.insert(name.to_owned(), "b".repeat(64));
     }
     entries.insert("content/sample.txt".to_owned(), SHA_ABC.to_owned());
+    let package_sha256 =
+        PackageDigestManifest::compute_package_sha256("package-fixture-1", "1.0.0", &entries);
     PackageDigestManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
-        package_sha256: "c".repeat(64),
+        package_sha256,
         entries,
     }
 }
@@ -241,6 +233,11 @@ fn digest_manifest_covers_required_artifacts_and_original_files() {
 
     let mut missing_file = digests.clone();
     missing_file.entries.remove("content/sample.txt");
+    missing_file.package_sha256 = PackageDigestManifest::compute_package_sha256(
+        &missing_file.package_id,
+        &missing_file.package_version,
+        &missing_file.entries,
+    );
     assert_eq!(
         missing_file
             .validate_against_manifest(&manifest)
@@ -252,6 +249,11 @@ fn digest_manifest_covers_required_artifacts_and_original_files() {
     mismatch
         .entries
         .insert("content/sample.txt".to_owned(), SHA_HELLO.to_owned());
+    mismatch.package_sha256 = PackageDigestManifest::compute_package_sha256(
+        &mismatch.package_id,
+        &mismatch.package_version,
+        &mismatch.entries,
+    );
     assert_eq!(
         mismatch
             .verify_recorded_digests(&valid_digest_manifest().entries)
@@ -295,6 +297,7 @@ fn valid_companion() -> BTreeMap<String, PackageCompanionRecord> {
             hard_negative_class: None,
             synthetic: false,
             adjudication_id: "adj-1".to_owned(),
+            component_id: "component-fixture-1".to_owned(),
             stratum: ExampleStratum::default(),
             calibration_part: Some(CalibrationPart::Fit),
         },
@@ -403,43 +406,80 @@ fn annotations_companion_gold_spans_and_calibration_partition_validate() {
 }
 
 #[test]
-fn retention_expiry_is_validated_and_compared_without_reading_a_clock() {
-    let manifest = valid_manifest();
-    assert_eq!(manifest.retention_expired_on("2026-12-31"), Ok(false));
-    assert_eq!(manifest.validate_retention_on("2026-12-31"), Ok(()));
-    assert_eq!(manifest.retention_expired_on("2027-01-01"), Ok(true));
-    assert_eq!(
-        manifest.validate_retention_on("2027-01-01").unwrap_err(),
-        DatasetError::InvalidInput("retention_expired")
-    );
-    assert_eq!(manifest.retention_expired_on("2027-01-02"), Ok(true));
-    assert_eq!(
-        manifest.retention_expired_on("not-a-date").unwrap_err(),
-        DatasetError::InvalidInput("invalid_as_of_date")
-    );
-
-    let mut invalid = valid_manifest();
-    invalid.approved_retention_expiry = "2027-02-30".to_owned();
-    assert_eq!(
-        invalid.validate().unwrap_err(),
-        DatasetError::InvalidInput("invalid_retention_expiry")
-    );
-    invalid.approved_retention_expiry = "2028-02-29".to_owned();
-    assert!(invalid.validate().is_ok());
-}
-
-#[test]
 fn manifest_json_matches_shared_pilot_package_shape() {
     let manifest = valid_manifest();
     let json = manifest.to_json_string();
     assert!(json.starts_with("{\"schema_version\":\"1\","));
+    assert!(json.contains("\"package_version\":\"1.0.0\",\"package_kind\":\"full\","));
     assert!(json.contains("\"package_id\":\"package-fixture-1\""));
     assert!(json.contains("\"cohort_ids\":[\"cohort-a\"]"));
     assert!(json.contains("\"cross_cohort_authorized\":false"));
-    assert!(json.contains("\"approved_retention_expiry\":\"2027-01-01\""));
-    assert!(json.contains("\"submission_id\":\"submission-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"author_key\":\"author-key-1\",\"files\":[{"));
+    assert!(json.contains("\"submission_id\":\"submission-1\",\"author_key\":\"author-key-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"files\":[{"));
     assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
     assert_eq!(manifest.to_json_bytes(), json.as_bytes());
+
+    let mut shuffled_submissions = two_submission_manifest();
+    shuffled_submissions.submissions.reverse();
+    assert_eq!(
+        shuffled_submissions.to_json_string(),
+        two_submission_manifest().to_json_string()
+    );
+    let mut shuffled_files = valid_manifest();
+    let mut first_file = file_reference();
+    first_file.file_id = "file-0".to_owned();
+    first_file.path = "content/a.txt".to_owned();
+    shuffled_files.submissions[0].files.push(first_file);
+    let sorted_files = shuffled_files.clone();
+    shuffled_files.submissions[0].files.reverse();
+    assert_eq!(
+        shuffled_files.to_json_string(),
+        sorted_files.to_json_string()
+    );
+}
+
+#[test]
+fn exchange_json_has_only_six_fields_and_is_sorted_by_example_id() {
+    let mut exchange = calibration_exchange();
+    let mut first = exchange.examples[0].clone();
+    first.example_id = "a-example".to_owned();
+    exchange.examples.push(first);
+    let json = exchange.to_json_string();
+    assert!(json.starts_with(
+        "{\"examples\":[{\"example_id\":\"a-example\",\"left_id\":\"submission-1\",\"right_id\":\"submission-2\",\"label\":\"copying_positive\",\"split\":\"calibration\",\"source_group_id\":\"group-1\"},"
+    ));
+    assert_eq!(json.matches("\"example_id\":").count(), 2);
+    assert!(!json.contains("component_id"));
+}
+
+#[test]
+fn content_manifest_json_sorts_references_and_embeds_no_content() {
+    let entry = |example_id: &str, side: Side, file_id: &str| ContentManifestEntry {
+        example_id: example_id.to_owned(),
+        side,
+        file_id: file_id.to_owned(),
+        cohort_id: "cohort-a".to_owned(),
+        content_sha256: SHA_ABC.to_owned(),
+        byte_length: 3,
+    };
+    let manifest = ContentManifest {
+        entries: vec![
+            entry("b-example", Side::Left, "file-1"),
+            entry("a-example", Side::Right, "file-1"),
+            entry("a-example", Side::Left, "file-1"),
+        ],
+    };
+    let json = manifest.to_json_string();
+    let left = json
+        .find("\"example_id\":\"a-example\",\"side\":\"left\"")
+        .unwrap();
+    let right = json
+        .find("\"example_id\":\"a-example\",\"side\":\"right\"")
+        .unwrap();
+    let last = json.find("\"example_id\":\"b-example\"").unwrap();
+    assert!(left < right && right < last);
+    assert!(json.contains("\"content_sha256\":\""));
+    assert!(json.contains("\"byte_length\":3"));
+    assert!(!json.contains("synthetic"));
 }
 
 #[test]
@@ -452,31 +492,28 @@ fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
         );
     }
     artifacts.insert("content/sample.txt".to_owned(), b"abc".to_vec());
-    let digest = PackageDigestManifest::from_artifact_bytes(
-        "package-fixture-1",
-        "1.0.0",
-        &"c".repeat(64),
-        &artifacts,
-    )
-    .expect("complete artifact bytes should produce a valid digest manifest");
+    let digest =
+        PackageDigestManifest::from_artifact_bytes("package-fixture-1", "1.0.0", &artifacts)
+            .expect("complete artifact bytes should produce a valid digest manifest");
     assert_eq!(digest.entries["content/sample.txt"], SHA_ABC);
-    assert_eq!(digest.entries.len(), 6);
+    assert_eq!(digest.entries.len(), 7);
     assert_eq!(digest.digest_files_map(), &digest.entries);
     let json = digest.to_json_string();
     assert!(json.contains("\"entries\":{"));
     assert!(json.contains("\"manifest.json\":"));
     assert!(json.contains("\"content/sample.txt\":\""));
+    let mut wrong_package_hash = digest.clone();
+    wrong_package_hash.package_sha256 = "0".repeat(64);
+    assert_eq!(
+        wrong_package_hash.validate().unwrap_err(),
+        DatasetError::InvalidInput("package_sha256_mismatch")
+    );
 
     let mut missing = artifacts;
     missing.remove("split_proof.json");
     assert_eq!(
-        PackageDigestManifest::from_artifact_bytes(
-            "package-fixture-1",
-            "1.0.0",
-            &"c".repeat(64),
-            &missing,
-        )
-        .unwrap_err(),
+        PackageDigestManifest::from_artifact_bytes("package-fixture-1", "1.0.0", &missing,)
+            .unwrap_err(),
         DatasetError::InvalidInput("missing_required_digest_entry")
     );
 }

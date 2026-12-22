@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 
 use crate::sha256::sha256_hex;
 use crate::{
-    Adjudication, CalibrationPart, ContentManifest, DatasetSplitExchange, EvaluationBundle,
-    ExampleMetadata, ExampleStratum, ForcedConstraints, HardNegativeClass, HeldOutUnitKind,
-    IngestionAuthorization, LeakageUnitKind, Side, SplitProof,
+    Adjudication, CalibrationPart, ContentManifest, DatasetScope, DatasetSplitExchange,
+    EvaluationBundle, ExampleMetadata, ExampleStratum, ForcedConstraints, HardNegativeClass,
+    HeldOutUnitKind, LeakageUnitKind, Side, Split, SplitProof,
 };
 
 /// SHA-256 digests recorded in `SplitProof`.
@@ -131,6 +131,8 @@ fn metadata_json(metadata: &BTreeMap<String, ExampleMetadata>) -> String {
         push_bool(&mut output, entry.synthetic);
         output.push_str(",\"adjudication_id\":");
         push_json_string(&mut output, &entry.adjudication_id);
+        output.push_str(",\"component_id\":");
+        push_json_string(&mut output, &entry.component_id);
         output.push('}');
     }
     output.push('}');
@@ -208,26 +210,20 @@ fn content_manifest_json(manifest: &ContentManifest) -> String {
     output
 }
 
-fn authorization_json(authorization: &IngestionAuthorization) -> String {
-    let mut output = String::from("{\"authorization_id\":");
-    push_json_string(&mut output, &authorization.authorization_id);
-    output.push_str(",\"policy_version\":");
-    push_json_string(&mut output, &authorization.policy_version);
+fn scope_json(scope: &DatasetScope) -> String {
+    let mut output = String::from("{\"scope_id\":");
+    push_json_string(&mut output, &scope.scope_id);
     output.push_str(",\"assignment_id\":");
-    push_json_string(&mut output, &authorization.assignment_id);
+    push_json_string(&mut output, &scope.assignment_id);
     output.push_str(",\"cohort_ids\":[");
-    for (index, cohort) in authorization.cohort_ids.iter().enumerate() {
+    for (index, cohort) in scope.cohort_ids.iter().enumerate() {
         if index > 0 {
             output.push(',');
         }
         push_json_string(&mut output, cohort);
     }
     output.push_str("],\"cross_cohort_authorized\":");
-    push_bool(&mut output, authorization.cross_cohort_authorized);
-    output.push_str(",\"authorized_by\":");
-    push_json_string(&mut output, &authorization.authorized_by);
-    output.push_str(",\"authorized_on\":");
-    push_json_string(&mut output, &authorization.authorized_on);
+    push_bool(&mut output, scope.cross_cohort_authorized);
     output.push('}');
     output
 }
@@ -329,6 +325,8 @@ fn split_proof_json(proof: &SplitProof) -> String {
     push_json_string(&mut output, &proof.seed);
     output.push_str(",\"ontology_version\":");
     push_json_string(&mut output, &proof.ontology_version);
+    output.push_str(",\"near_duplicate_version\":");
+    push_json_string(&mut output, &proof.near_duplicate_version);
 
     output.push_str(",\"counts_by_split\":{");
     for (index, (split, count)) in proof.counts_by_split.iter().enumerate() {
@@ -369,6 +367,33 @@ fn split_proof_json(proof: &SplitProof) -> String {
     split_i64_map_json(&mut output, &proof.group_count_deviations);
     output.push_str(",\"forced_constraints\":");
     output.push_str(&forced_constraints_json(&proof.forced_constraints));
+    output.push_str(",\"hard_negative_class_counts\":{");
+    for (class_index, class) in HardNegativeClass::ALL.iter().enumerate() {
+        if class_index > 0 {
+            output.push(',');
+        }
+        push_json_string(&mut output, hard_negative_name(*class));
+        output.push_str(":{");
+        for (split_index, split) in [Split::Train, Split::Calibration, Split::Test]
+            .iter()
+            .enumerate()
+        {
+            if split_index > 0 {
+                output.push(',');
+            }
+            push_json_string(&mut output, split.as_str());
+            output.push(':');
+            let count = proof
+                .hard_negative_class_counts
+                .get(class)
+                .and_then(|counts| counts.get(split))
+                .copied()
+                .unwrap_or(0);
+            output.push_str(&count.to_string());
+        }
+        output.push('}');
+    }
+    output.push('}');
     output.push_str(",\"calibration_fit_component_ids\":");
     output.push_str(&string_array_json(&proof.calibration_fit_component_ids));
     output.push_str(",\"calibration_check_component_ids\":");
@@ -401,14 +426,23 @@ fn split_proof_json(proof: &SplitProof) -> String {
     push_json_string(&mut output, &proof.adjudication_sha256);
     output.push_str(",\"content_manifest_sha256\":");
     push_json_string(&mut output, &proof.content_manifest_sha256);
-    output.push_str(",\"lock_id\":");
-    push_json_string(&mut output, &proof.lock_id);
-    output.push_str(",\"locked_by\":");
-    push_json_string(&mut output, &proof.locked_by);
-    output.push_str(",\"locked_on\":");
-    push_json_string(&mut output, &proof.locked_on);
     output.push_str(",\"immutable_version\":");
     push_json_string(&mut output, &proof.immutable_version);
+    output.push_str(",\"package_kind\":");
+    push_json_string(&mut output, proof.package_kind.as_str());
+    for (name, value) in [
+        ("source_package_sha256", &proof.source_package_sha256),
+        (
+            "source_split_proof_sha256",
+            &proof.source_split_proof_sha256,
+        ),
+    ] {
+        output.push_str(&format!(",\"{name}\":"));
+        match value {
+            Some(digest) => push_json_string(&mut output, digest),
+            None => output.push_str("null"),
+        }
+    }
     output.push('}');
     output
 }
@@ -418,8 +452,8 @@ fn bundle_json(bundle: &EvaluationBundle) -> String {
     push_json_string(&mut output, &bundle.bundle_id);
     output.push_str(",\"bundle_version\":");
     push_json_string(&mut output, &bundle.bundle_version);
-    output.push_str(",\"authorization\":");
-    output.push_str(&authorization_json(&bundle.authorization));
+    output.push_str(",\"scope\":");
+    output.push_str(&scope_json(&bundle.scope));
     output.push_str(",\"ontology_version\":");
     push_json_string(&mut output, &bundle.ontology_version);
     output.push_str(",\"policy_version\":");
