@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,14 +14,19 @@ from . import debug as _debug
 from .dataset import DatasetExample, Label, Split
 from .encoders import HashingEncoder, simple_encoder
 from .evaluation import EvaluationConfig, EvaluationContext, ModelEvaluator
-from .features import extract_pair_features, normalize_for_features
+from .features import (
+    extract_pair_features,
+    normalize_for_features,
+    order_pair_texts_by_submission_id,
+)
 
 __all__ = ["compare_candidates"]
 
 _SCHEMA = "homework-model.candidate-comparison/1"
 SELECTION_RULE = (
-    "highest train-split average_precision; tie-break by recall_at_k, then "
-    "precision_at_capacity, then lower vector dimension, then candidate name"
+    "highest train-split average_precision for the synthetic structural comparison; "
+    "an average_precision tie remains unresolved without valid comparable frozen "
+    "matched inference-cost evidence; no proxy metric or candidate ID breaks a tie"
 )
 
 
@@ -117,6 +123,34 @@ def _pair_media_type(fixture: Mapping[str, Any], example: DatasetExample) -> str
     return left_type if left_type == right_type else "mixed"
 
 
+def _select_by_average_precision(results: list[dict[str, Any]]) -> tuple[str | None, str]:
+    """Return a unique synthetic AP leader or an unresolved status.
+
+    This local fixture comparison has no inner-validation partition or frozen
+    matched inference-cost measurements. It therefore never breaks an AP tie,
+    and never derives a tie-break from recall, precision, vector dimension,
+    candidate name, or another proxy.
+    """
+    available: list[tuple[str, float]] = []
+    for item in results:
+        metric = item.get("metrics", {}).get("average_precision", {})
+        value = metric.get("value") if isinstance(metric, Mapping) else None
+        if (
+            item.get("status") == "ok"
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        ):
+            available.append((str(item["name"]), float(value)))
+    if not available:
+        return None, "average_precision_unavailable"
+    highest = max(value for _, value in available)
+    leaders = [name for name, value in available if value == highest]
+    if len(leaders) != 1:
+        return None, "average_precision_tie_unresolved"
+    return leaders[0], "unique_highest_average_precision"
+
+
 def compare_candidates(
     fixture: Mapping[str, Any],
     *,
@@ -147,6 +181,9 @@ def compare_candidates(
         for example in train_examples:
             left_text = str(submissions[example.left_id]["text"])
             right_text = str(submissions[example.right_id]["text"])
+            left_text, right_text = order_pair_texts_by_submission_id(
+                example.left_id, left_text, example.right_id, right_text
+            )
             raw_scores[example.example_id] = float(
                 candidate.score_texts(left_text, right_text, _pair_media_type(fixture, example))
             )
@@ -192,21 +229,7 @@ def compare_candidates(
             }
         )
 
-    def _rank_key(item: Mapping[str, Any]) -> tuple[float, float, float, float, str]:
-        metrics = item["metrics"]
-        average_precision = metrics["average_precision"]["value"]
-        recall = metrics["recall_at_k"]["value"]
-        precision = metrics["precision_at_capacity"]["value"]
-        dimension = item["vector_dimension"]
-        return (
-            -(float(average_precision) if average_precision is not None else float("-inf")),
-            -(float(recall) if recall is not None else float("-inf")),
-            -(float(precision) if precision is not None else float("-inf")),
-            float(dimension) if dimension is not None else float("inf"),
-            str(item["name"]),
-        )
-
-    ordered = sorted(results, key=_rank_key)
+    selected_candidate, selection_status = _select_by_average_precision(results)
     return {
         "schema": _SCHEMA,
         "fixture_id": fixture.get("fixture_id"),
@@ -221,11 +244,13 @@ def compare_candidates(
             "fixed_precision": evaluation_config.fixed_precision,
         },
         "candidates": results,
-        "selected_candidate": ordered[0]["name"],
+        "selected_candidate": selected_candidate,
+        "selection_status": selection_status,
         "manifest_fixture_id": manifest.get("fixture_id"),
         "notes": [
-            "synthetic development fixture only; no authorized real data or locked-test claim",
+            "synthetic structural ordering only; not an M3 model-selection decision or authorized real-data claim",
             "calibration and test-split records are excluded from candidate comparison",
+            "AP ties are not resolved: no matched frozen inference-cost measurements exist for this fixture",
             "optional Qwen3-Embedding-0.6B and + LoRA experiments are not run",
         ],
     }

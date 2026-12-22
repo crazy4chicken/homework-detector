@@ -5,7 +5,11 @@ from __future__ import annotations
 import math
 import unittest
 
-from homework_model import FeatureError, extract_pair_features, load_encoder
+from homework_model import FeatureError, ValidationError, extract_pair_features, load_encoder
+from homework_model.features import (
+    extract_pair_features_for_submissions,
+    order_pair_texts_by_submission_id,
+)
 from homework_model.debug import default_artifact_dir
 
 
@@ -40,6 +44,35 @@ class FeatureContractTests(unittest.TestCase):
                 self.assertAlmostEqual(first[name], value, places=6)
             else:
                 self.assertAlmostEqual(first[name], value)
+
+    def test_pair_sides_are_ordered_by_submission_id_not_exchange_orientation(self) -> None:
+        left, right = "Alpha beta gamma delta", "alpha beta completely other"
+        self.assertEqual(order_pair_texts_by_submission_id("a", left, "b", right), (left, right))
+        self.assertEqual(order_pair_texts_by_submission_id("b", right, "a", left), (left, right))
+        self.assertEqual(
+            order_pair_texts_by_submission_id("same", left, "same", right), (left, right)
+        )
+        forward = extract_pair_features_for_submissions(self.encoder, "a", left, "b", right)
+        reversed_row = extract_pair_features_for_submissions(self.encoder, "b", right, "a", left)
+        self.assertEqual(forward, reversed_row)
+        self.assertEqual(len(reversed_row), 5)
+        for value in reversed_row.values():
+            self.assertTrue(math.isfinite(value))
+        # The ordered extractor equals the direct feature computation on ordered texts.
+        direct = extract_pair_features(self.encoder, left, right)
+        self.assertEqual(reversed_row, direct)
+
+    def test_pair_ordering_rejects_invalid_submission_ids_and_texts(self) -> None:
+        for ids in (("", "b"), ("a", ""), (None, "b"), ("a", 3)):
+            with self.subTest(ids=ids):
+                with self.assertRaises(ValidationError) as context:
+                    order_pair_texts_by_submission_id(ids[0], "left", ids[1], "right")  # type: ignore[arg-type]
+                self.assertEqual(context.exception.code, "invalid_submission_id")
+        for texts in (("left", None), (b"left", "right")):
+            with self.subTest(texts=texts):
+                with self.assertRaises(ValidationError) as context:
+                    order_pair_texts_by_submission_id("a", texts[0], "b", texts[1])  # type: ignore[arg-type]
+                self.assertEqual(context.exception.code, "invalid_text")
 
 
 if __name__ == "__main__":

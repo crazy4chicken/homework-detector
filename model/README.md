@@ -51,10 +51,10 @@ uv run --locked python -m homework_model train-development-package --package <de
 ```
 
 - `compare` 读取合成夹具，只在 `train` 划分上评分并比较候选编码器/基线；输出是合成单元结构证据，不是正式模型选型。
-- `verify-handoff --artifacts <out-dir>` 校验冻结目录的清单、`encoder.json`/`scorer.json`/`calibrator.json` 三个产物文件的哈希与 ID、评估器版本、容差记录以及 `uv.lock` 摘要；它不校验 `calibration_report.json` 绑定，也不表示存在可用校准或阈值。报告绑定需用 `load_calibration_report` 或 `load_verified_calibration` 单独校验。
+- `verify-handoff --artifacts <out-dir>` 校验冻结目录的清单、`encoder.json`/`scorer.json`/`calibrator.json` 三个产物文件的哈希与 ID、评估器版本、容差记录以及 `uv.lock` 摘要。若清单的 `artifacts` 声明了 `calibration_report`，它还会按清单中的可信摘要与 schema 校验 `calibration_report.json` 的原始文件字节、校准产物与 scorer 绑定（`calibration_report.verified` 检查项与 `calibration_report` 摘要输出）；文件缺失、摘要或 schema 不符、绑定不一致均报类型化错误。通过校验只证明报告绑定可用，不表示校准质量已通过或存在可用的冻结阈值；`quality_status`/`threshold_status` 仍以报告验证结果为准。清单不是 JSON 对象、缺少或畸形 `artifacts` 条目、`file` 路径逃出目录、`artifact_id` 与已加载产物不符、容差非有限/为负/非数值时，分别报 `ArtifactError`（`invalid_manifest`、`invalid_artifact_entry`、`invalid_artifact_path`、`artifact_id_mismatch`、`invalid_tolerance`）；直接调用 `homework_model.debug.load_frozen_bundle` 也返回同类类型化错误。未声明该条目的旧版合成冻结包（含仓库附带产物）保持可校验，仅报告绑定需由 `load_verified_calibration` 等公开加载器按可信摘要取得。
 - `report` 仅在合成单元夹具上生成完整 `EvaluationReport` JSON，用于检查评估器输出字段与可序列化性，不是正式评估报告。
 - `smoke` 对供应的范围受控包执行结构编码 smoke：按 256 Unicode scalar / overlap 64 分块并截至内容末尾、每批 16 chunks，用编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存，不运行 scorer/evaluator、拟合或选型。它会解析 manifest 声明的全部文件，不得对包含 held-out 或 `test` 数据的包运行。
-- `train-development-package` 只接受 `package_kind: "development_subset"` 的只读包，读取 `exchange.json` 的 `train`/`calibration` 行、`companion_metadata.json`（含 `component_id`、stratum 和 `calibration_part`）与 `content_manifest.json` 指向的原始 UTF-8 内容；以固定哈希编码器产物提取特征，在 `train` 上训练线性 scorer，仅在 calibration `fit` 上拟合 Platt 校准，并在互不交叉的 `check` 上评估质量与目标精确率阈值。它拒绝任何 test 行或 split proof/test key，不读取 test 标签、gold spans 或内容；写出 `encoder.json`、`scorer.json`、`calibrator.json`、`calibration_report.json` 与 `manifest.json` 到 `--artifacts`，stdout 返回 `ok`、`package_id`、`artifacts_dir`、`scorer_artifact_id`、`calibrator_artifact_id`、`calibration_quality_status`、`supported_strata` 与 `unsupported_strata`。该命令训练线性 scorer 与校准，不训练 LoRA 或预训练编码器。
+- `train-development-package` 只接受 `package_kind: "development_subset"` 的只读包，读取 `exchange.json` 的 `train`/`calibration` 行、`companion_metadata.json`（含 `component_id`、stratum 和 `calibration_part`）与 `content_manifest.json` 指向的原始 UTF-8 内容；配对两侧先按不透明 submission ID 升序排列（ID 不进入特征）。它用固定哈希编码器产物提取固定五特征，在 `train` 上训练线性 scorer，并让生成的开发 scorer 显式声明 `feature_schema_version: "v1"` 与 `missingness_rule: "unavailable_anomaly_zero_flag_one_v1"`。训练时 `uncertain`、显式 `not_evaluated` 及缺少必需信号的 `train` 行不计入拟合；calibration 中标记为 `synthetic` 或 `not_evaluated` 的行不评分也不进入校准拟合与分母，`uncertain` 同样排除。Platt 校准仅在 calibration `fit` 上拟合，在互不交叉的 `check` 上评估质量与目标精确率阈值。它拒绝任何 test 行或 split proof/test key，不读取 test 标签、gold spans 或内容；写出 `encoder.json`、`scorer.json`、`calibrator.json`、`calibration_report.json` 与 `manifest.json` 到 `--artifacts`，清单记录 `train_exclusions` 与 `calibration_exclusions`，stdout 返回 `ok`、`package_id`、`artifacts_dir`、`scorer_artifact_id`、`calibrator_artifact_id`、`calibration_quality_status`、`supported_strata` 与 `unsupported_strata`。该命令使用的仍是合成哈希编码器，只用于本地结构验证；不训练 LoRA 或预训练编码器，开发产物不构成真实数据、正式部署或效果证据。
 - `freeze` 仅在确认合成单元夹具变化需要新版本时使用，重新生成合成夹具期望与 `model/artifacts/`，不读取或写入正式开发包：
 
 ```bash
@@ -73,13 +73,13 @@ uv run --locked python -m homework_model freeze
   - `selection.py`：`train` 划分上的确定性候选编码器/基线结构对比
   - `pilot_package.py`、`development_package.py`：只读包解析与 `development_subset` 训练/校准入口
   - `smoke.py`、`handoff.py`：结构编码 smoke 与冻结产物清单校验
-  - `debug.py`、`__main__.py`：离线命令入口与合成产物重建
-- `artifacts/`：合成单元夹具的冻结产物，按规范化 JSON 字节的 SHA-256 固定
+  - `debug.py`、`__main__.py`：离线命令入口与合成产物重建；`load_frozen_bundle` 对清单、路径、产物 ID 与哈希错误统一报类型化 `ArtifactError`
+- `artifacts/`：合成单元夹具的冻结产物，按规范化 JSON 字节的 SHA-256 固定；随仓库附带的 `scorer.json` 是不声明特征契约的 parity-only 夹具
   - `encoder.json`：编码器配置（词/字符 n-gram、归一化、池化、维度、版本）
   - `scorer.json`：线性原始评分器的五个对称特征声明、权重与偏置
   - `calibrator.json`：Platt 参数、`support_records`（fit/check 正负例与独立组计数）与适用范围；质量状态与目标精确率阈值由训练入口写入独立的 `calibration_report.json`
   - `manifest.json`：产物 ID、SHA-256、种子、容差、`uv.lock` 摘要、评估器版本与 `parity_python: 3.12`
-- `train-development-package --artifacts <out-dir>` 的输出目录包含 `encoder.json`、`scorer.json`、`calibrator.json`、`calibration_report.json` 与 `manifest.json`；`calibration_report.json` 记录校准质量状态、支持与不支持分层、阈值及其摘要绑定。
+- `train-development-package --artifacts <out-dir>` 的输出目录包含 `encoder.json`、`scorer.json`、`calibrator.json`、`calibration_report.json` 与 `manifest.json`；开发的 `scorer.json` 声明完整 v1 特征契约与缺失规则，`manifest.json` 记录 `train_exclusions`、`calibration_exclusions` 与 `calibration_report` 的摘要绑定，`calibration_report.json` 记录校准质量状态、支持与不支持分层、阈值及其摘要绑定。数据不足时支持分层为空、质量与阈值保持不可用，不伪造数值质量或阈值。
 - `fixtures/development.json`：确定性合成单元夹具，含输入、同伴元数据、分层、`assignments`、`calibration_parts`、证据跨度、类型化错误期望、分数与概率期望。
 - `model.spec.md`、`evaluation-protocol.md`、`candidate-comparison-plan.md`、`decisions/m0-model-decisions.md`：内部英文规范与决策文档。
 
@@ -87,6 +87,7 @@ uv run --locked python -m homework_model freeze
 
 - `encode(chunks)` / `load_encoder`：同一离线编码器产物同向编码文本、代码和混合内容，按输入顺序返回有限 binary32 向量及 `artifact_id`/`artifact_sha256` 溯源；对象不可变、可复用，空批次返回带溯源的空有序结果。
 - `extract_pair_features`：返回五个固定对称内容特征；anomaly 不可用时记为 `0` 且 `missingness_flag=1`，仅在 scorer 的版本化特征契约显式接受该指示时才可评分；其他必需信号缺失以 `not_evaluated` 记录原因，不静默补零或判为低风险。
-- `LinearScorer.score(features)`：按排序后的特征名做补偿求和，返回原始浮点分数，不返回概率或校准声明；未知、缺失、非有限或重复声明特征报类型化错误。
-- `LinearTrainer.train` 只接受 `train` 划分，`fit_calibrator` 只接受 `calibration` 划分与互不交叉的 `fit`/`check` 分区；评估器接收显式冻结阈值与 provenance，不重新拟合、不调阈值。类型化错误带稳定 `code` 与 `category`（`validation`/`artifact`/`feature`/`split_leakage`/`training`/`calibration`/`evaluation`/`package`/`model_error`），错误信息不包含凭据、令牌、堆栈或内部诊断。
+- `extract_pair_features_for_submissions`/`order_pair_texts_by_submission_id`：按升序 submission ID 排列两侧文本后再提取特征，交换交换行中的左右方向不改变特征；空或非字符串 ID/文本报类型化错误。`ScoringArtifact`/`TrainingConfig` 接受可选的 `feature_schema_version` 与 `missingness_rule`；两者必须同时声明为上述 v1 精确值，且 v1 scorer 的特征名必须恰为固定五项。`LinearScorer.is_v1_compatible` 仅在完整声明与特征集均匹配时为真。
+- `LinearScorer.score(features)`：按排序后的特征名做补偿求和，返回原始浮点分数，不返回概率或校准声明；未知、缺失、非有限或重复声明特征报类型化错误。`LinearTrainer.train(examples, not_evaluated=...)` 只接受 `train` 划分，排除 `uncertain`、显式 `not_evaluated` 及缺少必需信号的训练行，并在 `exclusions`/`excluded_example_ids` 记录类型化排除计数与 ID；`fit_calibrator` 只接受 `calibration` 划分与互不交叉的 `fit`/`check` 分区，被排除行无需分数也不进入分母；评估器接收显式冻结阈值与 provenance，不重新拟合、不调阈值。
+- `ModelEvaluator` 的自动评分路径（给定 `scorer` 与 `feature_provider`，且缺少显式冻结原始分数）只接受完整声明 v1 契约且 `LinearScorer.is_v1_compatible` 为真的 scorer；旧版未声明契约的 parity scorer 即使可加载也不得用于自动评分，报 `EvaluationError`（code `scorer_not_v1_compatible`），且不会调用 feature provider 或 scorer。仅显式提供 `EvaluationContext.raw_scores` 的冻结分数评估仍可加载旧 scorer 作为 provenance，不重新评分。对可自动评分但必需信号缺失的行（空归一化内容、缺失或非有限特征等），不发出原始分数，也不进入指标分母，按 `EvaluationReport.not_evaluated_reasons` 记录逐例原因（非 anomaly 必需特征缺失或非有限、或特征完全缺席时为 `required_signal_unavailable`；显式声明者记为 `declared_not_evaluated`），并在 `coverage.scoring_coverage.not_evaluated_by_reason` 给出原因计数；未知特征、布尔或非数值、以及 anomaly/missingness 字段缺失或非有限等畸形输入仍抛类型化 `FeatureError`，不伪装成缺失。完整五特征但 anomaly 不可用的记录以 anomaly `0`、`missingness_flag=1` 交给 v1 scorer 正常评分。类型化错误带稳定 `code` 与 `category`（`validation`/`artifact`/`feature`/`split_leakage`/`training`/`calibration`/`evaluation`/`package`/`model_error`），错误信息不包含凭据、令牌、堆栈或内部诊断。
 - 独立入口与嵌入式调用面共享同一组公开 Python 函数；嵌入式调用以内存中的类型化批次传递数据，不假定 HTTP、子进程、RPC、文件、管道或 JSONL 交换边界。Python 与嵌入式一致性的容差为 `atol 1e-6`、`rtol 1e-5`，ID、状态、排名、类型化错误码与类别必须完全一致。

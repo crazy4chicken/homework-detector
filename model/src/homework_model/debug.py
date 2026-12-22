@@ -19,7 +19,7 @@ from .boundary import Chunk, MediaType
 from .calibration import Calibrator, CalibrationReport, CalibrationOutcome, fit_calibrator
 from .dataset import CompanionMetadata, DatasetExample, HardNegativeClass, Label, Split
 from .encoders import EncoderArtifact, HashingEncoder, cosine_similarity
-from .errors import ModelError
+from .errors import ArtifactError, ModelError
 from .evaluation import (
     EVALUATOR_VERSION,
     REQUIRED_ABLATION_FAMILIES,
@@ -30,7 +30,7 @@ from .evaluation import (
     FileContentReference,
     ModelEvaluator,
 )
-from .features import extract_pair_features
+from .features import extract_pair_features_for_submissions
 from .fixture_data import FIXTURE_ID, FIXTURE_SCHEMA, TOLERANCE, build_development_fixture
 from .scoring import LinearScorer
 from .training import LinearTrainer, TrainingConfig
@@ -152,9 +152,11 @@ def _feature_map(
             media_type = left["media_type"]
         else:
             media_type = "mixed"
-        features[example.example_id] = extract_pair_features(
+        features[example.example_id] = extract_pair_features_for_submissions(
             encoder,
+            example.left_id,
             left["text"],
+            example.right_id,
             right["text"],
             media_type=_media_type(media_type),
         )
@@ -175,6 +177,7 @@ class _Built:
         examples: list[DatasetExample],
         metadata: dict[str, CompanionMetadata],
         feature_map: dict[str, dict[str, float]],
+        exclusions: Any | None = None,
     ) -> None:
         self.encoder = encoder
         self.scorer = scorer
@@ -185,6 +188,7 @@ class _Built:
         self.examples = examples
         self.metadata = metadata
         self.feature_map = feature_map
+        self.exclusions = exclusions
 
 
 def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
@@ -302,25 +306,40 @@ def write_artifacts(built: _Built, artifact_dir: str | Path | None = None) -> Pa
 def load_frozen_bundle(
     artifact_dir: str | Path | None = None,
 ) -> tuple[HashingEncoder, LinearScorer, Calibrator, dict[str, Any]]:
-    """Load and hash-verify frozen artifacts against the committed manifest."""
+    """Load and hash-verify frozen artifacts against a typed frozen manifest.
+
+    Malformed entries, path escapes and artifact identity mismatches are
+    reported as typed ``ArtifactError`` failures rather than leaked Python
+    exceptions. Binary artifact bytes are loaded only from plain filenames
+    resolved inside the bundle directory.
+    """
     directory = Path(artifact_dir) if artifact_dir is not None else default_artifact_dir()
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    artifacts = manifest["artifacts"]
-    encoder = HashingEncoder.load(
-        directory / artifacts["encoder"]["file"],
-        expected_sha256=artifacts["encoder"]["sha256"],
-    )
-    scorer = LinearScorer.load(
-        directory / artifacts["scorer"]["file"],
-        expected_sha256=artifacts["scorer"]["sha256"],
-    )
-    calibrator = Calibrator.load(
-        directory / artifacts["calibrator"]["file"],
-        expected_sha256=artifacts["calibrator"]["sha256"],
-    )
-    for name, obj in (("encoder", encoder), ("scorer", scorer), ("calibrator", calibrator)):
-        if obj.artifact_id != artifacts[name]["artifact_id"]:
-            raise ValueError(f"{name} artifact id does not match manifest")
+    from .handoff import _load_manifest, _required_artifact_entries
+
+    manifest = _load_manifest(directory)
+    artifacts = _required_artifact_entries(manifest, directory)
+    loaded: dict[str, object] = {}
+    loaders = {
+        "encoder": HashingEncoder.load,
+        "scorer": LinearScorer.load,
+        "calibrator": Calibrator.load,
+    }
+    for name, loader in loaders.items():
+        entry = artifacts[name]
+        try:
+            obj = loader(directory / entry["file"], expected_sha256=entry["sha256"])
+        except ArtifactError as exc:
+            code = "invalid_artifact_entry" if exc.code == "artifact_error" else exc.code
+            raise ArtifactError(exc.message, code=code) from exc
+        if obj.artifact_id != entry["artifact_id"]:
+            raise ArtifactError(
+                f"{name} artifact id does not match manifest",
+                code="artifact_id_mismatch",
+            )
+        loaded[name] = obj
+    encoder = loaded["encoder"]
+    scorer = loaded["scorer"]
+    calibrator = loaded["calibrator"]
     return encoder, scorer, calibrator, manifest
 
 

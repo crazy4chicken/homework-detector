@@ -17,7 +17,11 @@ from ._canonical import sha256_hex
 from .boundary import Chunk, MediaType
 from .dataset import DatasetExample
 from .encoders import HashingEncoder, cosine_similarity
-from .features import extract_pair_features, normalize_for_features
+from .features import (
+    extract_pair_features,
+    extract_pair_features_for_submissions,
+    normalize_for_features,
+)
 from .scoring import LinearScorer
 
 __all__ = ["content_only_ablation_scores"]
@@ -174,13 +178,20 @@ def content_only_ablation_scores(
             left = left_bytes.decode("utf-8")
             right = right_bytes.decode("utf-8")
             eid = example.example_id
-            features = extract_pair_features(encoder, left, right)
+            features = extract_pair_features_for_submissions(
+                encoder, example.left_id, left, example.right_id, right
+            )
             features["robust_cohort_anomaly"] = 0.0
             features["missingness_flag"] = 0.0
             cohort_off[eid] = scorer.score(features)
             if cohort_on is not None and cohort_references is not None and eid in cohort_references:
-                on_features = extract_pair_features(
-                    encoder, left, right, cohort_reference=cohort_references[eid]
+                on_features = extract_pair_features_for_submissions(
+                    encoder,
+                    example.left_id,
+                    left,
+                    example.right_id,
+                    right,
+                    cohort_reference=cohort_references[eid],
                 )
                 if on_features["missingness_flag"] == 1.0:
                     cohort_on = None

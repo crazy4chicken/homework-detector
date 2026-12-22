@@ -1350,11 +1350,9 @@ def fit_calibrator(
         if example.example_id in seen_ids:
             raise CalibrationError("duplicate example_id in calibration set", code="duplicate_example_id")
         seen_ids.add(example.example_id)
-        if example.example_id not in scores:
-            raise CalibrationError("calibration score missing for an example", code="missing_calibration_score")
-        raw = scores[example.example_id]
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
-            raise CalibrationError("calibration scores must be finite numbers", code="invalid_calibration_score")
+        # Excluded rows never enter fitting or metric denominators and may have
+        # no raw score (``not_evaluated`` in particular is defined by its
+        # missing required signal). Count them before inspecting scores.
         if example.label == Label.UNCERTAIN:
             excluded["uncertain"] += 1
             continue
@@ -1364,6 +1362,11 @@ def fit_calibrator(
         if not_evaluated_map.get(example.example_id, False):
             excluded["not_evaluated"] += 1
             continue
+        if example.example_id not in scores:
+            raise CalibrationError("calibration score missing for an example", code="missing_calibration_score")
+        raw = scores[example.example_id]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            raise CalibrationError("calibration scores must be finite numbers", code="invalid_calibration_score")
         component_id = component_map.get(example.example_id)
         if not isinstance(component_id, str) or not component_id:
             raise CalibrationError(

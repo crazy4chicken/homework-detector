@@ -7,6 +7,7 @@ import unittest
 
 from homework_model import (
     FEATURE_NAMES,
+    ArtifactError,
     DatasetExample,
     FeatureError,
     Label,
@@ -19,6 +20,11 @@ from homework_model import (
     TrainingError,
 )
 from homework_model.debug import default_artifact_dir
+from homework_model.scoring import (
+    V1_FEATURE_NAMES,
+    V1_FEATURE_SCHEMA_VERSION,
+    V1_MISSINGNESS_RULE,
+)
 
 
 def example(
@@ -101,6 +107,77 @@ class ScoringTests(unittest.TestCase):
         reloaded = LinearScorer.load(default_artifact_dir() / "scorer.json")
         self.assertEqual(reloaded.artifact_sha256, self.scorer.artifact_sha256)
 
+    def test_bundled_scorer_without_declarations_remains_parity_only(self) -> None:
+        self.assertIsNone(self.scorer.artifact.feature_schema_version)
+        self.assertIsNone(self.scorer.artifact.missingness_rule)
+        self.assertNotIn("feature_schema_version", self.scorer.artifact.to_dict())
+        self.assertNotIn("missingness_rule", self.scorer.artifact.to_dict())
+        self.assertFalse(self.scorer.is_v1_compatible)
+
+    def test_explicit_v1_scorer_artifact_roundtrips_with_contract_fields(self) -> None:
+        artifact = ScoringArtifact(
+            artifact_id="v1-scorer@1",
+            version="1",
+            features=tuple(reversed(V1_FEATURE_NAMES)),
+            weights=(0.0, 0.0, 0.0, 0.0, 0.0),
+            bias=0.25,
+            feature_schema_version=V1_FEATURE_SCHEMA_VERSION,
+            missingness_rule=V1_MISSINGNESS_RULE,
+        )
+        scorer = LinearScorer.from_artifact(artifact)
+        self.assertTrue(scorer.is_v1_compatible)
+        data = artifact.to_dict()
+        self.assertEqual(data["feature_schema_version"], V1_FEATURE_SCHEMA_VERSION)
+        self.assertEqual(data["missingness_rule"], V1_MISSINGNESS_RULE)
+        restored = ScoringArtifact.from_dict(data)
+        self.assertEqual(restored, artifact)
+        self.assertEqual(scorer.score({name: 0.5 for name in V1_FEATURE_NAMES}), 0.25)
+
+    def test_incomplete_or_wrong_feature_contract_declarations_are_rejected(self) -> None:
+        base = {
+            "artifact_id": "bad@1",
+            "version": "1",
+            "features": list(V1_FEATURE_NAMES),
+            "weights": [0.0] * len(V1_FEATURE_NAMES),
+            "bias": 0.0,
+            "schema": "homework-model.scoring-artifact/1",
+        }
+        cases = [
+            ({"feature_schema_version": V1_FEATURE_SCHEMA_VERSION}, "invalid_feature_contract"),
+            ({"missingness_rule": V1_MISSINGNESS_RULE}, "invalid_feature_contract"),
+            ({"feature_schema_version": "", "missingness_rule": V1_MISSINGNESS_RULE}, "invalid_feature_contract"),
+            ({"feature_schema_version": 1, "missingness_rule": V1_MISSINGNESS_RULE}, "invalid_feature_contract"),
+            ({"feature_schema_version": "v2", "missingness_rule": V1_MISSINGNESS_RULE}, "unsupported_feature_contract"),
+            ({"feature_schema_version": V1_FEATURE_SCHEMA_VERSION, "missingness_rule": "other"}, "unsupported_feature_contract"),
+        ]
+        for fields, code in cases:
+            with self.subTest(code=code, fields=fields):
+                with self.assertRaises(ArtifactError) as context:
+                    ScoringArtifact.from_dict({**base, **fields})
+                self.assertEqual(context.exception.code, code)
+        wrong_features = list(V1_FEATURE_NAMES)
+        wrong_features[-1] = "document_length"
+        with self.assertRaises(ArtifactError) as context:
+            ScoringArtifact.from_dict(
+                {
+                    **base,
+                    "features": wrong_features,
+                    "feature_schema_version": V1_FEATURE_SCHEMA_VERSION,
+                    "missingness_rule": V1_MISSINGNESS_RULE,
+                }
+            )
+        self.assertEqual(context.exception.code, "feature_schema_mismatch")
+
+    def test_malformed_feature_contract_in_training_config_is_rejected(self) -> None:
+        for kwargs, code in (
+            ({"feature_schema_version": V1_FEATURE_SCHEMA_VERSION}, "invalid_feature_contract"),
+            ({"feature_schema_version": "v9", "missingness_rule": V1_MISSINGNESS_RULE}, "unsupported_feature_contract"),
+        ):
+            with self.subTest(code=code):
+                with self.assertRaises(TrainingError) as context:
+                    TrainingConfig(**kwargs)
+                self.assertEqual(context.exception.code, code)
+
 
 class TrainerTests(unittest.TestCase):
     def test_trainer_conforms_to_protocol(self) -> None:
@@ -131,10 +208,46 @@ class TrainerTests(unittest.TestCase):
                     LinearTrainer({}).train([example("held-out", split=split)])
                 self.assertEqual(context.exception.code, "training_requires_train_split")
 
-    def test_trainer_rejects_uncertain_label(self) -> None:
+    def test_trainer_excludes_uncertain_not_evaluated_and_missing_signal_rows(self) -> None:
+        rows = feature_rows()
+        extra = [example("u1", label=Label.UNCERTAIN), example("u2", label=Label.UNRELATED_NEGATIVE)]
+        base = [
+            example("train-pos-1"),
+            example("train-pos-2"),
+            example("train-neg-1", label=Label.UNRELATED_NEGATIVE, group="group-b"),
+            example("train-neg-2", label=Label.UNRELATED_NEGATIVE, group="group-b"),
+        ]
+        baseline = LinearTrainer(rows).train(base)
+        trainer = LinearTrainer(
+            {
+                **rows,
+                "nan-row": {"content_similarity": math.nan, "shared_ngram": 0.1},
+                "flag-row": rows["train-pos-2"],
+            }
+        )
+        filtered = trainer.train(
+            [
+                *base,
+                example("nan-row", label=Label.UNRELATED_NEGATIVE),
+                example("flag-row", label=Label.COPYING_POSITIVE),
+                *extra,
+                example("missing-row", label=Label.COPYING_POSITIVE),
+            ],
+            not_evaluated={"flag-row": True, "u2": True},
+        )
+        self.assertEqual(filtered.artifact_sha256, baseline.artifact_sha256)
+        self.assertEqual(
+            dict(trainer.exclusions),
+            {"uncertain": 1, "not_evaluated": 2, "missing_required_signal": 2},
+        )
+        self.assertEqual(trainer.excluded_example_ids["not_evaluated"], ("flag-row", "u2"))
+        self.assertEqual(trainer.excluded_example_ids["missing_required_signal"], ("nan-row", "missing-row"))
         with self.assertRaises(TrainingError) as context:
             LinearTrainer({}).train([example("u1", label=Label.UNCERTAIN)])
-        self.assertEqual(context.exception.code, "uncertain_label")
+        self.assertEqual(context.exception.code, "empty_training_set")
+        with self.assertRaises(SplitLeakageError) as leaked:
+            trainer.train([example("cal", split="calibration")], not_evaluated={"cal": True})
+        self.assertEqual(leaked.exception.code, "training_requires_train_split")
 
     def test_trainer_requires_both_classes_and_known_features(self) -> None:
         rows = feature_rows()
@@ -153,7 +266,43 @@ class TrainerTests(unittest.TestCase):
                     example("train-neg-1", label=Label.UNRELATED_NEGATIVE),
                 ]
             )
-        self.assertEqual(missing_features.exception.code, "missing_training_features")
+        self.assertEqual(missing_features.exception.code, "empty_training_set")
+
+    def test_v1_trainer_excludes_partial_rows_and_rejects_unknown_features(self) -> None:
+        config = TrainingConfig(
+            feature_schema_version=V1_FEATURE_SCHEMA_VERSION,
+            missingness_rule=V1_MISSINGNESS_RULE,
+        )
+        complete = {
+            name: {feature: 0.1 * (index + 1) for index, feature in enumerate(V1_FEATURE_NAMES)}
+            for name in ("p1", "p2", "n1", "n2")
+        }
+        complete["p2"]["max_cosine"] = 0.8
+        complete["n1"]["max_cosine"] = 0.2
+        complete["n2"]["max_cosine"] = 0.3
+        examples = [
+            example("p1"),
+            example("p2"),
+            example("n1", label=Label.UNRELATED_NEGATIVE, group="group-b"),
+            example("n2", label=Label.UNRELATED_NEGATIVE, group="group-b"),
+        ]
+        scorer = LinearTrainer(complete, config=config).train(
+            [*examples, example("partial",), example("absent")]
+        )
+        self.assertTrue(scorer.is_v1_compatible)
+        self.assertEqual(tuple(sorted(scorer.feature_names)), V1_FEATURE_NAMES)
+        partial = LinearTrainer(
+            {**complete, "partial": {"max_cosine": 0.9}},
+            config=config,
+        )
+        partial.train([*examples, example("partial")])
+        self.assertEqual(partial.exclusions["missing_required_signal"], 1)
+        self.assertEqual(partial.excluded_example_ids["missing_required_signal"], ("partial",))
+        with self.assertRaises(FeatureError) as unknown:
+            LinearTrainer(
+                {**complete, "p1": {**complete["p1"], "filename": 1.0}}, config=config
+            ).train(examples)
+        self.assertEqual(unknown.exception.code, "unknown_feature")
 
     def test_trained_scorer_rejects_metadata_feature_names(self) -> None:
         rows = feature_rows()
