@@ -120,7 +120,9 @@ defineProps<{
             <p v-else class="operation-muted">未声明 schema。</p>
           </div>
         </div>
-        <p v-else class="operation-muted">未声明响应体。</p>
+        <p v-else class="operation-muted">
+          {{ response.status === '204' ? '无响应体。' : '未声明响应体。' }}
+        </p>
       </div>
     </section>
   </article>

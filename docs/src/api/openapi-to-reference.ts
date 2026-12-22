@@ -30,6 +30,16 @@ const HTTP_METHODS: Record<string, true> = {
 const EXPECTED_OPERATIONS = [
   ['getHealth', 'GET', '/api/v1/health'],
   ['getOpenApiDocument', 'GET', '/api/v1/openapi.json'],
+  ['login', 'POST', '/api/v1/auth/login'],
+  ['logout', 'POST', '/api/v1/auth/logout'],
+  ['getCurrentUser', 'GET', '/api/v1/auth/me'],
+  ['changePassword', 'POST', '/api/v1/auth/password'],
+  ['createUser', 'POST', '/api/v1/users'],
+  ['listUsers', 'GET', '/api/v1/users'],
+  ['getUser', 'GET', '/api/v1/users/{user_id}'],
+  ['updateUser', 'PATCH', '/api/v1/users/{user_id}'],
+  ['deleteUser', 'DELETE', '/api/v1/users/{user_id}'],
+  ['resetPassword', 'POST', '/api/v1/users/{user_id}/reset-password'],
   ['createRun', 'POST', '/api/v1/runs'],
   ['getRun', 'GET', '/api/v1/runs/{run_id}'],
   ['getRunCoverage', 'GET', '/api/v1/runs/{run_id}/coverage'],
@@ -156,6 +166,8 @@ function buildSchemaNode(
       }
       const link: SchemaNode = { ref: directName }
       if (typeof schema.description === 'string') link.description = schema.description
+      if (schema.nullable === true) link.nullable = true
+      if (Array.isArray(schema.type) && schema.type.includes('null')) link.nullable = true
       const constraints = buildSchemaConstraints(schema)
       if (constraints !== undefined) link.constraints = constraints
       return link
@@ -173,6 +185,7 @@ function buildSchemaNode(
     if (typeof schema.description === 'string') {
       withRef.description = schema.description
     }
+    if (schema.nullable === true) withRef.nullable = true
     return withRef
   }
 

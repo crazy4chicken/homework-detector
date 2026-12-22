@@ -31,6 +31,17 @@ test('shared loader invokes cargo from the repo root with the real --manifest-pa
   assert.equal(invocation.options.timeout, 5000)
 })
 
+test('shared loader invokes the exporter fresh on every call', () => {
+  let calls = 0
+  const run = () => {
+    calls += 1
+    return { status: 0, signal: null, stderr: '', stdout: `{"call":${calls}}\n` }
+  }
+  assert.equal(readOpenApiStdout({ cwd: docsDir, run }), '{"call":1}\n')
+  assert.equal(readOpenApiStdout({ cwd: docsDir, run }), '{"call":2}\n')
+  assert.equal(calls, 2)
+})
+
 test('shared loader rejects a missing server manifest without running cargo', () => {
   let ran = false
   assert.throws(
@@ -166,7 +177,7 @@ describe('real server contract', () => {
   }
 
   test(
-    'export-openapi stdout produces the current scaffold reference model',
+    'fresh export-openapi stdout produces all eighteen operations in a status-neutral model',
     { timeout: CARGO_TIMEOUT_MS + 10_000 },
     () => {
       const model = buildReferenceModel(baseJson)
@@ -178,6 +189,16 @@ describe('real server contract', () => {
         [
           'getHealth GET /api/v1/health',
           'getOpenApiDocument GET /api/v1/openapi.json',
+          'login POST /api/v1/auth/login',
+          'logout POST /api/v1/auth/logout',
+          'getCurrentUser GET /api/v1/auth/me',
+          'changePassword POST /api/v1/auth/password',
+          'createUser POST /api/v1/users',
+          'listUsers GET /api/v1/users',
+          'getUser GET /api/v1/users/{user_id}',
+          'updateUser PATCH /api/v1/users/{user_id}',
+          'deleteUser DELETE /api/v1/users/{user_id}',
+          'resetPassword POST /api/v1/users/{user_id}/reset-password',
           'createRun POST /api/v1/runs',
           'getRun GET /api/v1/runs/{run_id}',
           'getRunCoverage GET /api/v1/runs/{run_id}/coverage',
@@ -186,11 +207,213 @@ describe('real server contract', () => {
           'createPairReview POST /api/v1/runs/{run_id}/pairs/{pair_id}/reviews',
         ],
       )
-      for (const operation of model.operations) {
-        assert.equal(Object.hasOwn(operation, 'availability'), false)
+      assert.deepEqual(
+        [...new Set(model.operations.map((operation) => operation.method))].sort(),
+        ['DELETE', 'GET', 'PATCH', 'POST'],
+      )
+
+      function assertNoAvailabilityFields(value, path) {
+        if (Array.isArray(value)) {
+          value.forEach((item, index) => assertNoAvailabilityFields(item, `${path}[${index}]`))
+          return
+        }
+        if (!value || typeof value !== 'object') return
+        for (const [key, child] of Object.entries(value)) {
+          assert.equal(
+            key === 'availability' || key === 'x-availability',
+            false,
+            `public model leaks availability field at ${path}.${key}`,
+          )
+          assertNoAvailabilityFields(child, `${path}.${key}`)
+        }
       }
+      assertNoAvailabilityFields(model, 'model')
     },
   )
+
+  test('fresh exporter metadata marks twelve live and six contract-only operations', () => {
+    const declared = []
+    for (const [pathKey, pathItem] of Object.entries(baseDocument.paths)) {
+      if (!pathItem || typeof pathItem !== 'object') continue
+      for (const [methodKey, operation] of Object.entries(pathItem)) {
+        if (!operation || typeof operation !== 'object') continue
+        if (!('x-availability' in operation)) continue
+        declared.push({
+          operationId: operation.operationId,
+          availability: operation['x-availability'],
+          route: `${methodKey.toUpperCase()} ${pathKey}`,
+        })
+      }
+    }
+
+    assert.equal(declared.length, 18)
+    assert.deepEqual(
+      declared
+        .filter((entry) => entry.availability === 'live')
+        .map((entry) => entry.operationId)
+        .sort(),
+      [
+        'changePassword',
+        'createUser',
+        'deleteUser',
+        'getCurrentUser',
+        'getHealth',
+        'getOpenApiDocument',
+        'getUser',
+        'listUsers',
+        'login',
+        'logout',
+        'resetPassword',
+        'updateUser',
+      ].sort(),
+    )
+    assert.deepEqual(
+      declared
+        .filter((entry) => entry.availability === 'contract-only')
+        .map((entry) => entry.operationId)
+        .sort(),
+      [
+        'createPairReview',
+        'createRun',
+        'getRun',
+        'getRunCoverage',
+        'getRunPair',
+        'listRunPairs',
+      ].sort(),
+    )
+  })
+
+  test('parses 204 responses without bodies and response headers', () => {
+    const model = buildReferenceModel(baseJson)
+    const operations = new Map(
+      model.operations.map((operation) => [operation.operationId, operation]),
+    )
+
+    for (const operationId of ['logout', 'changePassword', 'deleteUser', 'resetPassword']) {
+      const operation = operations.get(operationId)
+      assert.ok(operation, `missing operation ${operationId}`)
+      const response = operation.responses.find((entry) => entry.status === '204')
+      assert.ok(response, `${operationId} must declare 204`)
+      assert.equal(response.isError, false)
+      assert.ok(response.description)
+      assert.deepEqual(response.content, [])
+    }
+
+    const createRun202 = operations
+      .get('createRun')
+      .responses.find((response) => response.status === '202')
+    assert.ok(createRun202)
+    const location = createRun202.headers.find((header) => header.name === 'Location')
+    assert.ok(location)
+    assert.equal(location.schema?.type, 'string')
+
+    for (const operationId of [
+      'createRun',
+      'getRun',
+      'getRunCoverage',
+      'listRunPairs',
+      'getRunPair',
+      'createPairReview',
+      'logout',
+      'getCurrentUser',
+      'changePassword',
+      'createUser',
+      'listUsers',
+      'getUser',
+      'updateUser',
+      'deleteUser',
+      'resetPassword',
+    ]) {
+      const operation = operations.get(operationId)
+      const unauthorized = operation.responses.find((response) => response.status === '401')
+      assert.ok(unauthorized, `${operationId} must declare 401`)
+      const challenge = unauthorized.headers.find((header) => header.name === 'WWW-Authenticate')
+      assert.ok(challenge, `${operationId} 401 must declare WWW-Authenticate`)
+      assert.equal(challenge.schema?.type, 'string')
+    }
+  })
+
+  test('builds the DTO schema tree with resolved links, arrays, alternatives, and labels', () => {
+    const model = buildReferenceModel(baseJson)
+    const schemaNames = new Set(model.schemas.map((definition) => definition.name))
+
+    for (const required of [
+      'ErrorResponse',
+      'User',
+      'LoginRequest',
+      'LoginResponse',
+      'ChangePasswordRequest',
+      'UserCreateRequest',
+      'UserUpdateRequest',
+      'UserListResponse',
+      'ResetPasswordRequest',
+      'RunCreateRequest',
+      'RunDetail',
+      'CoverageLedger',
+      'PairPage',
+      'PairDetail',
+      'PairReviewRequest',
+      'PairReview',
+    ]) {
+      assert.equal(schemaNames.has(required), true, `missing schema definition ${required}`)
+    }
+
+    const stats = {
+      properties: 0,
+      requiredProperties: 0,
+      descriptions: 0,
+      nullable: 0,
+      constraints: 0,
+      items: 0,
+      variants: 0,
+      refs: 0,
+    }
+    const referencedNames = new Set()
+
+    function visit(node) {
+      assert.ok(node && typeof node === 'object')
+      if (node.ref) {
+        assert.equal(schemaNames.has(node.ref), true, `unresolved schema link ${node.ref}`)
+        stats.refs += 1
+        referencedNames.add(node.ref)
+      }
+      if (node.description) stats.descriptions += 1
+      if (node.nullable) stats.nullable += 1
+      if (node.constraints?.length) stats.constraints += 1
+      for (const property of node.properties ?? []) {
+        stats.properties += 1
+        if (property.required) stats.requiredProperties += 1
+        visit(property.schema)
+      }
+      if (node.items) {
+        stats.items += 1
+        visit(node.items)
+      }
+      if (node.additionalProperties && typeof node.additionalProperties === 'object') {
+        visit(node.additionalProperties)
+      }
+      for (const variant of node.variants ?? []) {
+        stats.variants += 1
+        visit(variant.schema)
+      }
+    }
+
+    for (const definition of model.schemas) visit(definition.schema)
+
+    assert.ok(stats.properties > 0)
+    assert.ok(stats.requiredProperties > 0)
+    assert.ok(stats.descriptions > 0)
+    assert.ok(stats.nullable > 0)
+    assert.ok(stats.constraints > 0)
+    assert.ok(stats.items > 0)
+    assert.ok(stats.variants > 0)
+    assert.ok(stats.refs > 0)
+    assert.ok(referencedNames.size > 0)
+
+    const riskAssessment = model.schemas.find((definition) => definition.name === 'RiskAssessment')
+    assert.ok(riskAssessment)
+    assert.ok((riskAssessment.schema.variants?.length ?? 0) >= 2)
+  })
 
   test('rejects invalid OpenAPI 3.1 structure', () => {
     assert.throws(() => buildReferenceModel('[]'), /root must be an object/)
@@ -261,10 +484,18 @@ describe('real server contract', () => {
       delete document.paths['/api/v1/runs'].post
     }, /missing operation "createRun"/)
     expectInvalid((document) => {
+      delete document.paths['/api/v1/auth/login'].post
+    }, /missing operation "login"/)
+    expectInvalid((document) => {
       const pathItem = document.paths['/api/v1/health']
       pathItem.post = pathItem.get
       delete pathItem.get
     }, /operation "getHealth" must be GET \/api\/v1\/health/)
+    expectInvalid((document) => {
+      const pathItem = document.paths['/api/v1/users/{user_id}']
+      pathItem.put = pathItem.patch
+      delete pathItem.patch
+    }, /operation "updateUser" must be PATCH \/api\/v1\/users\/\{user_id\}/)
     expectInvalid((document) => {
       document.paths['/api/v1/healthz'] = document.paths['/api/v1/health']
       delete document.paths['/api/v1/health']
