@@ -796,7 +796,8 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         "evaluation_resolver_rejected",
     );
 
-    // Selecting a split with no exchange rows is rejected explicitly.
+    // Selecting a split whose exchange rows are populated but whose prepared
+    // submissions belong to other splits is rejected by split isolation.
     expect_error(
         &fixture.prepared,
         &fixture.output,
@@ -804,7 +805,7 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         &mut resolver,
         Split::Test,
         None,
-        "evaluation_split_empty",
+        "evaluation_off_split_submission",
     );
 
     // Recall references must match the verified snapshot/scope and label.
@@ -2021,6 +2022,9 @@ fn real_evaluator_fails_closed_on_scope_and_split_mismatch() {
         "evaluation_off_split_submission",
     );
     let mut resolver = build_resolver(&synthetic, &bundle);
+    // The sealed full bundle carries a real calibration row, but the prepared
+    // population's submissions are assigned to Train and Test, so selecting
+    // Calibration rejects those off-split prepared submissions.
     expect_real_error(
         &prepared,
         &manifest,
@@ -2028,6 +2032,6 @@ fn real_evaluator_fails_closed_on_scope_and_split_mismatch() {
         &mut resolver,
         Split::Calibration,
         None,
-        "evaluation_split_empty",
+        "evaluation_off_split_submission",
     );
 }

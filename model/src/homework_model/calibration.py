@@ -35,6 +35,7 @@ __all__ = [
     "ReliabilityBin",
     "SupportRecord",
     "fit_calibrator",
+    "load_calibration_report",
 ]
 
 _SCHEMA = "homework-model.calibration-artifact/2"
@@ -189,6 +190,112 @@ class CalibrationReport:
     excluded: Mapping[str, int]
     supported_strata: tuple[str, ...]
     unsupported_strata: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": "homework-model.calibration-quality-report/1",
+            "artifact_id": self.artifact_id,
+            "artifact_sha256": self.artifact_sha256,
+            "target": self.target,
+            "reference_population": self.reference_population,
+            "base_rate": self.base_rate,
+            "n_fit_examples": self.n_fit_examples,
+            "n_check_examples": self.n_check_examples,
+            "n_positive": self.n_positive,
+            "n_negative": self.n_negative,
+            "support": {key: record.to_dict() for key, record in sorted(self.support.items())},
+            "stratum_names": list(self.stratum_names),
+            "applicability_domain": {key: [low, high] for key, (low, high) in sorted(self.applicability_domain.items())},
+            "min_positives": self.min_positives,
+            "min_negatives": self.min_negatives,
+            "min_groups": self.min_groups,
+            "quality": self.quality.to_dict(),
+            "stratum_quality": {key: value.to_dict() for key, value in sorted(self.stratum_quality.items())},
+            "excluded": dict(self.excluded),
+            "supported_strata": list(self.supported_strata),
+            "unsupported_strata": list(self.unsupported_strata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CalibrationReport:
+        if not isinstance(data, Mapping) or data.get("schema") != "homework-model.calibration-quality-report/1":
+            raise ArtifactError("unsupported calibration quality report schema", code="invalid_calibration_report")
+        try:
+            def _quality(raw: Mapping[str, Any]) -> CalibrationQuality:
+                bins = tuple(
+                    ReliabilityBin(
+                        lower=float(item["lower"]),
+                        upper=float(item["upper"]),
+                        count=int(item["count"]),
+                        mean_predicted=float(item["mean_predicted"]) if item.get("mean_predicted") is not None else None,
+                        observed_rate=float(item["observed_rate"]) if item.get("observed_rate") is not None else None,
+                    )
+                    for item in raw.get("reliability_bins", [])
+                )
+                return CalibrationQuality(
+                    status=str(raw["status"]),
+                    n_held_out=int(raw["n_held_out"]),
+                    brier=float(raw["brier"]) if raw.get("brier") is not None else None,
+                    log_loss=float(raw["log_loss"]) if raw.get("log_loss") is not None else None,
+                    ece=float(raw["ece"]) if raw.get("ece") is not None else None,
+                    interval_coverage=float(raw["interval_coverage"]) if raw.get("interval_coverage") is not None else None,
+                    reliability_bins=bins,
+                    base_rate_predictor_brier=float(raw["base_rate_predictor_brier"]) if raw.get("base_rate_predictor_brier") is not None else None,
+                    base_rate_predictor_log_loss=float(raw["base_rate_predictor_log_loss"]) if raw.get("base_rate_predictor_log_loss") is not None else None,
+                )
+            return cls(
+                artifact_id=str(data["artifact_id"]),
+                artifact_sha256=str(data["artifact_sha256"]),
+                target=str(data["target"]),
+                reference_population=str(data["reference_population"]),
+                base_rate=float(data["base_rate"]),
+                n_fit_examples=int(data["n_fit_examples"]),
+                n_check_examples=int(data["n_check_examples"]),
+                n_positive=int(data["n_positive"]),
+                n_negative=int(data["n_negative"]),
+                support={str(key): SupportRecord.from_dict(value) for key, value in data.get("support", {}).items()},
+                stratum_names=tuple(str(item) for item in data.get("stratum_names", [])),
+                applicability_domain={
+                    str(key): (float(value[0]), float(value[1]))
+                    for key, value in data.get("applicability_domain", {}).items()
+                },
+                min_positives=int(data["min_positives"]),
+                min_negatives=int(data["min_negatives"]),
+                min_groups=int(data["min_groups"]),
+                quality=_quality(data["quality"]),
+                stratum_quality={str(key): _quality(value) for key, value in data.get("stratum_quality", {}).items()},
+                excluded={str(key): int(value) for key, value in data.get("excluded", {}).items()},
+                supported_strata=tuple(str(item) for item in data.get("supported_strata", [])),
+                unsupported_strata=tuple(str(item) for item in data.get("unsupported_strata", [])),
+            )
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            raise ArtifactError("calibration quality report has invalid field values", code="invalid_calibration_report") from exc
+
+
+def load_calibration_report(
+    path: str | Path,
+    *,
+    expected_sha256: str,
+    artifact_id: str,
+    artifact_sha256: str,
+) -> CalibrationReport:
+    """Load a separately hash-verified quality report bound to a loaded artifact."""
+    report_path = Path(path)
+    try:
+        raw = report_path.read_bytes()
+    except OSError as exc:
+        raise ArtifactError("calibration quality report is not readable", code="missing_calibration_report") from exc
+    digest = sha256_hex(raw)
+    if _validate_sha256(expected_sha256) != digest:
+        raise ArtifactError("calibration quality report hash does not match trusted value", code="artifact_hash_mismatch")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ArtifactError("calibration quality report is not valid JSON", code="invalid_calibration_report") from exc
+    report = CalibrationReport.from_dict(data)
+    if report.artifact_id != artifact_id or report.artifact_sha256 != artifact_sha256:
+        raise ArtifactError("calibration quality report is bound to a different artifact", code="calibration_report_mismatch")
+    return report
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,6 +573,15 @@ class Calibrator:
     @property
     def report(self) -> CalibrationReport | None:
         return self._report
+
+    def with_report(self, report: CalibrationReport) -> Calibrator:
+        """Attach a separately verified quality report bound to this artifact."""
+        if report.artifact_id != self.artifact_id or report.artifact_sha256 != self.artifact_sha256:
+            raise ArtifactError(
+                "calibration quality report is bound to a different artifact",
+                code="calibration_report_mismatch",
+            )
+        return Calibrator(self._artifact, self._sha256, report=report)
 
     @classmethod
     def from_artifact(

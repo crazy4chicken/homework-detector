@@ -444,6 +444,8 @@ pub fn build_bundle(
 /// Off-train rows in this development fixture are marked non-synthetic in
 /// companion metadata so the sealed bundle validates; this exists only to
 /// construct split-isolation rejection cases over committed fixture bytes.
+/// Omitted splits are populated with unused committed fixture examples so the
+/// sealed full package carries non-empty train, calibration, and test splits.
 pub fn build_bundle_with_splits(
     fixture: &SyntheticFixture,
     rows: &[(&str, Split)],
@@ -453,18 +455,36 @@ pub fn build_bundle_with_splits(
         !rows.is_empty(),
         "bundle fixture requires at least one example"
     );
-    assert!(
-        rows.iter().all(|(_, split)| *split != Split::Calibration),
-        "calibration rows require calibration partition proof support"
-    );
-    let example_ids: Vec<&str> = rows.iter().map(|(id, _)| *id).collect();
-    let selected = fixture.selected(&example_ids);
-    let split_by_id: BTreeMap<&str, Split> = rows.iter().copied().collect();
+    let mut split_by_id: BTreeMap<String, Split> = rows
+        .iter()
+        .map(|(id, split)| ((*id).to_owned(), *split))
+        .collect();
     assert_eq!(
         split_by_id.len(),
-        selected.len(),
-        "split selection must be unique and complete"
+        rows.len(),
+        "split selection must be unique"
     );
+    for example_id in split_by_id.keys() {
+        assert!(
+            fixture.examples.contains_key(example_id.as_str()),
+            "unknown synthetic fixture example `{example_id}`"
+        );
+    }
+    for missing_split in [Split::Train, Split::Calibration, Split::Test] {
+        if split_by_id.values().any(|split| *split == missing_split) {
+            continue;
+        }
+        let filler = fixture
+            .examples
+            .keys()
+            .find(|example_id| !split_by_id.contains_key(example_id.as_str()))
+            .unwrap_or_else(|| {
+                panic!("fixture has no unused example to populate the {missing_split:?} split")
+            });
+        split_by_id.insert(filler.clone(), missing_split);
+    }
+    let example_ids: Vec<&str> = split_by_id.keys().map(String::as_str).collect();
+    let selected = fixture.selected(&example_ids);
     let reversed_set: BTreeSet<&str> = reversed.iter().copied().collect();
     let mut exchange_rows = Vec::with_capacity(selected.len());
     let mut metadata = BTreeMap::new();
@@ -615,6 +635,42 @@ pub fn build_bundle_with_splits(
         })
         .collect();
 
+    let calibration_components: Vec<String> = component_ids_by_split
+        .get(&Split::Calibration)
+        .expect("all splits initialized")
+        .iter()
+        .cloned()
+        .collect();
+    let fit_component_count = (calibration_components.len() + 1) / 2;
+    let calibration_fit_component_ids = calibration_components[..fit_component_count].to_vec();
+    let calibration_check_component_ids = calibration_components[fit_component_count..].to_vec();
+    let calibration_fit_group_count = calibration_fit_component_ids.len() as u64;
+    let calibration_check_group_count = calibration_check_component_ids.len() as u64;
+    let fit_components: BTreeSet<&str> = calibration_fit_component_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut calibration_partition = BTreeMap::new();
+    let mut calibration_fit_example_count = 0u64;
+    let mut calibration_check_example_count = 0u64;
+    for row in &exchange_rows {
+        if row.split != Split::Calibration {
+            continue;
+        }
+        let component_id = metadata
+            .get(&row.example_id)
+            .expect("calibration row carries companion metadata")
+            .component_id
+            .as_str();
+        if fit_components.contains(component_id) {
+            calibration_partition.insert(row.example_id.clone(), CalibrationPart::Fit);
+            calibration_fit_example_count += 1;
+        } else {
+            calibration_partition.insert(row.example_id.clone(), CalibrationPart::Check);
+            calibration_check_example_count += 1;
+        }
+    }
+
     let split_proof = SplitProof {
         policy_version: SPLIT_POLICY_VERSION.to_owned(),
         seed: SPLIT_SEED.to_owned(),
@@ -628,12 +684,12 @@ pub fn build_bundle_with_splits(
         group_count_deviations: deviations,
         forced_constraints: ForcedConstraints::default(),
         hard_negative_class_counts: hard_negative_counts,
-        calibration_fit_component_ids: Vec::new(),
-        calibration_check_component_ids: Vec::new(),
-        calibration_fit_group_count: 0,
-        calibration_check_group_count: 0,
-        calibration_fit_example_count: 0,
-        calibration_check_example_count: 0,
+        calibration_fit_component_ids,
+        calibration_check_component_ids,
+        calibration_fit_group_count,
+        calibration_check_group_count,
+        calibration_fit_example_count,
+        calibration_check_example_count,
         blocked_or_unsupported_strata: unsupported_tags.into_iter().collect(),
         zero_crossing_verified: true,
         near_duplicate_edges_crossing_splits: 0,
@@ -667,7 +723,7 @@ pub fn build_bundle_with_splits(
         metadata,
         adjudications,
         strata,
-        calibration_partition: BTreeMap::<String, CalibrationPart>::new(),
+        calibration_partition,
         split_proof,
         content_manifest: ContentManifest { entries },
         package_projection: None,

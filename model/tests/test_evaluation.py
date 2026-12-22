@@ -922,24 +922,34 @@ class AmendedContractTests(unittest.TestCase):
         self.assertEqual(default.confidence_level, 0.95)
 
     def test_frozen_threshold_controls_recall_and_precision_at_target(self) -> None:
+        from test_calibration import large_calibration_data
+        from homework_model import fit_calibrator
+
+        calibration_examples, calibration_scores, parts, strata, components = large_calibration_data()
+        calibrator, _ = fit_calibrator(
+            calibration_examples,
+            calibration_scores,
+            strata=strata,
+            calibration_parts=parts,
+            component_ids=components,
+        )
         threshold = FrozenThreshold(
             raw_score_threshold=0.75,
             target_precision=0.5,
-            calibration_artifact_id="calibrator@1",
-            calibration_artifact_sha256="a" * 64,
-            provenance={"split": "held_out_calibration_check"},
+            calibration_artifact_id=calibrator.artifact_id,
+            calibration_artifact_sha256=calibrator.artifact_sha256,
         )
         context = EvaluationContext(
             raw_scores=SCORES,
             strata=STRATA,
             frozen_threshold=threshold,
         )
-        report = ModelEvaluator(context=context, config=config()).evaluate(
+        report = ModelEvaluator(calibrator=calibrator, context=context, config=config()).evaluate(
             build_examples(), build_metadata()
         )
         self.assertEqual(report.precision_target["status"], "met")
         self.assertEqual(report.precision_target["raw_score_threshold"], 0.75)
-        self.assertEqual(report.precision_target["calibration_artifact_id"], "calibrator@1")
+        self.assertEqual(report.precision_target["calibration_artifact_id"], calibrator.artifact_id)
         self.assertAlmostEqual(report.metrics["recall_at_target_precision"].value, 0.5)
         self.assertAlmostEqual(report.metrics["precision_at_target_precision"].value, 0.5)
 
@@ -949,15 +959,21 @@ class AmendedContractTests(unittest.TestCase):
             frozen_threshold=FrozenThreshold(
                 raw_score_threshold=0.75,
                 target_precision=0.9,
-                calibration_artifact_id="calibrator@1",
-                calibration_artifact_sha256="a" * 64,
+                calibration_artifact_id=calibrator.artifact_id,
+                calibration_artifact_sha256=calibrator.artifact_sha256,
             ),
         )
-        unmet = ModelEvaluator(context=unmet_context, config=config()).evaluate(
+        unmet = ModelEvaluator(calibrator=calibrator, context=unmet_context, config=config()).evaluate(
             build_examples(), build_metadata()
         )
         self.assertEqual(unmet.precision_target["status"], "target_unmet")
         self.assertAlmostEqual(unmet.metrics["precision_at_target_precision"].value, 0.5)
+
+        unverified = ModelEvaluator(context=context, config=config()).evaluate(
+            build_examples(), build_metadata()
+        )
+        self.assertEqual(unverified.precision_target["status"], "unavailable")
+        self.assertIsNone(unverified.metrics.get("recall_at_target_precision"))
 
     def test_precision_target_unavailable_on_calibration_uses_fallback(self) -> None:
         examples = build_examples()
