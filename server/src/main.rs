@@ -121,3 +121,109 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<ParseOutcome, String> {
+        parse_args(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    fn run_cli(args: &[&str]) -> Cli {
+        match parse(args) {
+            Ok(ParseOutcome::Run(cli)) => cli,
+            Ok(ParseOutcome::Help) => panic!("expected Run for {args:?}, got Help"),
+            Err(message) => panic!("expected Run for {args:?}, got error: {message}"),
+        }
+    }
+
+    fn error(args: &[&str]) -> String {
+        parse(args)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {args:?}"))
+    }
+
+    #[test]
+    fn accepts_ipv4_and_ipv6_loopback_bind_addresses() {
+        let v4 = run_cli(&["--bind", "127.0.0.1:8080"]);
+        assert_eq!(v4.bind, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(v4.web_dir, None);
+
+        let v6 = run_cli(&["--bind", "[::1]:8080"]);
+        assert_eq!(v6.bind, "[::1]:8080".parse().unwrap());
+        assert_eq!(v6.web_dir, None);
+    }
+
+    #[test]
+    fn accepts_optional_web_dir_inline_and_separate_forms() {
+        let separate = run_cli(&["--web-dir", "web/dist", "--bind", "127.0.0.1:0"]);
+        assert_eq!(separate.bind, "127.0.0.1:0".parse().unwrap());
+        assert_eq!(separate.web_dir, Some(PathBuf::from("web/dist")));
+
+        let inline = run_cli(&["--bind=127.0.0.1:9000", "--web-dir=web/dist"]);
+        assert_eq!(inline.bind, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(inline.web_dir, Some(PathBuf::from("web/dist")));
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_bind_values() {
+        assert!(error(&[]).contains("缺少必填参数 --bind"));
+        assert!(error(&["--bind"]).contains("--bind 需要提供"));
+        assert!(error(&["--bind", "not-an-address"]).contains("无效的 --bind 地址"));
+        assert!(error(&["--bind", "localhost:8080"]).contains("无效的 --bind 地址"));
+        assert!(error(&["--bind", "127.0.0.1"]).contains("无效的 --bind 地址"));
+        assert!(error(&["--bind="]).contains("无效的 --bind 地址"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_bind_addresses() {
+        for address in [
+            "0.0.0.0:8080",
+            "192.168.1.20:8080",
+            "[::]:8080",
+            "[2001:db8::1]:8080",
+        ] {
+            let message = error(&["--bind", address]);
+            assert!(
+                message.contains("拒绝非回环"),
+                "address={address}, message={message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_and_unknown_arguments() {
+        assert!(
+            error(&["--bind", "127.0.0.1:0", "--bind", "127.0.0.1:1"])
+                .contains("--bind 只能指定一次")
+        );
+        assert!(
+            error(&["--bind", "127.0.0.1:0", "--web-dir", "a", "--web-dir", "b"])
+                .contains("--web-dir 只能指定一次")
+        );
+        assert!(
+            error(&["--bind", "127.0.0.1:0", "--web-dir"]).contains("--web-dir 需要提供")
+        );
+        assert!(
+            error(&["--bind", "127.0.0.1:0", "--web-dir="]).contains("--web-dir 路径不能为空")
+        );
+        assert!(
+            error(&["--bind", "127.0.0.1:0", "--web-dir", ""]).contains("--web-dir 路径不能为空")
+        );
+        assert!(
+            error(&["--bind", "127.0.0.1:0", "--db-key-file", "key"]).contains("未知参数")
+        );
+        assert!(error(&["--bind", "127.0.0.1:0", "--unknown"]).contains("未知参数"));
+    }
+
+    #[test]
+    fn recognizes_help_before_requiring_bind() {
+        assert!(matches!(parse(&["--help"]), Ok(ParseOutcome::Help)));
+        assert!(matches!(parse(&["-h"]), Ok(ParseOutcome::Help)));
+        assert!(matches!(
+            parse(&["--bind", "127.0.0.1:0", "--help"]),
+            Ok(ParseOutcome::Help)
+        ));
+    }
+}
