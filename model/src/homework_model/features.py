@@ -14,8 +14,8 @@ import statistics
 import unicodedata
 from collections.abc import Sequence
 
-from .boundary import Chunk, MediaType
-from .encoders import HashingEncoder, cosine_similarity
+from .boundary import Chunk, Encoder, MediaType
+from .encoders import cosine_similarity
 from .errors import FeatureError, ValidationError
 
 __all__ = [
@@ -143,7 +143,7 @@ def _robust_anomaly(value: float, reference: Sequence[float] | None) -> float | 
 
 
 def extract_pair_features(
-    encoder: HashingEncoder,
+    encoder: Encoder,
     left_text: str,
     right_text: str,
     *,
@@ -197,7 +197,7 @@ def extract_pair_features(
 
 
 def extract_pair_features_for_submissions(
-    encoder: HashingEncoder,
+    encoder: Encoder,
     left_submission_id: str,
     left_text: str,
     right_submission_id: str,

@@ -72,6 +72,7 @@ from .evaluation import (
 )
 from .features import FEATURE_NAMES, extract_pair_features
 from .pilot_package import PilotPackageResolver
+from .pretrained import PRETRAINED_ENCODER_SCHEMA, PretrainedEncoder, load_pretrained_encoder
 from .scoring import LinearScorer, ScoringArtifact
 from .selection import compare_candidates
 from .smoke import chunk_scalars, run_encoder_smoke
@@ -124,6 +125,8 @@ __all__ = [
     "ModelEvaluator",
     "PackageError",
     "PilotPackageResolver",
+    "PRETRAINED_ENCODER_SCHEMA",
+    "PretrainedEncoder",
     "PlattParameters",
     "REQUIRED_ABLATION_FAMILIES",
     "ReliabilityBin",
@@ -148,6 +151,7 @@ __all__ = [
     "fit_calibrator",
     "load_calibration_report",
     "load_encoder",
+    "load_pretrained_encoder",
     "load_verified_calibration",
     "simple_encoder",
     "verify_frozen_package",

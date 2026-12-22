@@ -971,7 +971,13 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser.add_argument("--artifacts", default=None)
     smoke_parser = subparsers.add_parser("smoke", help="run structural encoder smoke on a pilot package")
     smoke_parser.add_argument("--package", required=True)
-    smoke_parser.add_argument("--artifacts", default=None)
+    smoke_encoder_group = smoke_parser.add_mutually_exclusive_group()
+    smoke_encoder_group.add_argument("--artifacts", default=None)
+    smoke_encoder_group.add_argument(
+        "--pretrained-encoder",
+        default=None,
+        help="local offline pretrained snapshot directory (for example Qwen3-Embedding-0.6B)",
+    )
     train_package_parser = subparsers.add_parser(
         "train-development-package",
         help="train and calibrate from a locked development_subset package without test access",
@@ -1023,7 +1029,9 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             resolver = PilotPackageResolver(args.package)
-            result = run_encoder_smoke(resolver, artifact_dir=args.artifacts)
+            result = run_encoder_smoke(
+                resolver, artifact_dir=args.artifacts, pretrained_encoder=args.pretrained_encoder
+            )
         except (OSError, json.JSONDecodeError, ModelError) as exc:
             code = exc.code if isinstance(exc, ModelError) else "invalid_smoke_input"
             message = exc.message if isinstance(exc, ModelError) else "smoke input could not be read"
