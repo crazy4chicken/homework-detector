@@ -25,7 +25,12 @@ from .dataset import (
 )
 from .errors import EvaluationError, FeatureError
 from .exclusions import EXCLUSION_REASONS, empty_exclusion_counts
-from .scoring import LinearScorer
+from .scoring import (
+    LinearScorer,
+    V1_FEATURE_NAMES,
+    V1_FEATURE_SCHEMA_VERSION,
+    V1_MISSINGNESS_RULE,
+)
 
 __all__ = [
     "ABLATION_FAMILIES",
@@ -44,6 +49,11 @@ __all__ = [
 
 ReportT = TypeVar("ReportT", covariant=True)
 EVALUATOR_VERSION = "1.1.0"
+_REQUIRED_NON_ANOMALY_SIGNALS = frozenset(
+    {"bilateral_min_coverage", "max_char5_jaccard", "max_cosine"}
+)
+_ANOMALY_SIGNALS = frozenset(V1_FEATURE_NAMES) - _REQUIRED_NON_ANOMALY_SIGNALS
+_MISSING_SIGNAL_REASON = "required_signal_unavailable"
 
 LABEL_DEFINITIONS: Mapping[str, str] = {
     Label.COPYING_POSITIVE.value: "adjudicated copying positive (ranking target class 1)",
@@ -245,6 +255,7 @@ class EvaluationReport:
     provenance: Mapping[str, str]
     exclusions: Mapping[str, int]
     precision_target: Mapping[str, Any]
+    not_evaluated_reasons: Mapping[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return to_jsonable(self)
@@ -570,12 +581,14 @@ def _coverage_section(
     examples: Sequence[DatasetExample],
     eligible_examples: Sequence[DatasetExample],
     evaluated_count: int,
+    *,
+    not_evaluated_reasons: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     ledger = {str(key): int(value) for key, value in context.coverage_ledger.items()}
     section: dict[str, Any] = {"mode": context.mode, "ledger": ledger}
     if context.mode not in ("exhaustive", "candidate", "unknown"):
         raise EvaluationError("mode must be exhaustive, candidate, or unknown", code="invalid_evaluation_mode")
-    section["scoring_coverage"] = {
+    scoring_coverage = {
         "eligible_examples": len(eligible_examples),
         "evaluated_examples": evaluated_count,
         "excluded_examples": len(eligible_examples) - evaluated_count,
@@ -585,6 +598,12 @@ def _coverage_section(
             else ("insufficient_data" if not eligible_examples else "incomplete_coverage")
         ),
     }
+    if not_evaluated_reasons:
+        by_reason: dict[str, int] = {}
+        for reason in not_evaluated_reasons.values():
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+        scoring_coverage["not_evaluated_by_reason"] = dict(sorted(by_reason.items()))
+    section["scoring_coverage"] = scoring_coverage
     all_ids = {example.example_id for example in examples}
     eligible_ids = {example.example_id for example in eligible_examples}
 
@@ -1115,10 +1134,10 @@ class ModelEvaluator:
     def config(self) -> EvaluationConfig:
         return self._config
 
-    def _scores(self, examples: Sequence[DatasetExample]) -> tuple[dict[str, float], set[str]]:
+    def _scores(self, examples: Sequence[DatasetExample]) -> tuple[dict[str, float], dict[str, str]]:
         context = self._context
         scores: dict[str, float] = {}
-        not_evaluated: set[str] = set()
+        not_evaluated: dict[str, str] = {}
         for example in examples:
             if example.label == Label.UNCERTAIN:
                 continue
@@ -1131,15 +1150,87 @@ class ModelEvaluator:
         if missing:
             if self._scorer is None or self._feature_provider is None:
                 raise EvaluationError("scores missing and no scorer/feature provider supplied", code="missing_scores")
+            self._require_v1_scoring_scorer()
             for example in missing:
                 try:
                     features = self._feature_provider(example)
+                except FeatureError as exc:
+                    if exc.code != _MISSING_SIGNAL_REASON:
+                        raise
+                    not_evaluated[example.example_id] = _MISSING_SIGNAL_REASON
+                    continue
+                try:
                     scores[example.example_id] = self._scorer.score(features)
                 except FeatureError as exc:
-                    if exc.code != "required_signal_unavailable":
+                    if not ModelEvaluator._only_required_non_anomaly_signal_unavailable(
+                        features, exc
+                    ):
                         raise
-                    not_evaluated.add(example.example_id)
+                    not_evaluated[example.example_id] = _MISSING_SIGNAL_REASON
         return scores, not_evaluated
+
+    @staticmethod
+    def _only_required_non_anomaly_signal_unavailable(
+        features: object, error: FeatureError
+    ) -> bool:
+        """Classify only absent/non-finite required non-anomaly signals.
+
+        A missing or non-finite anomaly/missingness pair is a malformed
+        feature record, not signal unavailability: unavailability of the
+        robust cohort anomaly must be represented by the feature provider as
+        anomaly 0 with missingness_flag 1 before scoring.
+        """
+        if error.code not in ("missing_feature", "non_finite_feature"):
+            return False
+        if not isinstance(features, Mapping):
+            return False
+        if not features:
+            # An empty feature map means the provider produced none of the
+            # required signals at all; that is signal unavailability.
+            return error.code == "missing_feature"
+        if any(
+            not isinstance(name, str) or name not in V1_FEATURE_NAMES for name in features
+        ):
+            return False
+        missing_required = False
+        for name in _REQUIRED_NON_ANOMALY_SIGNALS:
+            if name not in features:
+                missing_required = True
+                continue
+            value = features[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+            if not math.isfinite(float(value)):
+                missing_required = True
+        if not missing_required:
+            return False
+        for name in _ANOMALY_SIGNALS:
+            if name not in features:
+                return False
+            value = features[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+            if not math.isfinite(float(value)):
+                return False
+        return True
+
+    def _require_v1_scoring_scorer(self) -> None:
+        artifact = getattr(self._scorer, "artifact", None)
+        if artifact is None:
+            raise EvaluationError(
+                "frozen scorer must declare the v1 feature contract before scoring",
+                code="scorer_not_v1_compatible",
+            )
+        compatible = (
+            getattr(artifact, "feature_schema_version", None) == V1_FEATURE_SCHEMA_VERSION
+            and getattr(artifact, "missingness_rule", None) == V1_MISSINGNESS_RULE
+            and getattr(self._scorer, "is_v1_compatible", False) is True
+        )
+        if not compatible:
+            raise EvaluationError(
+                "frozen scorer does not declare the complete v1 feature contract",
+                code="scorer_not_v1_compatible",
+            )
 
     def _calibration_section(self, examples: Sequence[DatasetExample], scores: Mapping[str, float]) -> dict[str, Any]:
         calibrator = self._calibrator
@@ -1268,12 +1359,14 @@ class ModelEvaluator:
             eligible_examples.append(example)
         coverage_examples = tuple(eligible_examples)
         explicit_not_evaluated = self._context.not_evaluated_ids
+        not_evaluated_reasons: dict[str, str] = {}
         if explicit_not_evaluated:
             remaining: list[DatasetExample] = []
             skipped = 0
             for example in eligible_examples:
                 if example.example_id in explicit_not_evaluated:
                     skipped += 1
+                    not_evaluated_reasons[example.example_id] = "declared_not_evaluated"
                 else:
                     remaining.append(example)
             exclusions["not_evaluated"] += skipped
@@ -1285,6 +1378,7 @@ class ModelEvaluator:
                 if example.example_id not in auto_not_evaluated
             ]
             exclusions["not_evaluated"] += len(auto_not_evaluated)
+            not_evaluated_reasons.update(auto_not_evaluated)
         rows = _rows_for(
             eligible_examples,
             scores,
@@ -1569,7 +1663,11 @@ class ModelEvaluator:
             ),
             groups=_group_section(rows, threshold, config.min_group_size),
             coverage=_coverage_section(
-                self._context, examples, coverage_examples, len(rows)
+                self._context,
+                examples,
+                coverage_examples,
+                len(rows),
+                not_evaluated_reasons=not_evaluated_reasons,
             ),
             synthetic_accounting=synthetic_accounting,
             ablations=ablations,
@@ -1577,5 +1675,6 @@ class ModelEvaluator:
             compute_cost=compute_cost,
             provenance=provenance,
             exclusions=exclusions,
+            not_evaluated_reasons=dict(sorted(not_evaluated_reasons.items())),
             precision_target=precision_target,
         )

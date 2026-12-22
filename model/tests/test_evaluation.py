@@ -16,6 +16,7 @@ from homework_model import (
     EvaluationContext,
     EvaluationError,
     EvidenceSpan,
+    FeatureError,
     FileContentReference,
     FrozenThreshold,
     PairJoin,
@@ -26,7 +27,16 @@ from homework_model import (
     Split,
     fit_calibrator,
 )
-from homework_model.debug import default_artifact_dir
+from homework_model._canonical import canonical_json, sha256_hex
+from homework_model.debug import _encoder_artifact, default_artifact_dir
+from homework_model.encoders import HashingEncoder
+from homework_model.features import extract_pair_features_for_submissions
+from homework_model.scoring import (
+    ScoringArtifact,
+    V1_FEATURE_NAMES,
+    V1_FEATURE_SCHEMA_VERSION,
+    V1_MISSINGNESS_RULE,
+)
 
 
 def build_examples() -> list[DatasetExample]:
@@ -1302,6 +1312,247 @@ class ProtocolAndIntegrityTests(unittest.TestCase):
         self.assertEqual(scorer.artifact_sha256, before)
         self.assertEqual(report.provenance["scorer_artifact_sha256"], before)
         self.assertEqual(report.provenance["evaluator_version"], "1.1.0")
+
+
+class FeatureProviderScoringTests(unittest.TestCase):
+    """v1 scorer + content-derived provider path in the frozen evaluator."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        encoder_artifact = _encoder_artifact()
+        cls.encoder = HashingEncoder(
+            encoder_artifact, sha256_hex(canonical_json(encoder_artifact.to_dict()))
+        )
+        cls.scorer = LinearScorer.from_artifact(
+            ScoringArtifact(
+                artifact_id="test-v1-scorer@1",
+                version="1",
+                features=V1_FEATURE_NAMES,
+                weights=(0.1, 0.1, 0.1, 0.0, 0.2),
+                bias=-0.5,
+                feature_schema_version=V1_FEATURE_SCHEMA_VERSION,
+                missingness_rule=V1_MISSINGNESS_RULE,
+            )
+        )
+        cls.texts = {
+            "a": "Alpha beta gamma delta epsilon",
+            "b": "Alpha beta gamma delta epsilon",
+            "c": "unrelated content only here",
+            "d": "   \n\t ",
+            "e": "another entirely different passage",
+        }
+
+    def _examples_and_metadata(self):
+        rows = [
+            ("p-good", "a", "b", Label.COPYING_POSITIVE, Split.TEST, "g1"),
+            ("n-good", "a", "e", Label.UNRELATED_NEGATIVE, Split.TEST, "g2"),
+            ("nan", "a", "c", Label.UNRELATED_NEGATIVE, Split.TEST, "g2"),
+            ("missing", "a", "c", Label.UNRELATED_NEGATIVE, Split.TEST, "g2"),
+            ("blank", "a", "d", Label.COPYING_POSITIVE, Split.TEST, "g3"),
+            ("declared", "a", "b", Label.COPYING_POSITIVE, Split.TEST, "g4"),
+        ]
+        examples = [
+            DatasetExample(eid, left, right, label, split, group)
+            for eid, left, right, label, split, group in rows
+        ]
+        metadata = {
+            eid: CompanionMetadata(None, False, f"adj-{eid}", f"component-{eid}")
+            for eid, *_ in rows
+        }
+        return examples, metadata
+
+    def _provider(self, *, called: list[str] | None = None):
+        def provider(example: DatasetExample) -> dict[str, float]:
+            if called is not None:
+                called.append(example.example_id)
+            if example.example_id == "blank":
+                return extract_pair_features_for_submissions(
+                    self.encoder, example.left_id, "", example.right_id, ""
+                )
+            features = extract_pair_features_for_submissions(
+                self.encoder,
+                example.left_id,
+                self.texts[example.left_id],
+                example.right_id,
+                self.texts[example.right_id],
+            )
+            if example.example_id == "nan":
+                features["max_cosine"] = float("nan")
+            elif example.example_id == "missing":
+                del features["max_cosine"]
+            return features
+
+        return provider
+
+    def test_legacy_or_declaration_free_scorer_is_rejected_before_provider_runs(self) -> None:
+        called: list[str] = []
+        legacy = LinearScorer.load(default_artifact_dir() / "scorer.json")
+        examples, metadata = self._examples_and_metadata()
+        with self.assertRaises(EvaluationError) as context:
+            ModelEvaluator(
+                scorer=legacy,
+                feature_provider=self._provider(called=called),
+                config=EvaluationConfig(bootstrap_resamples=0),
+            ).evaluate([examples[0]], {examples[0].example_id: metadata[examples[0].example_id]})
+        self.assertEqual(context.exception.code, "scorer_not_v1_compatible")
+        self.assertEqual(called, [])
+        # Frozen raw scores remain the explicit score path and are not rescored.
+        report = ModelEvaluator(
+            scorer=legacy,
+            context=EvaluationContext(raw_scores={"p-good": 0.9, "n-good": 0.1}),
+            config=EvaluationConfig(bootstrap_resamples=0),
+        ).evaluate([examples[0], examples[1]], {key: metadata[key] for key in ("p-good", "n-good")})
+        self.assertEqual(report.exclusions["not_evaluated"], 0)
+        self.assertEqual(report.dataset["n_usable"], 2)
+
+    def test_v1_provider_scores_complete_rows_and_types_missing_signals(self) -> None:
+        examples, metadata = self._examples_and_metadata()
+        called: list[str] = []
+        report = ModelEvaluator(
+            scorer=self.scorer,
+            feature_provider=self._provider(called=called),
+            context=EvaluationContext(not_evaluated_ids=frozenset({"declared"})),
+            config=EvaluationConfig(bootstrap_resamples=10),
+            provenance={"encoder_artifact_id": self.encoder.artifact_id},
+        ).evaluate(examples, metadata)
+        self.assertEqual(called, ["p-good", "n-good", "nan", "missing", "blank"])
+        self.assertEqual(
+            report.not_evaluated_reasons,
+            {
+                "blank": "required_signal_unavailable",
+                "declared": "declared_not_evaluated",
+                "missing": "required_signal_unavailable",
+                "nan": "required_signal_unavailable",
+            },
+        )
+        self.assertEqual(report.exclusions["not_evaluated"], 4)
+        self.assertEqual(report.dataset["n_usable"], 2)
+        self.assertEqual(report.metrics["average_precision"].n, 2)
+        self.assertAlmostEqual(report.metrics["average_precision"].value, 1.0)
+        scoring = report.coverage["scoring_coverage"]
+        self.assertEqual(scoring["eligible_examples"], 6)
+        self.assertEqual(scoring["evaluated_examples"], 2)
+        self.assertEqual(scoring["excluded_examples"], 4)
+        self.assertEqual(
+            scoring["not_evaluated_by_reason"],
+            {
+                "declared_not_evaluated": 1,
+                "required_signal_unavailable": 3,
+            },
+        )
+        self.assertEqual(report.provenance["scorer_artifact_id"], "test-v1-scorer@1")
+        self.assertEqual(report.provenance["scorer_artifact_sha256"], self.scorer.artifact_sha256)
+        self.assertEqual(report.provenance["encoder_artifact_id"], self.encoder.artifact_id)
+        serialized = report.to_dict()
+        self.assertEqual(serialized["not_evaluated_reasons"], dict(report.not_evaluated_reasons))
+        self.assertEqual(
+            serialized["coverage"]["scoring_coverage"]["not_evaluated_by_reason"],
+            scoring["not_evaluated_by_reason"],
+        )
+        # A complete record with anomaly unavailable is scored as 0 + flag=1 by
+        # a v1 scorer, not silently dropped or treated as low risk.
+        flag_features = self._provider()(examples[0])
+        self.assertEqual(flag_features["missingness_flag"], 1.0)
+        self.assertEqual(flag_features["robust_cohort_anomaly"], 0.0)
+        self.assertIsInstance(self.scorer.score(flag_features), float)
+
+    def test_unknown_feature_and_wrong_scorer_contract_remain_typed_errors(self) -> None:
+        examples, metadata = self._examples_and_metadata()
+        first = examples[:1]
+        base = {name: 0.5 for name in V1_FEATURE_NAMES}
+        malformed_cases = [
+            ("missing_anomaly", {k: v for k, v in base.items() if k != "robust_cohort_anomaly"}, "missing_feature"),
+            ("missing_flag", {k: v for k, v in base.items() if k != "missingness_flag"}, "missing_feature"),
+            ("nan_anomaly", {**base, "robust_cohort_anomaly": float("nan")}, "non_finite_feature"),
+            ("nan_flag", {**base, "missingness_flag": float("nan")}, "non_finite_feature"),
+            ("bool_value", {**base, "max_cosine": True}, "invalid_feature_value"),
+            ("string_value", {**base, "max_cosine": "0.5"}, "invalid_feature_value"),
+            ("none_value", {**base, "max_cosine": None}, "invalid_feature_value"),
+            ("not_mapping", ["not", "a", "mapping"], "invalid_features"),
+        ]
+        for label, features, code in malformed_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(FeatureError) as malformed:
+                    ModelEvaluator(
+                        scorer=self.scorer,
+                        feature_provider=lambda _example, features=features: features,
+                        config=EvaluationConfig(bootstrap_resamples=0),
+                    ).evaluate(first, {"p-good": metadata["p-good"]})
+                self.assertEqual(malformed.exception.code, code)
+                self.assertEqual(getattr(malformed.exception, "category", None), "feature")
+
+        # Malformed numeric values cannot hide behind a different missing or
+        # non-finite required signal.
+        for label, features in (
+            (
+                "missing_cosine_with_bool_jaccard",
+                {k: v for k, v in base.items() if k != "max_cosine"} | {"max_char5_jaccard": True},
+            ),
+            (
+                "nan_cosine_with_string_coverage",
+                {**base, "max_cosine": float("nan"), "bilateral_min_coverage": "bad"},
+            ),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(FeatureError):
+                    ModelEvaluator(
+                        scorer=self.scorer,
+                        feature_provider=lambda _example, features=features: features,
+                        config=EvaluationConfig(bootstrap_resamples=0),
+                    ).evaluate(first, {"p-good": metadata["p-good"]})
+
+        # Absent or non-finite required non-anomaly signals are unavailability,
+        # not malformed records: no raw score is emitted and the row is counted
+        # as typed not_evaluated with required_signal_unavailable.
+        unavailable_cases = [
+            ("missing_required", {k: v for k, v in base.items() if k != "max_cosine"}),
+            ("nan_required", {**base, "max_cosine": float("nan")}),
+            ("inf_required", {**base, "max_cosine": float("inf")}),
+            ("finite_anomaly_absent_required", {"robust_cohort_anomaly": 0.0, "missingness_flag": 1.0}),
+            ("empty_mapping", {}),
+        ]
+        for label, features in unavailable_cases:
+            with self.subTest(label=label):
+                report = ModelEvaluator(
+                    scorer=self.scorer,
+                    feature_provider=lambda _example, features=features: features,
+                    config=EvaluationConfig(bootstrap_resamples=0),
+                ).evaluate(first, {"p-good": metadata["p-good"]})
+                self.assertEqual(
+                    report.not_evaluated_reasons, {"p-good": "required_signal_unavailable"}
+                )
+                self.assertEqual(report.exclusions["not_evaluated"], 1)
+                self.assertEqual(report.dataset["n_usable"], 0)
+                self.assertEqual(report.metrics["average_precision"].status, "insufficient_data")
+                self.assertIsNone(report.metrics["average_precision"].value)
+                self.assertEqual(report.coverage["scoring_coverage"]["evaluated_examples"], 0)
+                self.assertEqual(
+                    report.coverage["scoring_coverage"]["not_evaluated_by_reason"],
+                    {"required_signal_unavailable": 1},
+                )
+
+        def unknown_provider(_example):
+            return {**self._provider()(_example), "author_id": 1.0}
+
+        with self.assertRaises(FeatureError) as bad:
+            ModelEvaluator(
+                scorer=self.scorer,
+                feature_provider=unknown_provider,
+                config=EvaluationConfig(bootstrap_resamples=0),
+            ).evaluate(first, {k: metadata[k] for k in ("p-good",)})
+        self.assertEqual(bad.exception.code, "unknown_feature")
+        self.assertEqual(getattr(bad.exception, "category", None), "feature")
+
+        mismatched = LinearScorer.from_artifact(
+            ScoringArtifact("wrong-names@1", "1", ("max_cosine", "missingness_flag"), (0.1, 0.0), 0.0)
+        )
+        with self.assertRaises(EvaluationError) as wrong:
+            ModelEvaluator(
+                scorer=mismatched,
+                feature_provider=self._provider(),
+                config=EvaluationConfig(bootstrap_resamples=0),
+            ).evaluate(first, {k: metadata[k] for k in ("p-good",)})
+        self.assertEqual(wrong.exception.code, "scorer_not_v1_compatible")
 
 
 class AmendedContractTests(unittest.TestCase):
