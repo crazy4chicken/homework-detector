@@ -1,7 +1,6 @@
 //! Self-contained SHA-256 for content-addressed dataset and evaluation records.
 //!
-//! The interface crate stays dependency-free. This module hashes bytes only;
-//! it does not log, print, or retain the content it is given.
+//! The interface crate stays dependency-free. This module hashes bytes only.
 
 const K: [u32; 64] = [
     0x428a_2f98,

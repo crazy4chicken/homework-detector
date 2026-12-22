@@ -1,14 +1,13 @@
 //! Shared validation for the authorized-ingestion and grouping boundaries.
 //!
-//! Every rejection uses a static reason code and never includes submission
-//! content or identifying values.
+//! Every rejection uses a static reason code.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::sha256::sha256_hex;
 use crate::{
-    Adjudication, DatasetError, DatasetScope, IngestedDataset, Label, LabeledExample,
-    SupportingSpan,
+    Adjudication, CalibrationPart, DatasetError, DatasetScope, IngestedDataset, Label,
+    LabeledExample, Split, SplitProof, SupportingSpan,
 };
 
 pub(crate) fn is_present(value: &str) -> bool {
@@ -148,6 +147,155 @@ pub(crate) fn validate_adjudication(adjudication: &Adjudication) -> Result<(), D
     Ok(())
 }
 
+pub(crate) fn validate_pair_label<'a>(
+    pair_labels: &mut BTreeMap<(&'a str, &'a str), Label>,
+    left_id: &'a str,
+    right_id: &'a str,
+    label: Label,
+) -> Result<(), DatasetError> {
+    let pair_key = if left_id <= right_id {
+        (left_id, right_id)
+    } else {
+        (right_id, left_id)
+    };
+    match pair_labels.get(&pair_key) {
+        Some(existing) if *existing != label => {
+            Err(DatasetError::InvalidInput("conflicting_pair_labels"))
+        }
+        Some(_) => Ok(()),
+        None => {
+            pair_labels.insert(pair_key, label);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn validate_group_label<'a>(
+    group_labels: &mut BTreeMap<&'a str, Label>,
+    group_id: &'a str,
+    label: Label,
+) -> Result<(), DatasetError> {
+    match group_labels.get(group_id) {
+        Some(existing) if *existing != label => {
+            Err(DatasetError::InvalidInput("conflicting_group_labels"))
+        }
+        Some(_) => Ok(()),
+        None => {
+            group_labels.insert(group_id, label);
+            Ok(())
+        }
+    }
+}
+
+/// Reconcile actual component split/calibration assignments with the proof.
+///
+/// Components may not cross splits or fit/check partitions. The proof's
+/// calibration component IDs, group counts, example counts, and actual
+/// per-split component counts must match the assigned exchange rows.
+pub(crate) fn validate_component_partition_proof<'a, I>(
+    rows: I,
+    proof: &SplitProof,
+) -> Result<(), DatasetError>
+where
+    I: IntoIterator<Item = (Split, &'a str, Option<CalibrationPart>)>,
+{
+    let mut component_splits: BTreeMap<&'a str, Split> = BTreeMap::new();
+    let mut component_parts: BTreeMap<&'a str, CalibrationPart> = BTreeMap::new();
+    let mut fit_components: BTreeSet<&'a str> = BTreeSet::new();
+    let mut check_components: BTreeSet<&'a str> = BTreeSet::new();
+    let mut fit_examples = 0u64;
+    let mut check_examples = 0u64;
+
+    for (split, component_id, part) in rows {
+        require_present(component_id, "missing_component_id")?;
+        match component_splits.get(component_id) {
+            Some(existing) if *existing != split => return Err(DatasetError::SplitLeakage),
+            Some(_) => {}
+            None => {
+                component_splits.insert(component_id, split);
+            }
+        }
+        if split == Split::Calibration {
+            let Some(part) = part else {
+                return Err(DatasetError::InvalidInput("missing_calibration_part"));
+            };
+            match component_parts.get(component_id) {
+                Some(existing) if *existing != part => return Err(DatasetError::SplitLeakage),
+                Some(_) => {}
+                None => {
+                    component_parts.insert(component_id, part);
+                }
+            }
+            match part {
+                CalibrationPart::Fit => {
+                    fit_components.insert(component_id);
+                    fit_examples += 1;
+                }
+                CalibrationPart::Check => {
+                    check_components.insert(component_id);
+                    check_examples += 1;
+                }
+            }
+        } else if part.is_some() {
+            return Err(DatasetError::InvalidInput("calibration_part_mismatch"));
+        }
+    }
+
+    let mut actual_group_counts: BTreeMap<Split, u64> = BTreeMap::new();
+    for split in component_splits.values() {
+        *actual_group_counts.entry(*split).or_insert(0) += 1;
+    }
+    for split in [Split::Train, Split::Calibration, Split::Test] {
+        let expected = proof.actual_group_counts.get(&split).copied().unwrap_or(0);
+        let actual = actual_group_counts.get(&split).copied().unwrap_or(0);
+        if expected != actual {
+            return Err(DatasetError::InvalidInput(
+                "split_proof_group_count_mismatch",
+            ));
+        }
+    }
+
+    if proof.calibration_fit_component_ids.len() != fit_components.len()
+        || !fit_components.iter().all(|actual| {
+            proof
+                .calibration_fit_component_ids
+                .iter()
+                .any(|id| id.as_str() == *actual)
+        })
+    {
+        return Err(DatasetError::InvalidInput(
+            "calibration_fit_component_ids_mismatch",
+        ));
+    }
+    if proof.calibration_check_component_ids.len() != check_components.len()
+        || !check_components.iter().all(|actual| {
+            proof
+                .calibration_check_component_ids
+                .iter()
+                .any(|id| id.as_str() == *actual)
+        })
+    {
+        return Err(DatasetError::InvalidInput(
+            "calibration_check_component_ids_mismatch",
+        ));
+    }
+    if proof.calibration_fit_group_count != fit_components.len() as u64
+        || proof.calibration_check_group_count != check_components.len() as u64
+    {
+        return Err(DatasetError::InvalidInput(
+            "calibration_group_count_mismatch",
+        ));
+    }
+    if proof.calibration_fit_example_count != fit_examples
+        || proof.calibration_check_example_count != check_examples
+    {
+        return Err(DatasetError::InvalidInput(
+            "calibration_example_count_mismatch",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a batch against the authorization scope and the label ontology.
 ///
 /// Validation covers traceable human adjudication, resolvable raw-span
@@ -220,33 +368,17 @@ pub(crate) fn validate_batch(
             require_present(&unit.id, "empty_leakage_unit_id")?;
         }
 
-        let pair_key = if example.left_id <= example.right_id {
-            (example.left_id.as_str(), example.right_id.as_str())
-        } else {
-            (example.right_id.as_str(), example.left_id.as_str())
-        };
-        match pair_labels.get(&pair_key) {
-            Some(existing) if *existing != example.label => {
-                return Err(DatasetError::InvalidInput("conflicting_pair_labels"));
-            }
-            Some(_) => {}
-            None => {
-                pair_labels.insert(pair_key, example.label);
-            }
-        }
+        validate_pair_label(
+            &mut pair_labels,
+            example.left_id.as_str(),
+            example.right_id.as_str(),
+            example.label,
+        )?;
 
         if let Some(group_id) = example.adjudication.group_id.as_deref()
             && is_present(group_id)
         {
-            match group_labels.get(group_id) {
-                Some(existing) if *existing != example.label => {
-                    return Err(DatasetError::InvalidInput("conflicting_group_labels"));
-                }
-                Some(_) => {}
-                None => {
-                    group_labels.insert(group_id, example.label);
-                }
-            }
+            validate_group_label(&mut group_labels, group_id, example.label)?;
         }
     }
 

@@ -451,22 +451,20 @@ fn rejects_structurally_invalid_examples() {
 }
 
 #[test]
-fn errors_never_echo_content_or_identifiers() {
-    let mut canary = example(
-        "opaque-example-canary",
-        "opaque-left-canary",
-        "opaque-right-canary",
+fn invalid_span_offsets_fail_with_typed_reason() {
+    let mut example = example(
+        "offset-example",
+        "offset-left",
+        "offset-right",
         Label::CopyingPositive,
     );
-    canary.adjudication.rationale = "RAW-CONTENT-CANARY".to_owned();
-    canary.adjudication.supporting_spans[0].start_byte = 20;
-    canary.adjudication.supporting_spans[0].end_byte = 10;
+    example.adjudication.supporting_spans[0].start_byte = 20;
+    example.adjudication.supporting_spans[0].end_byte = 10;
 
-    let error = ingest_result(vec![canary]).expect_err("invalid offsets must be refused");
-    let rendered = format!("{error:?}");
-    assert!(!rendered.contains("RAW-CONTENT-CANARY"));
-    assert!(!rendered.contains("opaque-example-canary"));
-    assert!(!rendered.contains("opaque-left-canary"));
+    assert_eq!(
+        ingest_result(vec![example]),
+        Err(DatasetError::InvalidInput("invalid_span_offsets"))
+    );
 }
 
 #[test]

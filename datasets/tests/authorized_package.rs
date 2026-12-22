@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use homework_datasets::{
-    CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
-    DatasetScope, DatasetSplitExchange, ExampleStratum, HardNegativeClass, Label,
-    MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
-    PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
-    Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
+    AuthorizedContentResolver, ByteRange, CalibrationPart, ConflictResolutionRecord, ContentManifest,
+    ContentManifestEntry, ContentRequest, DatasetError, DatasetScope, DatasetSplitExchange,
+    ExampleStratum, HardNegativeClass, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
+    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageKind,
+    PackageManifest, PackageProjectionMode, PackageSubmission, Side, Split,
+    SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
     build_development_subset_files, build_full_package_files, companion_metadata_to_json_string,
     decode_annotations_json, decode_companion_metadata_json, decode_content_manifest_json,
     decode_exchange_json, decode_full_package_files, decode_package_files, decode_package_manifest,
-    decode_split_proof_json, read_package_files, validate_annotations_and_companion,
+    decode_split_proof_json, project_decoded_package, project_development_package_files,
+    project_package_files, read_package_files, validate_annotations_and_companion,
     validate_conflict_resolutions, validate_content_manifest, validate_package_records,
     verify_package_digests, write_package_files,
 };
@@ -1445,4 +1447,793 @@ fn hardened_package_gate_rejects_leakage_proof_scope_conflict_and_annotation_vio
         ),
         Err(DatasetError::InvalidInput(_)) | Err(DatasetError::SplitLeakage)
     ));
+}
+
+fn rewrite_split_proof_files(
+    files: &BTreeMap<String, Vec<u8>>,
+    proof: &SplitProof,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut rewritten: BTreeMap<String, Vec<u8>> = files
+        .iter()
+        .filter(|(path, _)| path.as_str() != "digests.json")
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect();
+    rewritten.insert(
+        "split_proof.json".to_owned(),
+        proof.to_json_string().into_bytes(),
+    );
+    let digest = PackageDigestManifest::from_artifact_bytes(
+        "package-projection-1",
+        "2.0.0",
+        &rewritten,
+    )
+    .expect("rewritten package artifacts should digest");
+    rewritten.insert(
+        "digests.json".to_owned(),
+        digest.to_json_string().into_bytes(),
+    );
+    rewritten
+}
+
+#[test]
+fn package_validation_rejects_conflicting_labels_and_partition_proof_mismatch() {
+    let manifest = two_submission_manifest();
+    let mut exchange = calibration_exchange();
+    let mut second = exchange.examples[0].clone();
+    second.example_id = "ex-2".to_owned();
+    second.label = Label::UnrelatedNegative;
+    exchange.examples.push(second);
+    let mut companion = valid_companion();
+    let mut second_record = companion.get("ex-1").unwrap().clone();
+    second_record.adjudication_id = "adj-2".to_owned();
+    companion.insert("ex-2".to_owned(), second_record);
+    let mut annotations = valid_annotations();
+    let mut second_annotation = annotations.get("adj-1").unwrap().clone();
+    second_annotation.adjudication_id = "adj-2".to_owned();
+    second_annotation.label = Label::UnrelatedNegative;
+    annotations.insert("adj-2".to_owned(), second_annotation);
+    assert_eq!(
+        validate_annotations_and_companion(&manifest, &exchange, &companion, &annotations)
+            .unwrap_err(),
+        DatasetError::InvalidInput("conflicting_pair_labels")
+    );
+
+    let files = projection_package_files();
+    let decoded = decode_package_files(&files).unwrap();
+    let mut wrong_ids = decoded.split_proof.clone();
+    wrong_ids.calibration_fit_component_ids = vec![PROJECTION_COMPONENT_TEST.to_owned()];
+    assert_eq!(
+        decode_package_files(&rewrite_split_proof_files(&files, &wrong_ids)).unwrap_err(),
+        DatasetError::InvalidInput("calibration_component_mismatch")
+    );
+    let mut wrong_examples = decoded.split_proof.clone();
+    wrong_examples.calibration_fit_example_count = 0;
+    assert_eq!(
+        decode_package_files(&rewrite_split_proof_files(&files, &wrong_examples)).unwrap_err(),
+        DatasetError::InvalidInput("calibration_example_count_mismatch")
+    );
+    let mut wrong_groups = decoded.split_proof.clone();
+    wrong_groups.actual_group_counts.insert(Split::Calibration, 2);
+    wrong_groups.group_count_deviations.insert(Split::Calibration, 1);
+    assert_eq!(
+        decode_package_files(&rewrite_split_proof_files(&files, &wrong_groups)).unwrap_err(),
+        DatasetError::InvalidInput("actual_group_count_mismatch")
+    );
+}
+
+const SHA_A: &str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+const SHA_UPPER_A: &str = "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd";
+const SHA_VECTOR: &str = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+const SHA_ALPHA_BETA: &str = "7665e7b94c02d23ed7338c3ae2c44ebf04e43370e61de907b34f36fb6a42b13b";
+const PROJECTION_COMPONENT_TRAIN: &str =
+    "component-94b4c82dd2d77b7e85e391dd8c7f32b890e1d88a319a8a9248acfcad101998f8";
+const PROJECTION_COMPONENT_CAL: &str =
+    "component-69f683c018ab9fc3a15a1d5251b059170ac0a2b07307268048d0ba54aef1d6e2";
+const PROJECTION_COMPONENT_TEST: &str =
+    "component-4992d01e0d45accd391ff40d1b1c04e599bd6cc0044d09ded8efdd7418d25f74";
+
+fn projection_package_files() -> BTreeMap<String, Vec<u8>> {
+    let originals = BTreeMap::from([
+        ("content/train-left.txt".to_owned(), b"abc".to_vec()),
+        ("content/train-right.txt".to_owned(), b"hello".to_vec()),
+        ("content/cal-left.txt".to_owned(), b"a".to_vec()),
+        ("content/cal-right.txt".to_owned(), b"A".to_vec()),
+        (
+            "content/test-left.txt".to_owned(),
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".to_vec(),
+        ),
+        (
+            "content/test-right.txt".to_owned(),
+            b"alpha beta gamma delta".to_vec(),
+        ),
+    ]);
+    let file = |file_id: &str, path: &str, sha: &str, byte_length: u64| PackageFileReference {
+        file_id: file_id.to_owned(),
+        path: path.to_owned(),
+        media_type: "text".to_owned(),
+        encoding: "utf-8".to_owned(),
+        byte_length,
+        content_sha256: sha.to_owned(),
+    };
+    let submission = |submission_id: &str,
+                      file_id: &str,
+                      path: &str,
+                      sha: &str,
+                      byte_length: u64| PackageSubmission {
+        submission_id: submission_id.to_owned(),
+        author_key: None,
+        cohort_id: "cohort-a".to_owned(),
+        assignment_id: "assignment-1".to_owned(),
+        files: vec![file(file_id, path, sha, byte_length)],
+    };
+    let manifest = PackageManifest {
+        package_id: "package-projection-1".to_owned(),
+        package_version: "2.0.0".to_owned(),
+        schema_version: "1".to_owned(),
+        package_kind: PackageKind::Full,
+        ontology_version: "homework-ontology/1".to_owned(),
+        scope: authorization(),
+        submissions: vec![
+            submission("sub-train-left", "file-train-left", "content/train-left.txt", SHA_ABC, 3),
+            submission(
+                "sub-train-right",
+                "file-train-right",
+                "content/train-right.txt",
+                SHA_HELLO,
+                5,
+            ),
+            submission("sub-cal-left", "file-cal-left", "content/cal-left.txt", SHA_A, 1),
+            submission("sub-cal-right", "file-cal-right", "content/cal-right.txt", SHA_UPPER_A, 1),
+            submission("sub-test-left", "file-test-left", "content/test-left.txt", SHA_VECTOR, 56),
+            submission(
+                "sub-test-right",
+                "file-test-right",
+                "content/test-right.txt",
+                SHA_ALPHA_BETA,
+                22,
+            ),
+        ],
+    };
+    let exchange = DatasetSplitExchange {
+        examples: vec![
+            SplitExample {
+                example_id: "ex-cal".to_owned(),
+                left_id: "sub-cal-left".to_owned(),
+                right_id: "sub-cal-right".to_owned(),
+                label: Label::CopyingPositive,
+                split: Split::Calibration,
+                source_group_id: "group-cal".to_owned(),
+            },
+            SplitExample {
+                example_id: "ex-test".to_owned(),
+                left_id: "sub-test-left".to_owned(),
+                right_id: "sub-test-right".to_owned(),
+                label: Label::UnrelatedNegative,
+                split: Split::Test,
+                source_group_id: "group-test".to_owned(),
+            },
+            SplitExample {
+                example_id: "ex-train".to_owned(),
+                left_id: "sub-train-left".to_owned(),
+                right_id: "sub-train-right".to_owned(),
+                label: Label::SharedSourceNegative,
+                split: Split::Train,
+                source_group_id: "group-train".to_owned(),
+            },
+        ],
+    };
+    let annotation = |adjudication_id: &str,
+                      left_id: &str,
+                      right_id: &str,
+                      label: Label,
+                      hard_negative_class: Option<HardNegativeClass>,
+                      left_file: &str,
+                      left_sha: &str,
+                      right_file: &str,
+                      right_sha: &str| PackageAnnotationRecord {
+        adjudication_id: adjudication_id.to_owned(),
+        left_id: left_id.to_owned(),
+        right_id: right_id.to_owned(),
+        group_id: None,
+        label,
+        hard_negative_class,
+        adjudicator: "annotator-1".to_owned(),
+        adjudicated_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: "Synthetic package projection fixture.".to_owned(),
+        supporting_spans: vec![
+            SupportingSpan {
+                side: Side::Left,
+                file_id: left_file.to_owned(),
+                content_sha256: left_sha.to_owned(),
+                start_byte: 0,
+                end_byte: 1,
+            },
+            SupportingSpan {
+                side: Side::Right,
+                file_id: right_file.to_owned(),
+                content_sha256: right_sha.to_owned(),
+                start_byte: 0,
+                end_byte: 1,
+            },
+        ],
+    };
+    let annotations = BTreeMap::from([
+        (
+            "adj-train".to_owned(),
+            annotation(
+                "adj-train",
+                "sub-train-left",
+                "sub-train-right",
+                Label::SharedSourceNegative,
+                Some(HardNegativeClass::StarterFileOrTemplate),
+                "file-train-left",
+                SHA_ABC,
+                "file-train-right",
+                SHA_HELLO,
+            ),
+        ),
+        (
+            "adj-cal".to_owned(),
+            annotation(
+                "adj-cal",
+                "sub-cal-left",
+                "sub-cal-right",
+                Label::CopyingPositive,
+                None,
+                "file-cal-left",
+                SHA_A,
+                "file-cal-right",
+                SHA_UPPER_A,
+            ),
+        ),
+        (
+            "adj-test".to_owned(),
+            annotation(
+                "adj-test",
+                "sub-test-left",
+                "sub-test-right",
+                Label::UnrelatedNegative,
+                None,
+                "file-test-left",
+                SHA_VECTOR,
+                "file-test-right",
+                SHA_ALPHA_BETA,
+            ),
+        ),
+    ]);
+    let companion = BTreeMap::from([
+        (
+            "ex-train".to_owned(),
+            PackageCompanionRecord {
+                hard_negative_class: Some(HardNegativeClass::StarterFileOrTemplate),
+                synthetic: false,
+                adjudication_id: "adj-train".to_owned(),
+                component_id: PROJECTION_COMPONENT_TRAIN.to_owned(),
+                stratum: ExampleStratum {
+                    modality: Some("text".to_owned()),
+                    ..ExampleStratum::default()
+                },
+                calibration_part: None,
+                generation_provenance: None,
+            },
+        ),
+        (
+            "ex-cal".to_owned(),
+            PackageCompanionRecord {
+                hard_negative_class: None,
+                synthetic: false,
+                adjudication_id: "adj-cal".to_owned(),
+                component_id: PROJECTION_COMPONENT_CAL.to_owned(),
+                stratum: ExampleStratum::default(),
+                calibration_part: Some(CalibrationPart::Fit),
+                generation_provenance: None,
+            },
+        ),
+        (
+            "ex-test".to_owned(),
+            PackageCompanionRecord {
+                hard_negative_class: None,
+                synthetic: false,
+                adjudication_id: "adj-test".to_owned(),
+                component_id: PROJECTION_COMPONENT_TEST.to_owned(),
+                stratum: ExampleStratum::default(),
+                calibration_part: None,
+                generation_provenance: None,
+            },
+        ),
+    ]);
+    let content_entry = |example_id: &str,
+                         side: Side,
+                         file_id: &str,
+                         sha: &str,
+                         byte_length: u64| ContentManifestEntry {
+        example_id: example_id.to_owned(),
+        side,
+        file_id: file_id.to_owned(),
+        cohort_id: "cohort-a".to_owned(),
+        content_sha256: sha.to_owned(),
+        byte_length,
+    };
+    let content_manifest = ContentManifest {
+        entries: vec![
+            content_entry("ex-train", Side::Left, "file-train-left", SHA_ABC, 3),
+            content_entry("ex-train", Side::Right, "file-train-right", SHA_HELLO, 5),
+            content_entry("ex-cal", Side::Left, "file-cal-left", SHA_A, 1),
+            content_entry("ex-cal", Side::Right, "file-cal-right", SHA_UPPER_A, 1),
+            content_entry("ex-test", Side::Left, "file-test-left", SHA_VECTOR, 56),
+            content_entry("ex-test", Side::Right, "file-test-right", SHA_ALPHA_BETA, 22),
+        ],
+    };
+    let hard_negative_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
+        HardNegativeClass::ALL
+            .into_iter()
+            .map(|class| {
+                let mut counts = BTreeMap::from([
+                    (Split::Train, 0u64),
+                    (Split::Calibration, 0u64),
+                    (Split::Test, 0u64),
+                ]);
+                if class == HardNegativeClass::StarterFileOrTemplate {
+                    counts.insert(Split::Train, 1);
+                }
+                (class, counts)
+            })
+            .collect();
+    let proof = SplitProof {
+        policy_version: "grouped-split/1".to_owned(),
+        seed: "projection-seed-7".to_owned(),
+        ontology_version: "homework-ontology/1".to_owned(),
+        near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
+        counts_by_split: BTreeMap::from([
+            (Split::Train, 1),
+            (Split::Calibration, 1),
+            (Split::Test, 1),
+        ]),
+        unit_assignments: BTreeMap::from([
+            (Split::Train, Vec::new()),
+            (Split::Calibration, Vec::new()),
+            (Split::Test, Vec::new()),
+        ]),
+        target_group_counts: BTreeMap::from([
+            (Split::Train, 2),
+            (Split::Calibration, 1),
+            (Split::Test, 0),
+        ]),
+        actual_group_counts: BTreeMap::from([
+            (Split::Train, 1),
+            (Split::Calibration, 1),
+            (Split::Test, 1),
+        ]),
+        target_example_counts: BTreeMap::from([
+            (Split::Train, 2),
+            (Split::Calibration, 1),
+            (Split::Test, 0),
+        ]),
+        group_count_deviations: BTreeMap::from([
+            (Split::Train, -1),
+            (Split::Calibration, 0),
+            (Split::Test, 1),
+        ]),
+        forced_constraints: Default::default(),
+        hard_negative_class_counts,
+        calibration_fit_component_ids: vec![PROJECTION_COMPONENT_CAL.to_owned()],
+        calibration_check_component_ids: Vec::new(),
+        calibration_fit_group_count: 1,
+        calibration_check_group_count: 0,
+        calibration_fit_example_count: 1,
+        calibration_check_example_count: 0,
+        blocked_or_unsupported_strata: Vec::new(),
+        zero_crossing_verified: true,
+        near_duplicate_edges_crossing_splits: 0,
+        synthetic_train_only_verified: true,
+        held_out_unit_kind: None,
+        exchange_sha256: "0".repeat(64),
+        metadata_sha256: "0".repeat(64),
+        adjudication_sha256: "0".repeat(64),
+        content_manifest_sha256: "0".repeat(64),
+        immutable_version: "split-proof/2.0.0".to_owned(),
+        package_kind: PackageKind::Full,
+        source_package_sha256: None,
+        source_split_proof_sha256: None,
+    };
+    build_full_package_files(
+        &manifest,
+        &annotations,
+        &companion,
+        &content_manifest,
+        &exchange,
+        &proof,
+        &[],
+        &originals,
+    )
+    .expect("projection fixture package should build")
+}
+
+fn content_request(
+    example_id: &str,
+    side: Side,
+    file_id: &str,
+    expected_content_sha256: &str,
+) -> ContentRequest {
+    ContentRequest {
+        example_id: example_id.to_owned(),
+        side,
+        file_id: file_id.to_owned(),
+        expected_content_sha256: expected_content_sha256.to_owned(),
+        requested_range: None,
+    }
+}
+
+#[test]
+fn package_projection_preserves_original_proof_and_verified_resolver() {
+    let files = projection_package_files();
+    let decoded = decode_package_files(&files).unwrap();
+    let projected =
+        project_decoded_package(&files, &decoded, PackageProjectionMode::IncludedSplits).unwrap();
+    assert_eq!(projected.verify_linked_projection(), Ok(()));
+    let (bundle, mut resolver) = projected.into_parts();
+    assert_eq!(bundle.bundle_id, decoded.manifest.package_id);
+    assert_eq!(bundle.bundle_version, decoded.manifest.package_version);
+    assert_eq!(bundle.split_proof, decoded.split_proof);
+    assert_eq!(bundle.exchange, decoded.exchange);
+    assert_eq!(bundle.content_manifest, decoded.content_manifest);
+    let projection = bundle
+        .package_projection
+        .as_ref()
+        .expect("linked projection");
+    assert_eq!(
+        projection.projection_version,
+        "homework-datasets/evaluation-projection/v1"
+    );
+    assert_eq!(
+        projection.package_binding.package_id,
+        decoded.manifest.package_id
+    );
+    assert_eq!(
+        projection.package_binding.package_sha256,
+        decoded.digests.package_sha256
+    );
+    assert_eq!(
+        projection.package_binding.split_proof_sha256,
+        decoded.digests.entries["split_proof.json"]
+    );
+    assert_eq!(
+        projection.package_binding.artifact_digests.exchange_sha256,
+        decoded.split_proof.exchange_sha256
+    );
+    assert_eq!(
+        projection.package_binding.artifact_digests.metadata_sha256,
+        decoded.split_proof.metadata_sha256
+    );
+    assert_eq!(bundle.verify_linked_projection(), Ok(()));
+    assert_eq!(bundle.verify_split_proof_hashes(), Ok(()));
+    assert_eq!(
+        bundle.clone().seal().unwrap_err(),
+        DatasetError::InvalidInput("cannot_seal_linked_projection_bundle")
+    );
+
+    let metadata = bundle.metadata.get("ex-train").unwrap();
+    assert_eq!(
+        metadata.hard_negative_class,
+        Some(HardNegativeClass::StarterFileOrTemplate)
+    );
+    assert_eq!(metadata.component_id, PROJECTION_COMPONENT_TRAIN);
+    assert_eq!(metadata.adjudication_id, "adj-train");
+    assert_eq!(
+        bundle.strata.get("ex-train").unwrap().modality.as_deref(),
+        Some("text")
+    );
+    assert_eq!(
+        bundle.calibration_partition.get("ex-cal"),
+        Some(&CalibrationPart::Fit)
+    );
+    assert!(!bundle.calibration_partition.contains_key("ex-train"));
+    let adjudication = bundle.adjudications.get("adj-train").unwrap();
+    assert_eq!(adjudication.adjudicator, "annotator-1");
+    assert_eq!(adjudication.supporting_spans.len(), 2);
+
+    let mut via_files = project_package_files(&files).unwrap();
+    assert_eq!(via_files.bundle().split_proof, decoded.split_proof);
+    assert_eq!(via_files.verify_linked_projection(), Ok(()));
+    assert_eq!(via_files.bundle().verify_linked_projection(), Ok(()));
+    let (via_bundle, via_resolver) = via_files.as_mut_parts();
+    assert_eq!(via_bundle.split_proof, decoded.split_proof);
+    assert!(via_resolver.access_log().is_empty());
+
+    let auth = authorization();
+    let left = resolver
+        .resolve(
+            &auth,
+            &content_request("ex-train", Side::Left, "file-train-left", SHA_ABC),
+        )
+        .unwrap();
+    assert_eq!(left.bytes, b"abc");
+    assert_eq!(left.scope_id, auth.scope_id);
+    assert_eq!(left.example_id, "ex-train");
+    assert_eq!(left.side, Side::Left);
+    assert_eq!(left.file_id, "file-train-left");
+    assert_eq!(left.content_sha256, SHA_ABC);
+    assert_eq!((left.start_byte, left.end_byte), (0, 3));
+    let test_right = resolver
+        .resolve(
+            &auth,
+            &content_request(
+                "ex-test",
+                Side::Right,
+                "file-test-right",
+                SHA_ALPHA_BETA,
+            ),
+        )
+        .unwrap();
+    assert_eq!(test_right.bytes, b"alpha beta gamma delta");
+    let excerpt = resolver
+        .resolve(
+            &auth,
+            &ContentRequest {
+                example_id: "ex-test".to_owned(),
+                side: Side::Right,
+                file_id: "file-test-right".to_owned(),
+                expected_content_sha256: SHA_ALPHA_BETA.to_owned(),
+                requested_range: Some(ByteRange {
+                    start_byte: 0,
+                    end_byte: 5,
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(excerpt.bytes, b"alpha");
+    assert_eq!((excerpt.start_byte, excerpt.end_byte), (0, 5));
+
+    assert_eq!(
+        resolver
+            .resolve(
+                &auth,
+                &content_request("ex-train", Side::Right, "file-train-left", SHA_ABC)
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_content_file")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &auth,
+                &content_request("ex-train", Side::Left, "file-train-left", SHA_HELLO)
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("content_hash_mismatch")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &auth,
+                &content_request("ex-unknown", Side::Left, "file-train-left", SHA_ABC)
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_example")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &auth,
+                &ContentRequest {
+                    example_id: "ex-train".to_owned(),
+                    side: Side::Left,
+                    file_id: "file-train-left".to_owned(),
+                    expected_content_sha256: SHA_ABC.to_owned(),
+                    requested_range: Some(ByteRange {
+                        start_byte: 0,
+                        end_byte: 4,
+                    }),
+                }
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("invalid_requested_range")
+    );
+    let mut wrong_assignment = auth.clone();
+    wrong_assignment.assignment_id = "assignment-2".to_owned();
+    assert_eq!(
+        resolver
+            .resolve(
+                &wrong_assignment,
+                &content_request("ex-train", Side::Left, "file-train-left", SHA_ABC)
+            )
+            .unwrap_err(),
+        DatasetError::Unauthorized
+    );
+    let mut wrong_cohort = auth.clone();
+    wrong_cohort.cohort_ids = vec!["cohort-b".to_owned()];
+    assert_eq!(
+        resolver
+            .resolve(
+                &wrong_cohort,
+                &content_request("ex-train", Side::Left, "file-train-left", SHA_ABC)
+            )
+            .unwrap_err(),
+        DatasetError::Unauthorized
+    );
+}
+
+#[test]
+fn development_projection_rejects_test_rows_and_subset_omits_test_proof_keys() {
+    let files = projection_package_files();
+    assert_eq!(
+        project_development_package_files(&files).unwrap_err(),
+        DatasetError::InvalidInput("test_split_in_development_projection")
+    );
+    let full = decode_package_files(&files).unwrap();
+    let subset =
+        build_development_subset_files(&files, "package-projection-subset", "2.0.1").unwrap();
+    let decoded_subset = decode_package_files(&subset).unwrap();
+    let proof = &decoded_subset.split_proof;
+    assert_eq!(
+        decoded_subset.manifest.package_kind,
+        PackageKind::DevelopmentSubset
+    );
+    assert!(proof.counts_by_split.get(&Split::Test).is_none());
+    assert!(proof.target_group_counts.get(&Split::Test).is_none());
+    assert!(proof.actual_group_counts.get(&Split::Test).is_none());
+    assert!(proof.target_example_counts.get(&Split::Test).is_none());
+    assert!(proof.group_count_deviations.get(&Split::Test).is_none());
+    assert!(proof.unit_assignments.get(&Split::Test).is_none());
+    assert!(
+        proof
+            .hard_negative_class_counts
+            .values()
+            .all(|counts| counts.get(&Split::Test).is_none())
+    );
+    assert_eq!(
+        proof.source_package_sha256,
+        Some(full.digests.package_sha256.clone())
+    );
+    assert_eq!(
+        proof.source_split_proof_sha256,
+        Some(full.digests.entries["split_proof.json"].clone())
+    );
+
+    let projected = project_development_package_files(&subset).unwrap();
+    assert_eq!(projected.verify_linked_projection(), Ok(()));
+    let (bundle, mut resolver) = projected.into_parts();
+    assert_eq!(bundle.verify_linked_projection(), Ok(()));
+    assert!(!bundle.metadata.contains_key("ex-test"));
+    assert!(
+        !bundle
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Test)
+    );
+    assert!(
+        bundle
+            .split_proof
+            .hard_negative_class_counts
+            .values()
+            .all(|counts| !counts.contains_key(&Split::Test))
+    );
+    let projection = bundle.package_projection.as_ref().unwrap();
+    assert_eq!(
+        projection.package_binding.package_kind,
+        PackageKind::DevelopmentSubset
+    );
+    assert_eq!(
+        projection.package_binding.source_package_sha256,
+        proof.source_package_sha256
+    );
+
+    let auth = authorization();
+    assert_eq!(
+        resolver
+            .resolve(
+                &auth,
+                &content_request("ex-test", Side::Left, "file-test-left", SHA_VECTOR)
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_example")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &auth,
+                &content_request(
+                    "ex-test",
+                    Side::Right,
+                    "file-test-right",
+                    SHA_ALPHA_BETA
+                )
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_example")
+    );
+    let mut test_split_key = decoded_subset.split_proof.clone();
+    test_split_key.counts_by_split.insert(Split::Test, 0);
+    assert_eq!(
+        test_split_key.validate().unwrap_err(),
+        DatasetError::InvalidInput("split_proof_key_mismatch")
+    );
+    let mut bad_proof = decoded_subset.split_proof.clone();
+    bad_proof
+        .hard_negative_class_counts
+        .get_mut(&HardNegativeClass::StarterFileOrTemplate)
+        .unwrap()
+        .insert(Split::Test, 0);
+    assert_eq!(
+        bad_proof.validate().unwrap_err(),
+        DatasetError::InvalidInput("test_proof_key_in_development_subset")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &auth,
+                &content_request("ex-cal", Side::Left, "file-cal-left", SHA_A)
+            )
+            .unwrap()
+            .bytes,
+        b"a"
+    );
+}
+
+#[test]
+fn linked_projection_rejects_mutated_or_hidden_data() {
+    let files = projection_package_files();
+    let decoded = decode_package_files(&files).unwrap();
+    let projected =
+        project_decoded_package(&files, &decoded, PackageProjectionMode::IncludedSplits).unwrap();
+    let bundle = projected.bundle().clone();
+    assert_eq!(bundle.verify_linked_projection(), Ok(()));
+
+    let mut mutated_exchange = bundle.clone();
+    mutated_exchange.exchange.examples[0].source_group_id = "mutated-group".to_owned();
+    assert_eq!(
+        mutated_exchange.validate().unwrap_err(),
+        DatasetError::InvalidInput("linked_projection_sha256_mismatch")
+    );
+    let mut mutated_proof = bundle.clone();
+    mutated_proof.split_proof.seed = "other-seed".to_owned();
+    assert_eq!(
+        mutated_proof.validate().unwrap_err(),
+        DatasetError::InvalidInput("linked_projection_proof_sha256_mismatch")
+    );
+    let mut mutated_binding = bundle.clone();
+    mutated_binding
+        .package_projection
+        .as_mut()
+        .unwrap()
+        .package_binding
+        .package_sha256 = SHA_HELLO.to_owned();
+    assert_eq!(
+        mutated_binding.validate().unwrap_err(),
+        DatasetError::InvalidInput("linked_projection_sha256_mismatch")
+    );
+    let mut mutated_metadata = bundle.clone();
+    mutated_metadata
+        .metadata
+        .get_mut("ex-train")
+        .unwrap()
+        .synthetic = true;
+    assert_eq!(
+        mutated_metadata.validate().unwrap_err(),
+        DatasetError::InvalidInput("linked_projection_sha256_mismatch")
+    );
+
+    let mut tampered_files = files.clone();
+    tampered_files
+        .get_mut("content/train-left.txt")
+        .unwrap()
+        .push(b'x');
+    assert_eq!(
+        project_decoded_package(&tampered_files, &decoded, PackageProjectionMode::IncludedSplits)
+            .unwrap_err(),
+        DatasetError::InvalidInput("digest_mismatch")
+    );
+    let mut mutated_decoded = decoded.clone();
+    mutated_decoded.exchange.examples[0].source_group_id = "mutated-group".to_owned();
+    assert_eq!(
+        project_decoded_package(
+            &files,
+            &mutated_decoded,
+            PackageProjectionMode::IncludedSplits
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("projection_package_bytes_mismatch")
+    );
 }

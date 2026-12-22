@@ -15,6 +15,7 @@ mod ingestor;
 mod json;
 mod near_duplicate;
 mod package;
+mod projection;
 mod reader;
 mod report;
 mod resolver;
@@ -25,7 +26,7 @@ mod validation;
 
 pub use bundle::{
     ContentManifest, ContentManifestEntry, EvaluationBundle, ExampleStratum, HeldOutUnitKind,
-    SplitProof,
+    PACKAGE_PROJECTION_VERSION, PackageProofBinding, PackageProjection, SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, FixtureManifest, GenerationProvenance};
@@ -43,6 +44,10 @@ pub use package::{
     validate_content_manifest, validate_package_records, verify_package_digests,
     write_package_files,
 };
+pub use projection::{
+    PackageProjectionMode, ProjectedPackage, project_decoded_package,
+    project_development_package_files, project_package_files,
+};
 pub use reader::{
     DecodedAnnotations, DecodedPackage, build_development_subset_files, decode_annotations_json,
     decode_companion_metadata_json, decode_content_manifest_json, decode_exchange_json,
@@ -54,8 +59,8 @@ pub use report::{
 };
 pub use resolver::{
     AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,
-    InMemoryAuthorizedContentResolver, ResolvedContent, StoredContentFile, StoredExampleContent,
-    is_safe_package_path,
+    InMemoryAuthorizedContentResolver, PackageAuthorizedContentResolver, ResolvedContent,
+    StoredContentFile, StoredExampleContent, is_safe_package_path,
 };
 mod unicode_tables;
 pub use run::{EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus};
