@@ -8,6 +8,7 @@ from typing import Any
 
 from . import debug as _debug
 from ._canonical import normalized_text_sha256
+from .calibration import CALIBRATION_REPORT_SCHEMA, load_verified_calibration
 from .errors import ArtifactError
 from .evaluation import REQUIRED_ABLATION_FAMILIES, EVALUATOR_VERSION, EvaluationConfig
 
@@ -24,6 +25,10 @@ def _package_root() -> Path:
 def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, Any]:
     """Validate frozen artifact hashes, ids, evaluator version, tolerance and lockfile.
 
+    When the manifest declares ``artifacts.calibration_report``, also verify the
+    report bytes against that trusted digest, its schema, and its calibrator and
+    scorer bindings. Packages without that legacy entry still verify. Passing
+    this check does not assert usable calibration quality or a frozen threshold.
     Returns a typed verification summary on success. Raises ``ArtifactError``
     with a stable code on any mismatch.
     """
@@ -108,7 +113,70 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
         {"name": "evaluation_config.matches_defaults", "passed": True},
         {"name": "provenance.fields_present", "passed": True},
     ]
-    return {
+    report_entry = manifest["artifacts"].get("calibration_report")
+    report_summary: dict[str, Any] | None = None
+    if report_entry is not None:
+        required_report_fields = ("file", "schema", "sha256", "artifact_id", "artifact_sha256")
+        if not isinstance(report_entry, dict) or any(
+            not isinstance(report_entry.get(field), str) or not report_entry[field]
+            for field in required_report_fields
+        ):
+            raise ArtifactError(
+                "manifest calibration report binding is incomplete",
+                code="invalid_calibration_report_entry",
+            )
+        if report_entry["schema"] != CALIBRATION_REPORT_SCHEMA:
+            raise ArtifactError(
+                "manifest calibration report schema does not match",
+                code="invalid_calibration_report_schema",
+            )
+        report_file = report_entry["file"]
+        if Path(report_file).name != report_file or report_file in (".", ".."):
+            raise ArtifactError(
+                "manifest calibration report path must stay inside the artifact directory",
+                code="invalid_calibration_report_entry",
+            )
+        calibrator_entry = manifest["artifacts"]["calibrator"]
+        scorer_entry = manifest["artifacts"]["scorer"]
+        if (
+            report_entry["artifact_id"] != calibrator_entry["artifact_id"]
+            or report_entry["artifact_sha256"] != calibrator_entry["sha256"]
+        ):
+            raise ArtifactError(
+                "manifest calibration report binding does not match the calibrator entry",
+                code="calibration_report_artifact_mismatch",
+            )
+        verified = load_verified_calibration(
+            directory / calibrator_entry["file"],
+            expected_artifact_sha256=calibrator_entry["sha256"],
+            report_path=directory / report_file,
+            expected_report_sha256=report_entry["sha256"],
+            scorer_path=directory / scorer_entry["file"],
+            expected_scorer_sha256=scorer_entry["sha256"],
+            expected_scorer_artifact_id=scorer_entry["artifact_id"],
+        )
+        if verified.report is None:
+            raise ArtifactError(
+                "manifest calibration report was not verified", code="invalid_calibration_report_entry"
+            )
+        if verified.report.scorer is not None and verified.scorer_status != "verified":
+            raise ArtifactError(
+                "calibration report scorer binding does not match the loaded scorer",
+                code="calibration_report_scorer_mismatch",
+            )
+        checks.append({"name": "calibration_report.verified", "passed": True})
+        # Binding verification only; reported quality/threshold availability is
+        # derived from the verified report, never asserted by this handoff check.
+        report_summary = {
+            "schema": CALIBRATION_REPORT_SCHEMA,
+            "sha256": verified.report_sha256,
+            "artifact_id": verified.artifact_id,
+            "artifact_sha256": verified.artifact_sha256,
+            "scorer_status": verified.scorer_status,
+            "quality_status": verified.quality_status,
+            "threshold_status": verified.threshold_status,
+        }
+    result: dict[str, Any] = {
         "ok": True,
         "manifest": loaded_manifest,
         "checks": checks,
@@ -118,3 +186,6 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
             "calibrator": calibrator.artifact_sha256,
         },
     }
+    if report_summary is not None:
+        result["calibration_report"] = report_summary
+    return result

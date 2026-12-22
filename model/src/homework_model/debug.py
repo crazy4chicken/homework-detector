@@ -30,7 +30,7 @@ from .evaluation import (
     FileContentReference,
     ModelEvaluator,
 )
-from .features import extract_pair_features
+from .features import extract_pair_features_for_submissions
 from .fixture_data import FIXTURE_ID, FIXTURE_SCHEMA, TOLERANCE, build_development_fixture
 from .scoring import LinearScorer
 from .training import LinearTrainer, TrainingConfig
@@ -152,9 +152,11 @@ def _feature_map(
             media_type = left["media_type"]
         else:
             media_type = "mixed"
-        features[example.example_id] = extract_pair_features(
+        features[example.example_id] = extract_pair_features_for_submissions(
             encoder,
+            example.left_id,
             left["text"],
+            example.right_id,
             right["text"],
             media_type=_media_type(media_type),
         )
@@ -175,6 +177,7 @@ class _Built:
         examples: list[DatasetExample],
         metadata: dict[str, CompanionMetadata],
         feature_map: dict[str, dict[str, float]],
+        exclusions: Any | None = None,
     ) -> None:
         self.encoder = encoder
         self.scorer = scorer
@@ -185,6 +188,7 @@ class _Built:
         self.examples = examples
         self.metadata = metadata
         self.feature_map = feature_map
+        self.exclusions = exclusions
 
 
 def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:

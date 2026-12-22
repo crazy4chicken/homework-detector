@@ -1639,6 +1639,47 @@ class AmendedContractTests(unittest.TestCase):
         self.assertEqual(report.dataset["n_usable"], len(examples) - 1)
         self.assertEqual(report.dataset["n_synthetic_excluded"], 1)
 
+    def test_synthetic_examples_are_excluded_from_calibration_and_test_metrics(self) -> None:
+        for split in (Split.CALIBRATION, Split.TEST):
+            with self.subTest(split=split.value):
+                examples = [
+                    DatasetExample("p", "p-l", "p-r", Label.COPYING_POSITIVE, split, "g1"),
+                    DatasetExample("n", "n-l", "n-r", Label.UNRELATED_NEGATIVE, split, "g2"),
+                    DatasetExample("s", "s-l", "s-r", Label.COPYING_POSITIVE, split, "g3"),
+                ]
+                metadata = {
+                    "p": CompanionMetadata(None, False, "adj-p", "component-p"),
+                    "n": CompanionMetadata(None, False, "adj-n", "component-n"),
+                    "s": CompanionMetadata(None, True, "adj-s", "component-s"),
+                }
+                scores = {"p": 0.9, "n": 0.1, "s": 0.99}
+                report = ModelEvaluator(
+                    context=EvaluationContext(raw_scores=scores),
+                    config=EvaluationConfig(bootstrap_resamples=10),
+                ).evaluate(examples, metadata)
+                self.assertEqual(report.exclusions["synthetic"], 1)
+                self.assertEqual(report.dataset["n_usable"], 2)
+                self.assertEqual(report.metrics["average_precision"].n, 2)
+                self.assertAlmostEqual(report.metrics["average_precision"].value, 1.0)
+                self.assertEqual(report.synthetic_accounting["synthetic"], 1)
+        # Authorized synthetic train-only supplements remain usable on train.
+        train_examples = [
+            DatasetExample("p", "p-l", "p-r", Label.COPYING_POSITIVE, Split.TRAIN, "g1"),
+            DatasetExample("n", "n-l", "n-r", Label.UNRELATED_NEGATIVE, Split.TRAIN, "g2"),
+            DatasetExample("s", "s-l", "s-r", Label.COPYING_POSITIVE, Split.TRAIN, "g3"),
+        ]
+        synthetic_train = {
+            "p": CompanionMetadata(None, False, "adj-p", "component-p"),
+            "n": CompanionMetadata(None, False, "adj-n", "component-n"),
+            "s": CompanionMetadata(None, True, "adj-s", "component-s"),
+        }
+        train_report = ModelEvaluator(
+            context=EvaluationContext(raw_scores={"p": 0.9, "n": 0.1, "s": 0.99}),
+            config=EvaluationConfig(bootstrap_resamples=10),
+        ).evaluate(train_examples, synthetic_train)
+        self.assertEqual(train_report.exclusions["synthetic"], 0)
+        self.assertEqual(train_report.metrics["average_precision"].n, 3)
+
     def test_per_assignment_top_k_precision_and_recall_are_macro_averaged(self) -> None:
         data = [
             ("a-p1", 0.9, True, "a"),

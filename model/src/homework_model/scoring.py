@@ -15,9 +15,60 @@ from .errors import ArtifactError, FeatureError
 __all__ = [
     "LinearScorer",
     "ScoringArtifact",
+    "V1_FEATURE_NAMES",
+    "V1_FEATURE_SCHEMA_VERSION",
+    "V1_MISSINGNESS_RULE",
+    "validate_feature_contract",
 ]
 
 _SCHEMA = "homework-model.scoring-artifact/1"
+V1_FEATURE_SCHEMA_VERSION = "v1"
+V1_MISSINGNESS_RULE = "unavailable_anomaly_zero_flag_one_v1"
+V1_FEATURE_NAMES: tuple[str, ...] = (
+    "bilateral_min_coverage",
+    "max_char5_jaccard",
+    "max_cosine",
+    "missingness_flag",
+    "robust_cohort_anomaly",
+)
+_V1_FEATURE_NAMES = frozenset(V1_FEATURE_NAMES)
+
+
+def validate_feature_contract(
+    feature_schema_version: str | None,
+    missingness_rule: str | None,
+    features: tuple[str, ...] | None = None,
+) -> None:
+    """Validate an optional, explicit versioned feature/missingness declaration.
+
+    Legacy parity fixtures may omit both fields. A scorer claiming the frozen
+    v1 contract must declare both exact values and the exact v1 feature names.
+    """
+    if feature_schema_version is None and missingness_rule is None:
+        return
+    if (
+        not isinstance(feature_schema_version, str)
+        or not feature_schema_version
+        or not isinstance(missingness_rule, str)
+        or not missingness_rule
+    ):
+        raise ArtifactError(
+            "scoring artifact feature contract requires both declarations",
+            code="invalid_feature_contract",
+        )
+    if (
+        feature_schema_version != V1_FEATURE_SCHEMA_VERSION
+        or missingness_rule != V1_MISSINGNESS_RULE
+    ):
+        raise ArtifactError(
+            "scoring artifact declares an unsupported feature contract",
+            code="unsupported_feature_contract",
+        )
+    if features is not None and frozenset(features) != _V1_FEATURE_NAMES:
+        raise ArtifactError(
+            "v1 feature declaration does not match the fixed feature set",
+            code="feature_schema_mismatch",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +81,8 @@ class ScoringArtifact:
     weights: tuple[float, ...]
     bias: float
     schema: str = _SCHEMA
+    feature_schema_version: str | None = None
+    missingness_rule: str | None = None
 
     def __post_init__(self) -> None:
         if not self.artifact_id or not self.version:
@@ -44,9 +97,12 @@ class ScoringArtifact:
             raise ArtifactError("scoring artifact bias must be finite")
         if any(not math.isfinite(weight) for weight in self.weights):
             raise ArtifactError("scoring artifact weights must be finite")
+        validate_feature_contract(
+            self.feature_schema_version, self.missingness_rule, self.features
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "schema": self.schema,
             "artifact_id": self.artifact_id,
             "version": self.version,
@@ -54,6 +110,11 @@ class ScoringArtifact:
             "weights": list(self.weights),
             "bias": self.bias,
         }
+        if self.feature_schema_version is not None:
+            result["feature_schema_version"] = self.feature_schema_version
+        if self.missingness_rule is not None:
+            result["missingness_rule"] = self.missingness_rule
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ScoringArtifact:
@@ -64,12 +125,26 @@ class ScoringArtifact:
         try:
             features = tuple(str(name) for name in data["features"])
             weights = tuple(float(weight) for weight in data["weights"])
+            feature_schema_version = data.get("feature_schema_version")
+            missingness_rule = data.get("missingness_rule")
+            if feature_schema_version is not None and not isinstance(feature_schema_version, str):
+                raise ArtifactError(
+                    "scoring artifact feature_schema_version must be a string",
+                    code="invalid_feature_contract",
+                )
+            if missingness_rule is not None and not isinstance(missingness_rule, str):
+                raise ArtifactError(
+                    "scoring artifact missingness_rule must be a string",
+                    code="invalid_feature_contract",
+                )
             return cls(
                 artifact_id=str(data["artifact_id"]),
                 version=str(data["version"]),
                 features=features,
                 weights=weights,
                 bias=float(data["bias"]),
+                feature_schema_version=feature_schema_version,
+                missingness_rule=missingness_rule,
             )
         except KeyError as exc:
             raise ArtifactError(f"scoring artifact missing field {exc.args[0]}") from exc
@@ -119,6 +194,15 @@ class LinearScorer:
     @property
     def feature_names(self) -> tuple[str, ...]:
         return self._artifact.features
+
+    @property
+    def is_v1_compatible(self) -> bool:
+        """Whether the loaded artifact explicitly declares the frozen v1 contract."""
+        return (
+            self._artifact.feature_schema_version == V1_FEATURE_SCHEMA_VERSION
+            and self._artifact.missingness_rule == V1_MISSINGNESS_RULE
+            and frozenset(self._artifact.features) == _V1_FEATURE_NAMES
+        )
 
     @classmethod
     def from_artifact(cls, artifact: ScoringArtifact) -> LinearScorer:

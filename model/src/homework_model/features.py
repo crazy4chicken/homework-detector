@@ -21,7 +21,9 @@ from .errors import FeatureError, ValidationError
 __all__ = [
     "FEATURE_NAMES",
     "extract_pair_features",
+    "extract_pair_features_for_submissions",
     "normalize_for_features",
+    "order_pair_texts_by_submission_id",
 ]
 
 FEATURE_NAMES: tuple[str, ...] = (
@@ -40,6 +42,28 @@ _MIN_COHORT_PEERS = 10
 
 def normalize_for_features(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def order_pair_texts_by_submission_id(
+    left_submission_id: str,
+    left_text: str,
+    right_submission_id: str,
+    right_text: str,
+) -> tuple[str, str]:
+    """Order the two texts by ascending opaque submission ID only.
+
+    IDs order content before feature computation and never enter features.
+    """
+    for submission_id in (left_submission_id, right_submission_id):
+        if not isinstance(submission_id, str) or not submission_id:
+            raise ValidationError(
+                "submission IDs must be non-empty strings", code="invalid_submission_id"
+            )
+    if not isinstance(left_text, str) or not isinstance(right_text, str):
+        raise ValidationError("pair texts must be strings", code="invalid_text")
+    if left_submission_id <= right_submission_id:
+        return left_text, right_text
+    return right_text, left_text
 
 
 def _chunks_for_text(normalized: str, side: str, media_type: MediaType) -> list[Chunk]:
@@ -170,3 +194,28 @@ def extract_pair_features(
         "robust_cohort_anomaly": anomaly_value,
         "missingness_flag": missingness,
     }
+
+
+def extract_pair_features_for_submissions(
+    encoder: HashingEncoder,
+    left_submission_id: str,
+    left_text: str,
+    right_submission_id: str,
+    right_text: str,
+    *,
+    media_type: MediaType | str = MediaType.TEXT,
+    cohort_reference: Sequence[float] | None = None,
+    cohort_similarity: float | None = None,
+) -> dict[str, float]:
+    """Order pair sides by ascending submission ID, then extract features."""
+    ordered_left, ordered_right = order_pair_texts_by_submission_id(
+        left_submission_id, left_text, right_submission_id, right_text
+    )
+    return extract_pair_features(
+        encoder,
+        ordered_left,
+        ordered_right,
+        media_type=media_type,
+        cohort_reference=cohort_reference,
+        cohort_similarity=cohort_similarity,
+    )

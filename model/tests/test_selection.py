@@ -7,7 +7,7 @@ import json
 import unittest
 
 from homework_model.debug import default_fixture_path
-from homework_model.selection import compare_candidates
+from homework_model.selection import _select_by_average_precision, compare_candidates
 
 
 def load_fixture() -> dict:
@@ -34,7 +34,10 @@ class CandidateComparisonTests(unittest.TestCase):
                 "hashed_ngram_chunked_encoder",
             },
         )
-        self.assertIn(self.report["selected_candidate"], names)
+        self.assertEqual(self.report["selected_candidate"], "stub_simple_hashing_encoder")
+        self.assertEqual(self.report["selection_status"], "unique_highest_average_precision")
+        self.assertNotIn("recall_at_k", self.report["selection_rule"])
+        self.assertNotIn("vector dimension", self.report["selection_rule"])
         for candidate in self.report["candidates"]:
             self.assertEqual(candidate["status"], "ok")
             self.assertEqual(candidate["compute_cost"]["pairs_scored"], 10)
@@ -43,6 +46,46 @@ class CandidateComparisonTests(unittest.TestCase):
     def test_comparison_is_deterministic(self) -> None:
         again = compare_candidates(self.fixture)
         self.assertEqual(self.report, again)
+
+    def test_swapping_exchange_sides_preserves_scores_and_selection(self) -> None:
+        reversed_rows = copy.deepcopy(self.fixture)
+        for example in reversed_rows["examples"]:
+            example["left_id"], example["right_id"] = example["right_id"], example["left_id"]
+        result = compare_candidates(reversed_rows)
+        self.assertEqual(result, self.report)
+        self.assertEqual(result["selected_candidate"], self.report["selected_candidate"])
+
+    def test_ap_ties_are_unresolved_and_never_broken_by_proxies_or_candidate_id(self) -> None:
+        ranked = [
+            {"name": "zeta", "status": "ok", "metrics": {"average_precision": {"value": 0.75}}},
+            {"name": "alpha", "status": "ok", "metrics": {"average_precision": {"value": 0.75}}},
+            {
+                "name": "small_vector",
+                "status": "ok",
+                "metrics": {
+                    "average_precision": {"value": 0.4},
+                    "recall_at_k": {"value": 1.0},
+                    "precision_at_capacity": {"value": 1.0},
+                },
+                "vector_dimension": 8,
+            },
+        ]
+        self.assertEqual(
+            _select_by_average_precision(ranked),
+            (None, "average_precision_tie_unresolved"),
+        )
+        self.assertEqual(
+            _select_by_average_precision(
+                [{**ranked[0]}, {**ranked[1], "name": "beta"}]
+            ),
+            (None, "average_precision_tie_unresolved"),
+        )
+        self.assertEqual(
+            _select_by_average_precision(
+                [{"name": "missing", "status": "ok", "metrics": {"average_precision": {"value": None}}}]
+            ),
+            (None, "average_precision_unavailable"),
+        )
 
     def test_calibration_and_test_records_do_not_affect_selection(self) -> None:
         train_only = copy.deepcopy(self.fixture)

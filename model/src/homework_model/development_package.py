@@ -8,18 +8,24 @@ test-split row or test-keyed split proof, and never reads test labels/content.
 from __future__ import annotations
 
 import json
+from dataclasses import replace as _replace_dataclass
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .dataset import CompanionMetadata, DatasetExample, HardNegativeClass, Label, Split
-from .errors import ArtifactError, PackageError, ValidationError
-from .features import extract_pair_features
+from .errors import ArtifactError, FeatureError, PackageError, ValidationError
+from .features import extract_pair_features_for_submissions
 from .pilot_package import PilotPackageResolver
-from .scoring import LinearScorer
+from .scoring import V1_FEATURE_NAMES, V1_FEATURE_SCHEMA_VERSION, V1_MISSINGNESS_RULE
 
-__all__ = ["DevelopmentSubsetPackage", "load_development_subset", "build_development_artifacts"]
+__all__ = [
+    "DevelopmentBuildExclusions",
+    "DevelopmentSubsetPackage",
+    "load_development_subset",
+    "build_development_artifacts",
+]
 
 _STRATUM_KEYS = (
     "modality",
@@ -52,6 +58,22 @@ class DevelopmentSubsetPackage:
     documents: Mapping[str, str]
     content_manifest: Mapping[str, Mapping[str, str]]
     split_proof: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class DevelopmentBuildExclusions:
+    """Typed training/calibration exclusions recorded by the development builder."""
+
+    train: Mapping[str, int] = field(default_factory=dict)
+    calibration: Mapping[str, int] = field(default_factory=dict)
+    not_evaluated_reasons: Mapping[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "train": dict(self.train),
+            "calibration": dict(self.calibration),
+            "not_evaluated_reasons": dict(self.not_evaluated_reasons),
+        }
 
 
 def _read_json(path: Path, name: str) -> Any:
@@ -302,18 +324,49 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
 
     encoder = _debug.HashingEncoder(encoder_artifact, sha256_hex(encoder_bytes))
     feature_map: dict[str, dict[str, float]] = {}
+    not_evaluated: dict[str, bool] = {}
+    not_evaluated_reasons: dict[str, str] = {}
     for example in package.examples:
-        feature_map[example.example_id] = extract_pair_features(
-            encoder,
-            package.documents[example.left_id],
-            package.documents[example.right_id],
-        )
+        try:
+            feature_map[example.example_id] = extract_pair_features_for_submissions(
+                encoder,
+                example.left_id,
+                package.documents[example.left_id],
+                example.right_id,
+                package.documents[example.right_id],
+            )
+        except FeatureError as exc:
+            if exc.code != "required_signal_unavailable":
+                raise
+            not_evaluated[example.example_id] = True
+            not_evaluated_reasons[example.example_id] = exc.code
     train_examples = [example for example in package.examples if example.split == Split.TRAIN]
-    trainer = LinearTrainer(
-        {example.example_id: feature_map[example.example_id] for example in train_examples},
-        config=training_config or _debug.TRAINING_CONFIG,
+    # The default development scorer is trained here on the approved v1 feature
+    # names and explicitly declares the versioned contract/missingness rule
+    # accepted by Core v1. The committed parity fixture is kept unchanged and
+    # remains declaration-free parity-only. This hashed-encoder development
+    # artifact still supplies no real-data or production evidence.
+    effective_training_config = training_config or _replace_dataclass(
+        _debug.TRAINING_CONFIG,
+        feature_schema_version=V1_FEATURE_SCHEMA_VERSION,
+        missingness_rule=V1_MISSINGNESS_RULE,
     )
-    scorer = trainer.train(train_examples)
+    trainer = LinearTrainer(
+        {
+            example.example_id: feature_map[example.example_id]
+            for example in train_examples
+            if example.example_id in feature_map
+        },
+        config=effective_training_config,
+    )
+    scorer = trainer.train(train_examples, not_evaluated=not_evaluated)
+    if effective_training_config.feature_schema_version is not None or effective_training_config.missingness_rule is not None:
+        if not scorer.is_v1_compatible or tuple(sorted(scorer.feature_names)) != V1_FEATURE_NAMES:
+            raise ArtifactError(
+                "declared development scorer does not match the fixed v1 feature contract",
+                code="feature_schema_mismatch",
+            )
+    train_exclusions = dict(trainer.exclusions)
     scorer_bytes = _debug.canonical_json(scorer.artifact.to_dict())
     scorer_file_sha256 = sha256_hex(scorer_bytes)
     if scorer_file_sha256 != scorer.artifact_sha256:
@@ -322,12 +375,26 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
             code="artifact_hash_mismatch",
         )
     calibration_examples = [example for example in package.examples if example.split == Split.CALIBRATION]
-    calibration_scores = {example.example_id: scorer.score(feature_map[example.example_id]) for example in calibration_examples}
+    calibration_synthetic = {
+        example.example_id: package.companion_metadata[example.example_id].synthetic
+        for example in calibration_examples
+    }
+    # Synthetic and not_evaluated calibration rows are excluded before scoring:
+    # no score is computed for rows that can never enter fitting or denominators.
+    calibration_scores = {
+        example.example_id: scorer.score(feature_map[example.example_id])
+        for example in calibration_examples
+        if not not_evaluated.get(example.example_id, False)
+        and not calibration_synthetic.get(example.example_id, False)
+        and example.label != Label.UNCERTAIN
+    }
     calibrator, report = fit_calibrator(
         calibration_examples,
         calibration_scores,
         strata=package.strata,
         calibration_parts=package.calibration_parts,
+        synthetic=calibration_synthetic,
+        not_evaluated=not_evaluated,
         component_ids={example.example_id: package.companion_metadata[example.example_id].component_id or "" for example in calibration_examples},
         artifact_id=_debug.CALIBRATOR_ARTIFACT_ID,
         version="1.1.0",
@@ -354,6 +421,11 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         )
     report_bytes = calibration_report_bytes(report)
     report_sha256 = sha256_hex(report_bytes)
+    exclusions = DevelopmentBuildExclusions(
+        train=train_exclusions,
+        calibration=dict(report.excluded),
+        not_evaluated_reasons=not_evaluated_reasons,
+    )
     lock_hash = _debug.normalized_text_sha256((_debug._package_root() / "uv.lock").read_bytes())
     protocol_hash = _debug.normalized_text_sha256((_debug._package_root() / "evaluation-protocol.md").read_bytes())
     default_config = _debug.EvaluationConfig()
@@ -394,6 +466,8 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
             "min_group_size": default_config.min_group_size,
         },
         "calibration_quality_status": report.quality.status,
+        "train_exclusions": dict(train_exclusions),
+        "calibration_exclusions": dict(report.excluded),
         "supported_strata": list(report.supported_strata),
         "unsupported_strata": list(report.unsupported_strata),
     }
@@ -402,6 +476,7 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         scorer=scorer,
         calibrator=calibrator,
         report=report,
+        exclusions=exclusions,
         manifest=manifest,
         file_bytes={
             "encoder.json": encoder_bytes,

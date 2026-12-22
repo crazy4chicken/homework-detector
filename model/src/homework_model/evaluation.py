@@ -1260,7 +1260,9 @@ class ModelEvaluator:
             if example.label == Label.UNCERTAIN:
                 exclusions["uncertain"] += 1
                 continue
-            if split_name == "test" and metadata is not None and metadata[example.example_id].synthetic:
+            if split_name != "train" and metadata is not None and metadata[example.example_id].synthetic:
+                # Synthetic rows are authorized train-only development fitting
+                # supplements; calibration/validation/test metrics exclude them.
                 exclusions["synthetic"] += 1
                 continue
             eligible_examples.append(example)

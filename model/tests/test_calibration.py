@@ -228,6 +228,72 @@ class CalibrationSupportTests(unittest.TestCase):
         self.assertEqual(report.n_fit_examples + report.n_check_examples, 79)
         self.assertEqual(calibrator.artifact_sha256, report.artifact_sha256)
 
+    def test_excluded_rows_need_no_score_and_do_not_enter_fit_counts(self) -> None:
+        uncertain = DatasetExample("cal-uncertain", "u-l", "u-r", Label.UNCERTAIN, Split.CALIBRATION, "fit-g0")
+        synthetic = self.examples[1]
+        not_evaluated = self.examples[2]
+        examples = [*self.examples, uncertain]
+        scores = {
+            key: value
+            for key, value in self.scores.items()
+            if key not in (synthetic.example_id, not_evaluated.example_id)
+        }
+        calibrator, report = fit_calibrator(
+            examples,
+            scores,
+            strata=self.strata,
+            calibration_parts=self.parts,
+            synthetic={synthetic.example_id: True},
+            not_evaluated={not_evaluated.example_id: True},
+            component_ids=self.components,
+            **SCORER_KWARGS,
+        )
+        self.assertEqual(report.excluded, {"uncertain": 1, "synthetic": 1, "not_evaluated": 1})
+        self.assertEqual(report.n_fit_examples + report.n_check_examples, 78)
+        retained_examples = [
+            example
+            for example in self.examples
+            if example.example_id not in (synthetic.example_id, not_evaluated.example_id)
+        ]
+        baseline, baseline_report = fit_calibrator(
+            retained_examples,
+            self.scores,
+            strata=self.strata,
+            calibration_parts=self.parts,
+            component_ids=self.components,
+            **SCORER_KWARGS,
+        )
+        self.assertEqual(calibrator.artifact_sha256, baseline.artifact_sha256)
+        self.assertEqual(report.excluded, {"uncertain": 1, "synthetic": 1, "not_evaluated": 1})
+        self.assertEqual(baseline_report.excluded, {"uncertain": 0, "synthetic": 0, "not_evaluated": 0})
+        self.assertEqual(report.support, baseline_report.support)
+        self.assertEqual(report.quality, baseline_report.quality)
+        self.assertEqual(report.threshold, baseline_report.threshold)
+        for retained in (self.examples[3], self.examples[4]):
+            with self.assertRaises(CalibrationError) as missing:
+                reduced = {key: value for key, value in self.scores.items() if key != retained.example_id}
+                fit_calibrator(
+                    self.examples,
+                    reduced,
+                    strata=self.strata,
+                    calibration_parts=self.parts,
+                    component_ids=self.components,
+                    **SCORER_KWARGS,
+                )
+            self.assertEqual(missing.exception.code, "missing_calibration_score")
+        for invalid in (float("nan"), True, "0.5"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(CalibrationError) as bad_score:
+                    fit_calibrator(
+                        self.examples,
+                        {**self.scores, self.examples[3].example_id: invalid},
+                        strata=self.strata,
+                        calibration_parts=self.parts,
+                        component_ids=self.components,
+                        **SCORER_KWARGS,
+                    )
+                self.assertEqual(bad_score.exception.code, "invalid_calibration_score")
+
     def test_support_groups_use_component_id_not_source_group_id(self) -> None:
         _, report = fit_calibrator(
             self.examples,
