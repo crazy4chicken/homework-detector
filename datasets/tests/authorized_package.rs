@@ -5,7 +5,8 @@ use homework_datasets::{
     DatasetScope, DatasetSplitExchange, ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE,
     PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
     PackageKind, PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
-    annotations_to_json_string, validate_annotations_and_companion, validate_conflict_resolutions,
+    annotations_to_json_string, companion_metadata_to_json_string,
+    validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -300,6 +301,7 @@ fn valid_companion() -> BTreeMap<String, PackageCompanionRecord> {
             component_id: "component-fixture-1".to_owned(),
             stratum: ExampleStratum::default(),
             calibration_part: Some(CalibrationPart::Fit),
+            generation_provenance: None,
         },
     )])
 }
@@ -508,6 +510,18 @@ fn annotations_json_serializes_sorted_annotations_and_conflict_history() {
         json.find("\"conflict_key\":\"a-pair\"").unwrap()
             < json.find("\"conflict_key\":\"z-pair\"").unwrap()
     );
+}
+
+#[test]
+fn companion_metadata_json_serializes_stratum_and_provenance_fields() {
+    let json = companion_metadata_to_json_string(&valid_companion());
+    assert!(json.starts_with("{\"ex-1\":{"));
+    assert!(json.contains("\"component_id\":\"component-fixture-1\""));
+    assert!(json.contains("\"calibration_part\":\"fit\""));
+    assert!(json.contains("\"generation_provenance\":null"));
+    assert!(json.contains(
+        "\"stratum\":{\"modality\":null,\"language\":null,\"length_regime\":null,\"cohort_size_regime\":null,\"group_size_regime\":null,\"assignment_family\":null}"
+    ));
 }
 
 #[test]

@@ -14,7 +14,7 @@ use crate::validation::validate_span;
 use crate::validation::{is_sha256_hex, require_present, validate_scope};
 use crate::{
     CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange, ExampleStratum,
-    HardNegativeClass, Label, Side, SupportingSpan,
+    GenerationProvenance, HardNegativeClass, Label, Side, SupportingSpan,
 };
 
 /// Root-owned hard per-run limits (REQ-062).
@@ -563,6 +563,7 @@ pub struct PackageCompanionRecord {
     pub component_id: String,
     pub stratum: ExampleStratum,
     pub calibration_part: Option<CalibrationPart>,
+    pub generation_provenance: Option<GenerationProvenance>,
 }
 
 /// One `annotations.json` record, keyed by `adjudication_id`.
@@ -682,6 +683,17 @@ pub fn validate_annotations_and_companion(
         }
         if record.synthetic && row.split != crate::Split::Train {
             return Err(DatasetError::SplitLeakage);
+        }
+        if record.synthetic {
+            record
+                .generation_provenance
+                .as_ref()
+                .ok_or(DatasetError::InvalidInput("missing_generation_provenance"))?
+                .validate()?;
+        } else if record.generation_provenance.is_some() {
+            return Err(DatasetError::InvalidInput(
+                "generation_provenance_on_non_synthetic",
+            ));
         }
         let annotation = annotations
             .get(&record.adjudication_id)
@@ -872,4 +884,68 @@ pub fn annotations_to_json_string(
         annotation_parts.join(","),
         resolutions
     )
+}
+
+fn optional_string_json(value: &Option<String>) -> String {
+    value
+        .as_deref()
+        .map(json_quote)
+        .unwrap_or_else(|| "null".to_owned())
+}
+
+/// Canonical `companion_metadata.json`: top-level map keyed by example_id.
+pub fn companion_metadata_to_json_string(
+    companion: &BTreeMap<String, PackageCompanionRecord>,
+) -> String {
+    let entries = companion
+        .iter()
+        .map(|(example_id, record)| {
+            let hard_negative = match record.hard_negative_class {
+                Some(class) => json_quote(class.as_str()),
+                None => "null".to_owned(),
+            };
+            let calibration = match record.calibration_part {
+                Some(CalibrationPart::Fit) => "\"fit\"",
+                Some(CalibrationPart::Check) => "\"check\"",
+                None => "null",
+            };
+            let stratum = &record.stratum;
+            let stratum = format!(
+                "{{\"modality\":{},\"language\":{},\"length_regime\":{},\"cohort_size_regime\":{},\"group_size_regime\":{},\"assignment_family\":{}}}",
+                optional_string_json(&stratum.modality),
+                optional_string_json(&stratum.language),
+                optional_string_json(&stratum.length_regime),
+                optional_string_json(&stratum.cohort_size_regime),
+                optional_string_json(&stratum.group_size_regime),
+                optional_string_json(&stratum.assignment_family)
+            );
+            let provenance = match &record.generation_provenance {
+                Some(provenance) => format!(
+                    "{{\"generator_name\":{},\"generator_source\":{},\"generator_source_sha256\":{},\"command\":{},\"deterministic\":{},\"seed\":{},\"generated_on\":{},\"method\":{}}}",
+                    json_quote(&provenance.generator_name),
+                    json_quote(&provenance.generator_source),
+                    json_quote(&provenance.generator_source_sha256),
+                    json_quote(&provenance.command),
+                    if provenance.deterministic { "true" } else { "false" },
+                    optional_string_json(&provenance.seed),
+                    json_quote(&provenance.generated_on),
+                    json_quote(&provenance.method)
+                ),
+                None => "null".to_owned(),
+            };
+            format!(
+                "{}:{{\"hard_negative_class\":{},\"synthetic\":{},\"adjudication_id\":{},\"component_id\":{},\"stratum\":{},\"calibration_part\":{},\"generation_provenance\":{}}}",
+                json_quote(example_id),
+                hard_negative,
+                if record.synthetic { "true" } else { "false" },
+                json_quote(&record.adjudication_id),
+                json_quote(&record.component_id),
+                stratum,
+                calibration,
+                provenance
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{{}}}", entries)
 }
