@@ -70,6 +70,7 @@ fn valid_bundle() -> EvaluationBundle {
                     .then_some(HardNegativeClass::StarterFileOrTemplate),
                 synthetic: index == 1,
                 adjudication_id: adjudication_id.clone(),
+                component_id: format!("bundle-component-{index}"),
             },
         );
         adjudications.insert(
@@ -318,6 +319,7 @@ fn every_exchange_row_needs_exact_companion_metadata_and_strata() {
             hard_negative_class: None,
             synthetic: false,
             adjudication_id: "bundle-adj-1".to_owned(),
+            component_id: "bundle-component-1".to_owned(),
         },
     );
     assert_invalid(
@@ -1027,6 +1029,7 @@ fn valid_synthetic_fixture() -> DevelopmentFixture {
                 hard_negative_class: None,
                 synthetic: true,
                 adjudication_id: format!("fixture-adj-{index}"),
+                component_id: format!("component-fixture-{index}"),
             },
         );
     }
@@ -1181,6 +1184,7 @@ fn development_fixture_validates_hashes_metadata_coverage_and_identity() {
             hard_negative_class: None,
             synthetic: true,
             adjudication_id: "fixture-adj-orphan".to_owned(),
+            component_id: "component-fixture-orphan".to_owned(),
         },
     );
     assert_eq!(

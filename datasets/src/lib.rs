@@ -232,6 +232,7 @@ pub struct ExampleMetadata {
     pub hard_negative_class: Option<HardNegativeClass>,
     pub synthetic: bool,
     pub adjudication_id: String,
+    pub component_id: String,
 }
 
 /// Typed split result carrying the exchange, applied policy provenance, and

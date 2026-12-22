@@ -131,6 +131,8 @@ fn metadata_json(metadata: &BTreeMap<String, ExampleMetadata>) -> String {
         push_bool(&mut output, entry.synthetic);
         output.push_str(",\"adjudication_id\":");
         push_json_string(&mut output, &entry.adjudication_id);
+        output.push_str(",\"component_id\":");
+        push_json_string(&mut output, &entry.component_id);
         output.push('}');
     }
     output.push('}');

@@ -323,6 +323,7 @@ impl EvaluationBundle {
         let mut row_ids: BTreeSet<&str> = BTreeSet::new();
         let mut source_group_splits: BTreeMap<&str, Split> = BTreeMap::new();
         let mut submission_splits: BTreeMap<&str, Split> = BTreeMap::new();
+        let mut component_splits: BTreeMap<&str, Split> = BTreeMap::new();
         let mut actual_counts: BTreeMap<Split, u64> = BTreeMap::new();
         actual_counts.insert(Split::Train, 0);
         actual_counts.insert(Split::Calibration, 0);
@@ -369,6 +370,12 @@ impl EvaluationBundle {
                 .metadata
                 .get(&row.example_id)
                 .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+            require_present(&metadata.component_id, "missing_component_id")?;
+            if let Some(existing) = component_splits.insert(&metadata.component_id, row.split)
+                && existing != row.split
+            {
+                return Err(DatasetError::SplitLeakage);
+            }
             if metadata.synthetic && row.split != Split::Train {
                 return Err(DatasetError::SplitLeakage);
             }

@@ -552,8 +552,10 @@ fn assigns_whole_units_and_preserves_exchange_and_companion_metadata() {
                 hard_negative_class: original.hard_negative,
                 synthetic: original.synthetic,
                 adjudication_id: original.adjudication.adjudication_id.clone(),
+                component_id: metadata.component_id.clone(),
             }
         );
+        assert!(metadata.component_id.starts_with("component-"));
         let output = result
             .exchange
             .examples

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::sha256::sha256_hex;
 use crate::validation::{is_sha256_hex, validate_ingested};
 use crate::{
     DatasetError, DatasetSplitExchange, DatasetSplitResult, ExampleMetadata, HardNegativeClass,
@@ -146,6 +147,7 @@ impl DisjointSet {
 struct Component {
     indices: Vec<usize>,
     canonical_key: String,
+    component_id: String,
     min_source_group_id: String,
     min_example_id: String,
     contains_synthetic: bool,
@@ -196,6 +198,22 @@ fn canonical_component_key(examples: &[LabeledExample], indices: &[usize]) -> St
         key.push('|');
     }
     key
+}
+
+fn component_id(examples: &[LabeledExample], indices: &[usize]) -> String {
+    let mut ids: Vec<&str> = indices
+        .iter()
+        .map(|index| examples[*index].example_id.as_str())
+        .collect();
+    ids.sort_unstable();
+    let mut bytes = b"homework-datasets/component-id/v1\n".to_vec();
+    for id in ids {
+        bytes.extend_from_slice(id.len().to_string().as_bytes());
+        bytes.push(b':');
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.push(b'\n');
+    }
+    format!("component-{}", sha256_hex(&bytes))
 }
 
 fn build_components(
@@ -256,6 +274,7 @@ fn build_components(
         .map(|indices| {
             let contains_synthetic = indices.iter().any(|index| examples[*index].synthetic);
             let canonical_key = canonical_component_key(examples, &indices);
+            let component_id = component_id(examples, &indices);
             let min_source_group_id = indices
                 .iter()
                 .map(|index| examples[*index].source_group_id.as_str())
@@ -271,6 +290,7 @@ fn build_components(
             Component {
                 indices,
                 canonical_key,
+                component_id,
                 min_source_group_id,
                 min_example_id,
                 contains_synthetic,
@@ -514,10 +534,10 @@ impl DeterministicGroupedSplitter {
                 CalibrationPart::Check
             };
             if part == CalibrationPart::Fit {
-                calibration_fit_component_ids.push(component.min_source_group_id.clone());
+                calibration_fit_component_ids.push(component.component_id.clone());
                 calibration_fit_example_count += component.indices.len() as u64;
             } else {
-                calibration_check_component_ids.push(component.min_source_group_id.clone());
+                calibration_check_component_ids.push(component.component_id.clone());
                 calibration_check_example_count += component.indices.len() as u64;
             }
             for &index in &component.indices {
@@ -555,6 +575,17 @@ impl DeterministicGroupedSplitter {
                 .collect(),
         };
         let mut metadata = BTreeMap::new();
+        let component_id_by_example: BTreeMap<&str, &str> = components
+            .iter()
+            .flat_map(|component| {
+                component.indices.iter().map(move |index| {
+                    (
+                        examples[*index].example_id.as_str(),
+                        component.component_id.as_str(),
+                    )
+                })
+            })
+            .collect();
         for example in examples {
             metadata.insert(
                 example.example_id.clone(),
@@ -562,6 +593,10 @@ impl DeterministicGroupedSplitter {
                     hard_negative_class: example.hard_negative,
                     synthetic: example.synthetic,
                     adjudication_id: example.adjudication.adjudication_id.clone(),
+                    component_id: component_id_by_example
+                        .get(example.example_id.as_str())
+                        .expect("every example belongs to a component")
+                        .to_string(),
                 },
             );
         }
