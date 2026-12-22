@@ -78,6 +78,13 @@ fn manifest_requires_shared_schema_version() {
         DatasetError::InvalidInput("invalid_package_schema_version")
     );
 
+    let mut reserved_path = valid_manifest();
+    reserved_path.submissions[0].files[0].path = "manifest.json".to_owned();
+    assert_eq!(
+        reserved_path.validate().unwrap_err(),
+        DatasetError::InvalidInput("reserved_package_artifact_path")
+    );
+
     let mut duplicate_file = valid_manifest();
     let mut second = file_reference();
     second.path = "content/second.txt".to_owned();

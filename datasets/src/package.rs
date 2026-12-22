@@ -207,6 +207,9 @@ impl PackageManifest {
             }
             for file in &submission.files {
                 file.validate_descriptor()?;
+                if RESERVED_ROOT_ARTIFACTS.contains(&file.path.as_str()) {
+                    return Err(DatasetError::InvalidInput("reserved_package_artifact_path"));
+                }
                 if !file_ids.insert(file.file_id.as_str()) {
                     return Err(DatasetError::InvalidInput("duplicate_file_id"));
                 }
