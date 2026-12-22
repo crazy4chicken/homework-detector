@@ -570,70 +570,133 @@ def _capacity_threshold(rows: Sequence[_Ranked], capacity: int) -> float | None:
     return top[-1].score if top else None
 
 
-def _coverage_section(context: EvaluationContext, examples: Sequence[DatasetExample]) -> dict[str, Any]:
+def _unavailable_recall(status: str, n: int = 0) -> dict[str, Any]:
+    return {"value": None, "ci_low": None, "ci_high": None, "n": n, "status": status}
+
+
+def _coverage_section(
+    context: EvaluationContext,
+    examples: Sequence[DatasetExample],
+) -> dict[str, Any]:
     ledger = {str(key): int(value) for key, value in context.coverage_ledger.items()}
     section: dict[str, Any] = {"mode": context.mode, "ledger": ledger}
     if context.mode not in ("exhaustive", "candidate", "unknown"):
         raise EvaluationError("mode must be exhaustive, candidate, or unknown", code="invalid_evaluation_mode")
     if context.mode == "candidate":
         section["status"] = "incomplete_coverage"
-        if context.exhaustive_reference_ids is None:
+        evaluated = (
+            None
+            if context.candidate_evaluated_ids is None
+            else set(context.candidate_evaluated_ids)
+        )
+        reference = (
+            None
+            if context.exhaustive_reference_ids is None
+            else set(context.exhaustive_reference_ids)
+        )
+        full_pair_denominator = ledger.get("exhaustive_reference_pair_count")
+        full_pair_numerator = ledger.get("candidate_evaluated_reference_pair_count")
+        if full_pair_denominator is None or full_pair_numerator is None:
+            if reference is not None and not reference and full_pair_denominator is None:
+                section["recall"] = _unavailable_recall("insufficient_data")
+            else:
+                section["recall"] = _unavailable_recall(
+                    "unknown", full_pair_denominator or 0
+                )
+        elif full_pair_denominator == 0:
+            section["recall"] = _unavailable_recall("insufficient_data")
+        else:
             section["recall"] = {
-                "value": None,
+                "value": full_pair_numerator / full_pair_denominator,
                 "ci_low": None,
                 "ci_high": None,
-                "n": 0,
-                "status": "unknown",
+                "n": full_pair_denominator,
+                "status": "ok",
             }
-        else:
-            reference = set(context.exhaustive_reference_ids)
-            evaluated = set(context.candidate_evaluated_ids or frozenset())
-            if reference:
-                covered = len(reference & evaluated)
-                section["recall"] = {
-                    "value": covered / len(reference),
-                    "ci_low": None,
-                    "ci_high": None,
-                    "n": len(reference),
-                    "status": "ok",
-                }
-            else:
-                section["recall"] = {
-                    "value": None,
-                    "ci_low": None,
-                    "ci_high": None,
-                    "n": 0,
-                    "status": "insufficient_data",
-                }
-            positive_reference = {
+
+        mapped_positive_reference = (
+            set()
+            if reference is None
+            else {
                 example.example_id
                 for example in examples
-                if example.example_id in reference and example.label == Label.COPYING_POSITIVE
+                if example.example_id in reference
+                and example.label == Label.COPYING_POSITIVE
             }
-            if positive_reference:
-                covered_positives = len(positive_reference & evaluated)
-                missed = tuple(sorted(positive_reference - evaluated))
-                section["copying_positive_recall"] = {
-                    "value": covered_positives / len(positive_reference),
-                    "n": len(positive_reference),
-                    "status": "ok",
-                }
-                section["missed_positive_count"] = len(missed)
-                section["missed_positive_ids"] = missed
-            else:
+        )
+        full_positive_denominator = ledger.get("exhaustive_reference_positive_count")
+        full_positive_numerator = ledger.get("candidate_evaluated_reference_positive_count")
+        if full_positive_denominator is not None or full_positive_numerator is not None:
+            if full_positive_denominator is None or full_positive_numerator is None:
                 section["copying_positive_recall"] = {
                     "value": None,
-                    "n": len(positive_reference),
+                    "n": full_positive_denominator or 0,
+                    "status": "unknown",
+                }
+                section["missed_positive_count"] = None
+                section["missed_positive_ids"] = None
+            elif full_positive_denominator == 0:
+                section["copying_positive_recall"] = {
+                    "value": None,
+                    "n": 0,
                     "status": "insufficient_data",
                 }
                 section["missed_positive_count"] = 0
                 section["missed_positive_ids"] = ()
+            else:
+                section["copying_positive_recall"] = {
+                    "value": full_positive_numerator / full_positive_denominator,
+                    "n": full_positive_denominator,
+                    "status": "ok",
+                }
+                section["missed_positive_count"] = max(
+                    full_positive_denominator - full_positive_numerator, 0
+                )
+                section["missed_positive_ids"] = (
+                    None
+                    if evaluated is None
+                    else tuple(sorted(mapped_positive_reference - evaluated))
+                )
+        elif reference is None:
+            section["copying_positive_recall"] = {
+                "value": None,
+                "n": 0,
+                "status": "unknown",
+            }
+            section["missed_positive_count"] = None
+            section["missed_positive_ids"] = None
+        elif not mapped_positive_reference:
+            section["copying_positive_recall"] = {
+                "value": None,
+                "n": 0,
+                "status": "insufficient_data",
+            }
+            section["missed_positive_count"] = 0
+            section["missed_positive_ids"] = ()
+        elif evaluated is None:
+            section["copying_positive_recall"] = {
+                "value": None,
+                "n": len(mapped_positive_reference),
+                "status": "unknown",
+            }
+            section["missed_positive_count"] = None
+            section["missed_positive_ids"] = None
+        else:
+            covered_positives = len(mapped_positive_reference & evaluated)
+            missed = tuple(sorted(mapped_positive_reference - evaluated))
+            section["copying_positive_recall"] = {
+                "value": covered_positives / len(mapped_positive_reference),
+                "n": len(mapped_positive_reference),
+                "status": "ok",
+            }
+            section["missed_positive_count"] = len(missed)
+            section["missed_positive_ids"] = missed
     elif context.mode == "exhaustive":
         section["status"] = "exhaustive"
         section["recall"] = {"value": 1.0, "ci_low": None, "ci_high": None, "n": 0, "status": "not_applicable"}
     else:
         section["status"] = "unknown"
-        section["recall"] = {"value": None, "ci_low": None, "ci_high": None, "n": 0, "status": "unknown"}
+        section["recall"] = _unavailable_recall("unknown")
     return section
 
 
@@ -653,13 +716,33 @@ def _evaluate_evidence(
     if file_resolver is None:
         return {"status": "unavailable", "reason": "file-aware authorized content resolver is required"}
     by_id = {example.example_id: example for example in examples}
-    swapped_ids = {
-        example_id
-        for example_id, join in (pair_joins or {}).items()
-        if join.orientation == "swapped"
-    }
+
     def _flip(side: str) -> str:
         return "right" if side == "left" else "left"
+
+    def _canonical_side(span: Any, *, swapped: bool) -> str:
+        if not isinstance(span, EvidenceSpan):
+            raise EvaluationError("evidence spans must be EvidenceSpan records", code="invalid_evidence_span")
+        return _flip(span.side) if swapped else span.side
+
+    def _is_utf8_boundary(raw: bytes, offset: int) -> bool:
+        if offset < 0 or offset > len(raw):
+            return False
+        return offset == len(raw) or (raw[offset] & 0xC0) != 0x80
+
+    def _same_file_identity(left: EvidenceSpan, right: EvidenceSpan, *, strict: bool) -> bool:
+        if left.file_id != right.file_id:
+            return False
+        if strict:
+            return (
+                left.content_hash is not None
+                and right.content_hash is not None
+                and left.content_hash.lower() == right.content_hash.lower()
+            )
+        if left.content_hash is not None and right.content_hash is not None:
+            return left.content_hash.lower() == right.content_hash.lower()
+        return True
+
     referenced_ids = sorted(set(gold_spans) | set(predicted_spans))
     total_spans = 0
     valid_offset = 0
@@ -674,55 +757,80 @@ def _evaluate_evidence(
         example = by_id.get(example_id)
         if example is None:
             raise EvaluationError("evidence references an unknown example", code="unknown_evidence_example")
-        gold = tuple(gold_spans.get(example_id, ()))
-        predicted = tuple(predicted_spans.get(example_id, ()))
-        if example_id in swapped_ids:
-            def _remap(span: EvidenceSpan) -> EvidenceSpan:
-                return EvidenceSpan(span.side if span.side not in ("left", "right") else _flip(span.side), span.start, span.end, span.content_hash, span.file_id)
-            gold = tuple(_remap(span) for span in gold)
-            predicted = tuple(_remap(span) for span in predicted)
-        side_submission = {"left": example.left_id, "right": example.right_id}
-        for span in (*gold, *predicted):
-            total_spans += 1
-            if not isinstance(span, EvidenceSpan):
-                raise EvaluationError("evidence spans must be EvidenceSpan records", code="invalid_evidence_span")
-            try:
+        join = (pair_joins or {}).get(example_id)
+        scoped_joins = bool(pair_joins)
+        swapped = join is not None and join.orientation == "swapped"
+        strict_identity = file_resolver is not None or scoped_joins
+        # Both gold and predicted spans are supplied exchange-oriented; validate and
+        # canonicalize each once, keeping the original exchange side for resolution.
+        gold_canon = [
+            (span, _canonical_side(span, swapped=swapped))
+            for span in tuple(gold_spans.get(example_id, ()))
+        ]
+        predicted_canon = [
+            (span, _canonical_side(span, swapped=swapped))
+            for span in tuple(predicted_spans.get(example_id, ()))
+        ]
+        content_cache: dict[tuple[str, str, str], bytes] = {}
+        gold_by_side: dict[str, list[EvidenceSpan]] = {"left": [], "right": []}
+        predicted_by_side: dict[str, list[EvidenceSpan]] = {"left": [], "right": []}
+        for canonical_spans, bucket in (
+            (gold_canon, gold_by_side),
+            (predicted_canon, predicted_by_side),
+        ):
+            for span, canonical_side in canonical_spans:
+                total_spans += 1
+                exchange_side = span.side
                 if not span.file_id:
                     raise EvaluationError("file-aware evidence requires a file_id", code="missing_file_id")
                 if not span.content_hash:
                     raise EvaluationError("file-aware evidence requires a content_hash", code="missing_content_hash")
-                content = file_resolver(
-                    FileContentReference(example_id, span.side, span.file_id, span.content_hash)
+                cache_key = (exchange_side, span.file_id, span.content_hash)
+                content = content_cache.get(cache_key)
+                if content is None:
+                    try:
+                        content = file_resolver(
+                            FileContentReference(
+                                example_id, exchange_side, span.file_id, span.content_hash
+                            )
+                        )
+                    except EvaluationError:
+                        raise
+                    except Exception as exc:  # authorized resolver failure is reported, never content
+                        raise EvaluationError("content resolver failed", code="resolver_failed") from exc
+                    if not isinstance(content, (bytes, bytearray)):
+                        raise EvaluationError("content resolver returned non-bytes content", code="invalid_resolver_content")
+                    content = bytes(content)
+                    try:
+                        content.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise EvaluationError("content resolver returned non-UTF-8 content", code="invalid_utf8") from exc
+                    content_cache[cache_key] = content
+                hash_checked += 1
+                if span.content_hash.lower() == sha256_hex(content):
+                    hash_valid += 1
+                else:
+                    raise EvaluationError(
+                        "evidence content hash does not match resolver content",
+                        code="content_hash_mismatch",
+                    )
+                offset_valid = (
+                    0 <= span.start < span.end <= len(content)
+                    and _is_utf8_boundary(content, span.start)
+                    and _is_utf8_boundary(content, span.end)
                 )
-            except EvaluationError:
-                raise
-            except Exception as exc:  # authorized resolver failure is reported, never content
-                raise EvaluationError("content resolver failed", code="resolver_failed") from exc
-            if not isinstance(content, (bytes, bytearray)):
-                raise EvaluationError("content resolver returned non-bytes content", code="invalid_resolver_content")
-            try:
-                bytes(content).decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise EvaluationError("content resolver returned non-UTF-8 content", code="invalid_utf8") from exc
-            if 0 <= span.start < span.end <= len(content):
-                valid_offset += 1
-            hash_checked += 1
-            if span.content_hash.lower() == sha256_hex(bytes(content)):
-                hash_valid += 1
-            else:
-                raise EvaluationError(
-                    "evidence content hash does not match resolver content",
-                    code="content_hash_mismatch",
-                )
+                if offset_valid:
+                    valid_offset += 1
+                    bucket[canonical_side].append(span)
         for side in ("left", "right"):
-            gold_side = [span for span in gold if span.side == side]
-            predicted_side = [span for span in predicted if span.side == side]
+            gold_side = gold_by_side[side]
+            predicted_side = predicted_by_side[side]
             gold_total += len(gold_side)
             predicted_total += len(predicted_side)
             candidates: list[tuple[float, int, int]] = []
             for pi, pspan in enumerate(predicted_side):
                 for gi, gspan in enumerate(gold_side):
-                    if pspan.file_id != gspan.file_id:
+                    if not _same_file_identity(pspan, gspan, strict=strict_identity):
                         continue
                     overlap = min(pspan.end, gspan.end) - max(pspan.start, gspan.start)
                     if overlap > 0:
@@ -742,7 +850,7 @@ def _evaluate_evidence(
                 if predicted_side:
                     top = predicted_side[0]
                     if any(
-                        top.file_id == g.file_id
+                        _same_file_identity(top, g, strict=strict_identity)
                         and min(top.end, g.end) - max(top.start, g.start) > 0
                         for g in gold_side
                     ):
@@ -963,16 +1071,25 @@ class ModelEvaluator:
                 exclusions["synthetic"] += 1
                 continue
             eligible_examples.append(example)
-        scores, auto_not_evaluated = self._scores(eligible_examples)
-        not_evaluated_ids = set(self._context.not_evaluated_ids) | auto_not_evaluated
-        if not_evaluated_ids:
-            remaining = []
+        coverage_examples = tuple(eligible_examples)
+        explicit_not_evaluated = self._context.not_evaluated_ids
+        if explicit_not_evaluated:
+            remaining: list[DatasetExample] = []
+            skipped = 0
             for example in eligible_examples:
-                if example.example_id in not_evaluated_ids:
-                    exclusions["not_evaluated"] += 1
+                if example.example_id in explicit_not_evaluated:
+                    skipped += 1
                 else:
                     remaining.append(example)
+            exclusions["not_evaluated"] += skipped
             eligible_examples = remaining
+        scores, auto_not_evaluated = self._scores(eligible_examples)
+        if auto_not_evaluated:
+            eligible_examples = [
+                example for example in eligible_examples
+                if example.example_id not in auto_not_evaluated
+            ]
+            exclusions["not_evaluated"] += len(auto_not_evaluated)
         rows = _rows_for(
             eligible_examples,
             scores,
@@ -1154,9 +1271,15 @@ class ModelEvaluator:
         provenance["fixed_precision"] = str(config.fixed_precision)
 
         ablations, missing = self._ablations(eligible_examples, metadata, config)
-        eligible_ids = {example.example_id for example in eligible_examples}
-        evidence_gold = {key: value for key, value in self._context.gold_spans.items() if key in eligible_ids}
-        evidence_predicted = {key: value for key, value in self._context.predicted_spans.items() if key in eligible_ids}
+        retrieved_examples = list(coverage_examples)
+        if self._context.candidate_evaluated_ids is not None:
+            retrieved_ids = set(self._context.candidate_evaluated_ids)
+            retrieved_examples = [
+                example for example in coverage_examples if example.example_id in retrieved_ids
+            ]
+        evidence_ids = {example.example_id for example in retrieved_examples}
+        evidence_gold = {key: value for key, value in self._context.gold_spans.items() if key in evidence_ids}
+        evidence_predicted = {key: value for key, value in self._context.predicted_spans.items() if key in evidence_ids}
         compute_cost = {
             "examples_evaluated": len(rows),
             "examples_total": len(examples),
@@ -1183,7 +1306,7 @@ class ModelEvaluator:
             hard_negative_fpr=hard_negative,
             calibration=self._calibration_section(eligible_examples, scores),
             evidence=_evaluate_evidence(
-                eligible_examples,
+                retrieved_examples,
                 evidence_gold,
                 evidence_predicted,
                 self._context.content_resolver,
@@ -1191,7 +1314,7 @@ class ModelEvaluator:
                 pair_joins=self._context.pair_joins,
             ),
             groups=_group_section(rows, threshold, config.min_group_size),
-        coverage=_coverage_section(self._context, eligible_examples),
+            coverage=_coverage_section(self._context, coverage_examples),
             synthetic_accounting=synthetic_accounting,
             ablations=ablations,
             ablation_matrix_missing=missing,
