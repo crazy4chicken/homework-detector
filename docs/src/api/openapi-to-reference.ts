@@ -352,6 +352,7 @@ function buildResponses(document: JsonObject, raw: unknown): ResponseView[] {
   const result: ResponseView[] = []
   for (const status of statuses) {
     const response = expectObject(dereference(document, responses[status]), `response "${status}"`)
+    const description = expectString(response.description, `response "${status}" description`)
     const headers: HeaderView[] = []
     if (response.headers !== undefined) {
       const headerObject = expectObject(response.headers, `response "${status}" headers`)
@@ -368,11 +369,11 @@ function buildResponses(document: JsonObject, raw: unknown): ResponseView[] {
     }
     const view: ResponseView = {
       status,
+      description,
       isError: /^[45]/.test(status),
       headers,
       content: buildMediaSchemas(document, response.content),
     }
-    if (typeof response.description === 'string') view.description = response.description
     result.push(view)
   }
   return result
