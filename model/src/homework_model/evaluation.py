@@ -650,8 +650,8 @@ def _evaluate_evidence(
         return {"status": "unavailable", "reason": "no evidence spans supplied"}
     if not gold_spans or not predicted_spans:
         return {"status": "unavailable", "reason": "both gold and predicted spans are required"}
-    if resolver is None and file_resolver is None:
-        return {"status": "unavailable", "reason": "authorized content resolver is required"}
+    if file_resolver is None:
+        return {"status": "unavailable", "reason": "file-aware authorized content resolver is required"}
     by_id = {example.example_id: example for example in examples}
     swapped_ids = {
         example_id
@@ -687,16 +687,13 @@ def _evaluate_evidence(
             if not isinstance(span, EvidenceSpan):
                 raise EvaluationError("evidence spans must be EvidenceSpan records", code="invalid_evidence_span")
             try:
-                if file_resolver is not None:
-                    if not span.file_id:
-                        raise EvaluationError("file-aware evidence requires a file_id", code="missing_file_id")
-                    if not span.content_hash:
-                        raise EvaluationError("file-aware evidence requires a content_hash", code="missing_content_hash")
-                    content = file_resolver(
-                        FileContentReference(example_id, span.side, span.file_id, span.content_hash)
-                    )
-                else:
-                    content = resolver(side_submission[span.side])  # type: ignore[misc]
+                if not span.file_id:
+                    raise EvaluationError("file-aware evidence requires a file_id", code="missing_file_id")
+                if not span.content_hash:
+                    raise EvaluationError("file-aware evidence requires a content_hash", code="missing_content_hash")
+                content = file_resolver(
+                    FileContentReference(example_id, span.side, span.file_id, span.content_hash)
+                )
             except EvaluationError:
                 raise
             except Exception as exc:  # authorized resolver failure is reported, never content
@@ -709,15 +706,14 @@ def _evaluate_evidence(
                 raise EvaluationError("content resolver returned non-UTF-8 content", code="invalid_utf8") from exc
             if 0 <= span.start < span.end <= len(content):
                 valid_offset += 1
-            if span.content_hash is not None:
-                hash_checked += 1
-                if span.content_hash.lower() == sha256_hex(bytes(content)):
-                    hash_valid += 1
-                else:
-                    raise EvaluationError(
-                        "evidence content hash does not match resolver content",
-                        code="content_hash_mismatch",
-                    )
+            hash_checked += 1
+            if span.content_hash.lower() == sha256_hex(bytes(content)):
+                hash_valid += 1
+            else:
+                raise EvaluationError(
+                    "evidence content hash does not match resolver content",
+                    code="content_hash_mismatch",
+                )
         for side in ("left", "right"):
             gold_side = [span for span in gold if span.side == side]
             predicted_side = [span for span in predicted if span.side == side]
