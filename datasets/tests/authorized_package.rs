@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 use homework_datasets::{
     CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
@@ -8,6 +9,7 @@ use homework_datasets::{
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
     build_full_package_files, companion_metadata_to_json_string,
     validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
+    write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -740,6 +742,23 @@ fn digest_manifest_requires_exact_package_file_set() {
         digests.verify_exact_file_set(&missing).unwrap_err(),
         DatasetError::InvalidInput("package_file_set_mismatch")
     );
+}
+
+#[test]
+fn package_writer_writes_fresh_directory_and_round_trips_bytes() {
+    let root = std::path::Path::new("target/test-package-writer");
+    let _ = fs::remove_dir_all(root);
+    let files = BTreeMap::from([
+        ("manifest.json".to_owned(), b"{}".to_vec()),
+        ("content/a.txt".to_owned(), b"abc".to_vec()),
+    ]);
+    assert_eq!(write_package_files(root, &files), Ok(()));
+    assert_eq!(fs::read(root.join("content/a.txt")).unwrap(), b"abc");
+    assert_eq!(
+        write_package_files(root, &files).unwrap_err(),
+        DatasetError::InvalidInput("package_root_exists")
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

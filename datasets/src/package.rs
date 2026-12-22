@@ -7,6 +7,8 @@
 //! that must survive that decoding.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 use crate::resolver::is_safe_package_path;
 use crate::sha256::sha256_hex;
@@ -1135,4 +1137,38 @@ pub fn build_full_package_files(
         digest.to_json_string().into_bytes(),
     );
     Ok(files)
+}
+
+/// Write a validated in-memory package file map to a fresh directory.
+///
+/// The destination must not exist. Paths are confined to the new root and
+/// partial output is removed on a write failure.
+pub fn write_package_files(
+    root: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), DatasetError> {
+    if fs::symlink_metadata(root).is_ok() {
+        return Err(DatasetError::InvalidInput("package_root_exists"));
+    }
+    if files.is_empty() {
+        return Err(DatasetError::InvalidInput("empty_package_files"));
+    }
+    if files.keys().any(|path| !is_safe_package_path(path)) {
+        return Err(DatasetError::InvalidInput("unsafe_package_path"));
+    }
+    if fs::create_dir_all(root).is_err() {
+        return Err(DatasetError::InvalidInput("package_write_failed"));
+    }
+    for (path, bytes) in files {
+        let full = root.join(path);
+        let Some(parent) = full.parent() else {
+            let _ = fs::remove_dir_all(root);
+            return Err(DatasetError::InvalidInput("package_write_failed"));
+        };
+        if fs::create_dir_all(parent).is_err() || fs::write(&full, bytes).is_err() {
+            let _ = fs::remove_dir_all(root);
+            return Err(DatasetError::InvalidInput("package_write_failed"));
+        }
+    }
+    Ok(())
 }
