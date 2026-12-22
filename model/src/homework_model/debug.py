@@ -576,6 +576,47 @@ def _approx_equal(actual: float | None, expected: float | None, tolerance: float
     return abs(float(actual) - float(expected)) <= tolerance
 
 
+def _structured_match(actual: Any, expected: Any, tolerance: float) -> bool:
+    """Match JSON structure exactly and bound floating-point differences."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, float) or isinstance(expected, float):
+        return (
+            isinstance(actual, float)
+            and isinstance(expected, float)
+            and abs(actual - expected) <= tolerance
+        )
+    if isinstance(actual, dict) or isinstance(expected, dict):
+        return (
+            isinstance(actual, dict)
+            and isinstance(expected, dict)
+            and actual.keys() == expected.keys()
+            and all(_structured_match(actual[key], expected[key], tolerance) for key in actual)
+        )
+    if isinstance(actual, list) or isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and isinstance(expected, list)
+            and len(actual) == len(expected)
+            and all(
+                _structured_match(actual_item, expected_item, tolerance)
+                for actual_item, expected_item in zip(actual, expected, strict=True)
+            )
+        )
+    return type(actual) is type(expected) and actual == expected
+
+
+def _manifest_metadata(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Return manifest metadata with artifact byte hashes excluded."""
+    return {
+        **{key: value for key, value in manifest.items() if key != "artifacts"},
+        "artifacts": {
+            name: {"file": entry["file"], "artifact_id": entry["artifact_id"]}
+            for name, entry in manifest["artifacts"].items()
+        },
+    }
+
+
 def run_debug(
     fixture_path: str | Path | None = None,
     artifact_dir: str | Path | None = None,
@@ -587,6 +628,9 @@ def run_debug(
     loaded_encoder, loaded_scorer, loaded_calibrator, manifest = load_frozen_bundle(artifact_dir)
     rebuilt = build_artifacts_from_fixture(fixture)
     expected = fixture.get("expected", {})
+    directory = Path(artifact_dir) if artifact_dir is not None else default_artifact_dir()
+    artifact_names = ("encoder", "scorer", "calibrator")
+    artifact_tolerance_keys = {"encoder": "cosine", "scorer": "score", "calibrator": "probability"}
 
     recomputed_hashes = {
         "encoder": rebuilt.encoder.artifact_sha256,
@@ -603,18 +647,106 @@ def run_debug(
         "scorer": loaded_scorer.artifact_sha256,
         "calibrator": loaded_calibrator.artifact_sha256,
     }
+    published_file_hashes = {
+        name: sha256_hex(
+            (directory / manifest["artifacts"][name]["file"]).read_bytes()
+        )
+        for name in artifact_names
+    }
+    rebuilt_manifest_hashes = {
+        name: rebuilt.manifest["artifacts"][name]["sha256"] for name in artifact_names
+    }
+    rebuilt_file_hashes = {
+        name: sha256_hex(
+            rebuilt.file_bytes[rebuilt.manifest["artifacts"][name]["file"]]
+        )
+        for name in artifact_names
+    }
+    loaded_ids = {
+        "encoder": loaded_encoder.artifact_id,
+        "scorer": loaded_scorer.artifact_id,
+        "calibrator": loaded_calibrator.artifact_id,
+    }
+    manifest_ids = {
+        name: manifest["artifacts"][name]["artifact_id"] for name in artifact_names
+    }
+    rebuilt_ids = {
+        "encoder": rebuilt.encoder.artifact_id,
+        "scorer": rebuilt.scorer.artifact_id,
+        "calibrator": rebuilt.calibrator.artifact_id,
+    }
+    rebuilt_manifest_ids = {
+        name: rebuilt.manifest["artifacts"][name]["artifact_id"] for name in artifact_names
+    }
+    published_payloads = {
+        name: json.loads(
+            (directory / manifest["artifacts"][name]["file"]).read_text(encoding="utf-8")
+        )
+        for name in artifact_names
+    }
+    rebuilt_payloads = {
+        name: json.loads(
+            rebuilt.file_bytes[rebuilt.manifest["artifacts"][name]["file"]].decode("utf-8")
+        )
+        for name in artifact_names
+    }
+    artifact_payload_matches = {
+        name: _structured_match(
+            rebuilt_payloads[name],
+            published_payloads[name],
+            float(tolerance[artifact_tolerance_keys[name]]),
+        )
+        for name in artifact_names
+    }
+    manifest_entries_ok = all(
+        set(data["artifacts"]) == set(artifact_names)
+        and all(
+            set(entry) == {"file", "artifact_id", "sha256"}
+            for entry in data["artifacts"].values()
+        )
+        for data in (manifest, rebuilt.manifest)
+    )
+    manifest_metadata_matches = manifest_entries_ok and _structured_match(
+        _manifest_metadata(rebuilt.manifest),
+        _manifest_metadata(manifest),
+        0.0,
+    )
+    own_bytes_ok = (
+        published_file_hashes == manifest_hashes == loaded_hashes
+        and rebuilt_file_hashes == rebuilt_manifest_hashes == recomputed_hashes
+        and manifest_ids == loaded_ids
+        and rebuilt_manifest_ids == rebuilt_ids
+    )
     checks.append(
         {
             "name": "artifacts.recomputed_match_manifest",
-            "passed": recomputed_hashes == manifest_hashes == loaded_hashes,
-            "detail": {"recomputed": recomputed_hashes, "manifest": manifest_hashes},
+            "passed": own_bytes_ok
+            and manifest_metadata_matches
+            and all(artifact_payload_matches.values()),
+            "detail": {
+                "recomputed": recomputed_hashes,
+                "manifest": manifest_hashes,
+                "published_file_hashes": published_file_hashes,
+                "rebuilt_file_hashes": rebuilt_file_hashes,
+                "artifact_payload_matches": artifact_payload_matches,
+                "manifest_metadata_matches": manifest_metadata_matches,
+            },
         }
     )
     checks.append(
         {
             "name": "artifacts.match_expected_fixture_hashes",
-            "passed": expected.get("artifact_hashes") == recomputed_hashes,
-            "detail": {"expected": expected.get("artifact_hashes")},
+            "passed": (
+                expected.get("artifact_hashes")
+                == manifest_hashes
+                == published_file_hashes
+                == loaded_hashes
+            ),
+            "detail": {
+                "expected": expected.get("artifact_hashes"),
+                "manifest": manifest_hashes,
+                "published_file_hashes": published_file_hashes,
+            },
         }
     )
 
@@ -819,9 +951,8 @@ def main(argv: list[str] | None = None) -> int:
     compare_parser.add_argument("--output", default=None)
     verify_parser = subparsers.add_parser("verify-handoff", help="verify frozen artifact handoff")
     verify_parser.add_argument("--artifacts", default=None)
-    smoke_parser = subparsers.add_parser("smoke", help="run structural encoder smoke on a granted pilot package")
+    smoke_parser = subparsers.add_parser("smoke", help="run structural encoder smoke on a pilot package")
     smoke_parser.add_argument("--package", required=True)
-    smoke_parser.add_argument("--grants", default=None)
     smoke_parser.add_argument("--artifacts", default=None)
     train_package_parser = subparsers.add_parser(
         "train-development-package",
@@ -873,8 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
         from .smoke import run_encoder_smoke
 
         try:
-            grants = json.loads(Path(args.grants).read_text(encoding="utf-8")) if args.grants else None
-            resolver = PilotPackageResolver(args.package, grants)
+            resolver = PilotPackageResolver(args.package)
             result = run_encoder_smoke(resolver, artifact_dir=args.artifacts)
         except (OSError, json.JSONDecodeError, ModelError) as exc:
             code = exc.code if isinstance(exc, ModelError) else "invalid_smoke_input"

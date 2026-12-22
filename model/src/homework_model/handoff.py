@@ -25,7 +25,7 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
     """Validate frozen artifact hashes, ids, evaluator version, tolerance and lockfile.
 
     Returns a typed verification summary on success. Raises ``ArtifactError``
-    with a stable code on any mismatch; never returns submission content.
+    with a stable code on any mismatch.
     """
     directory = Path(artifact_dir) if artifact_dir is not None else _debug.default_artifact_dir()
     manifest_path = directory / "manifest.json"

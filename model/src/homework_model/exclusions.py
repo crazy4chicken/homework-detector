@@ -56,8 +56,8 @@ def validate_evaluation_inputs(
 ) -> dict[str, Any]:
     """Classify invalid evaluation inputs into a typed exclusion ledger.
 
-    The helper is deterministic, never drops silently, and never emits content:
-    it returns valid example IDs plus exclusion counts by stable reason code.
+    The helper is deterministic, never drops silently, and returns valid
+    example IDs plus exclusion counts by stable reason code.
     Resolver failures are classified as missing/unreadable/resolver_failure,
     non-UTF-8 content and hash mismatches as their own typed reasons.
     """
@@ -109,7 +109,7 @@ def validate_evaluation_inputs(
                 except OSError:
                     reason = "unreadable_content"
                     break
-                except Exception:  # resolver-specific failures are redacted to a stable code
+                except Exception:  # resolver-specific failures map to a stable code
                     reason = "resolver_failure"
                     break
                 if not isinstance(raw, (bytes, bytearray)):

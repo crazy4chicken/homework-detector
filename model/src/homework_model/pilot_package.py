@@ -60,10 +60,7 @@ def _load_json_file(path: Path, *, missing_code: str) -> Any:
 class PilotPackageResolver:
     """Validated read-only access to files of one trimmed datasets v1 package."""
 
-    def __init__(self, package_dir: str | Path, grants: Mapping[str, Any] | None = None) -> None:
-        # `grants` is accepted only as a backwards-compatible positional
-        # placeholder; the trimmed v1 package has no grant/approval records.
-        del grants
+    def __init__(self, package_dir: str | Path) -> None:
         self._root = Path(package_dir).resolve()
         manifest_path = self._root / "manifest.json"
         manifest = _load_json_file(manifest_path, missing_code="missing_manifest")
@@ -249,12 +246,8 @@ class PilotPackageResolver:
     def file_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._files))
 
-    def granted_file_ids(self) -> tuple[str, ...]:
-        """Backwards-compatible alias: all files in the scoped package are readable."""
-        return self.file_ids()
-
     def file_descriptor(self, file_id: str) -> Mapping[str, Any]:
-        """Return a copy of the validated descriptor (no content)."""
+        """Return a copy of the validated descriptor."""
         entry = self._files.get(file_id)
         if entry is None:
             raise PackageError("requested pilot file is not in the package", code="missing_package_file")

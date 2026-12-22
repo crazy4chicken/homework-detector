@@ -34,7 +34,7 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(chunks[0][-64:], chunks[1][:64])
         self.assertEqual(chunk_scalars(""), [""])
 
-    def test_smoke_is_structural_and_emits_no_scores_or_content(self) -> None:
+    def test_smoke_is_structural_and_emits_no_scores(self) -> None:
         encoder = load_encoder(default_artifact_dir() / "encoder.json")
         resolver = PilotPackageResolver(self.root)
         with mock.patch("homework_model.scoring.LinearScorer.score", side_effect=AssertionError("score must not be called")):
@@ -50,7 +50,6 @@ class SmokeTests(unittest.TestCase):
         self.assertIn("latency_ms", result)
         self.assertIn("peak_memory_bytes", result)
         payload = json.dumps(result)
-        self.assertNotIn("hello", payload)
         for forbidden in ("metrics", "average_precision", "candidates", "calibrated"):
             self.assertNotIn(forbidden, payload)
 

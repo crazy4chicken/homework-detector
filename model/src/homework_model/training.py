@@ -61,7 +61,7 @@ class LinearTrainer:
     """Fit a raw linear scorer on ``train``-split examples only.
 
     Features for each example are supplied by the caller (content-derived only)
-    and are looked up by opaque ``example_id``; identifiers themselves never
+    and are looked up by ``example_id``; identifiers themselves never
     enter the model. Calibration, test, or uncertain examples are rejected
     rather than silently dropped.
     """

@@ -4,7 +4,7 @@ The approved normalized view is NFKC, full default Unicode casefold, then
 Unicode whitespace collapse/trim. Content is chunked into fixed 256-Unicode-
 scalar windows with 64-scalar overlap stopping at end of content. The five
 features are symmetric in the pair of texts; callers order sides by ascending
-opaque submission ID before invoking this content-only computation.
+submission ID before invoking this content-only computation.
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
-"""M1 standalone encoder smoke/inference over a granted pilot package.
+"""M1 standalone encoder smoke/inference over a pilot package.
 
-Structural only: encodes granted UTF-8 files in deterministic 256-Unicode-scalar
+Structural only: encodes UTF-8 files in deterministic 256-Unicode-scalar
 chunks with 64-scalar overlap and batches of 16 chunks, verifies IDs/order,
 finite f32 components and artifact provenance, and records latency/memory.
 It never runs the scorer, trainer, calibrator or evaluator and emits no
@@ -60,7 +60,7 @@ def run_encoder_smoke(
     artifact_dir: str | Path | None = None,
     encoder: HashingEncoder | None = None,
 ) -> dict[str, Any]:
-    """Run structural encoder smoke on granted pilot files; return redacted summary."""
+    """Run structural encoder smoke on pilot files; return structural summary."""
     if encoder is None:
         directory = Path(artifact_dir) if artifact_dir is not None else None
         if directory is None:
@@ -68,7 +68,7 @@ def run_encoder_smoke(
 
             directory = default_artifact_dir()
         encoder = load_encoder(directory / "encoder.json")
-    file_ids = resolver.granted_file_ids()
+    file_ids = resolver.file_ids()
     chunks: list[Chunk] = []
     files_read = 0
     for file_id in file_ids:

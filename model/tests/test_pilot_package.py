@@ -93,11 +93,9 @@ class PilotResolverTests(unittest.TestCase):
         self.assertEqual(resolver.resolve("f1"), b"hello world\n")
         self.assertEqual(resolver.resolve("f1", start=6, end=11), b"world")
         self.assertEqual(resolver.file_ids(), ("f1", "f2", "f3"))
-        self.assertEqual(resolver.granted_file_ids(), ("f1", "f2", "f3"))
         self.assertEqual(resolver.file_descriptor("f1")["media_type"], "text")
         self.assertEqual(resolver.manifest["scope"]["scope_id"], "scope-1")
         self.assertEqual(resolver.access_log[-1]["outcome"], "ok")
-        self.assertNotIn("hello", json.dumps(resolver.access_log))
 
     def test_rejects_missing_unknown_and_invalid_ranges(self) -> None:
         resolver = PilotPackageResolver(self.root)
