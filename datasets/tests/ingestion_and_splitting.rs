@@ -507,7 +507,14 @@ fn assigns_whole_units_and_preserves_exchange_and_companion_metadata() {
                 labels[(unit * 2 + member) % labels.len()],
             );
             record.source_group_id = format!("source-group-{unit}");
-            if unit % 2 == 0 {
+            if unit % 2 == 0
+                && matches!(
+                    record.label,
+                    Label::SharedSourceNegative
+                        | Label::PermittedCollaborationNegative
+                        | Label::UnrelatedNegative
+                )
+            {
                 record.hard_negative = hard_negatives[(unit + member) % hard_negatives.len()];
             }
             if id == "ex-3-1" {
@@ -991,4 +998,24 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
         &BTreeSet::from(["forced-ex-0".to_owned()]),
     );
     assert_eq!(conflict, Err(DatasetError::SplitLeakage));
+}
+
+#[test]
+fn ingestion_rejects_hard_negative_class_on_positive_or_uncertain_examples() {
+    for label in [Label::CopyingPositive, Label::Uncertain] {
+        let mut record = example("hard-negative-guard", "guard-left", "guard-right", label);
+        record.hard_negative = Some(HardNegativeClass::GeneratedCode);
+        assert_eq!(
+            ingest_result(vec![record]).unwrap_err(),
+            DatasetError::InvalidInput("hard_negative_on_positive_or_uncertain")
+        );
+    }
+    let mut negative = example(
+        "hard-negative-valid",
+        "negative-left",
+        "negative-right",
+        Label::SharedSourceNegative,
+    );
+    negative.hard_negative = Some(HardNegativeClass::GeneratedCode);
+    assert!(ingest_result(vec![negative]).is_ok());
 }

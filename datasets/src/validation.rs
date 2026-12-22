@@ -133,6 +133,13 @@ pub(crate) fn validate_batch(
         }
 
         validate_adjudication(&example.adjudication)?;
+        if example.hard_negative.is_some()
+            && matches!(example.label, Label::CopyingPositive | Label::Uncertain)
+        {
+            return Err(DatasetError::InvalidInput(
+                "hard_negative_on_positive_or_uncertain",
+            ));
+        }
         for unit in &example.leakage_units {
             require_present(&unit.id, "empty_leakage_unit_id")?;
         }
