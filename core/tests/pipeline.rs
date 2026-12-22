@@ -1,8 +1,13 @@
+//! Pipeline integration tests for the in-memory typed core handoff fixed by
+//! the M0-L1 lead decision record (`core/decisions/M0-L1-lead-decisions.md`):
+//! pure Rust domain outputs, no model substitute, and no persistence. The
+//! versioned history fixtures below exercise `REQ-052` by keeping earlier
+//! outputs intact while new threshold or calibration versions create
+//! separately traceable runs.
+
 mod common;
 
-#[cfg(feature = "python")]
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::{
     DEFAULT_FILE_ID, RUN_ASSIGNMENT, RUN_COHORT, input_with, manifest_for, memberships, param,
@@ -23,16 +28,18 @@ use homework_core::pipeline::run_pipeline_with_embedded_encoder;
 use homework_core::pipeline::{
     PairHandoff, PipelineOptions, PipelineOutput, compare_pipeline_outputs, run_pipeline,
 };
-#[cfg(feature = "python")]
-use homework_core::policy::{CalibrationInput, ThresholdPolicyInput};
-use homework_core::policy::{MissingSignal, ScorerFeatureCompatibility};
+use homework_core::policy::{
+    ApplicabilityRange, ArtifactProvenance, CALIBRATION_ARTIFACT_SCHEMA, CalibrationArtifact,
+    CalibrationInput, CalibrationSupportRecord, MissingSignal, PlattParameters,
+    ScorerFeatureCompatibility, ThresholdBand, ThresholdPolicyArtifact, ThresholdPolicyInput,
+};
 use homework_core::replay::{
     LoadedArtifact, LoadedArtifactRole, ReplayComparison, ReplayMismatchClass,
 };
 use homework_core::{
     CandidateIndexSpec, CandidatePolicy, CandidateSignal, CollaborationGroup, ComparisonMode,
     MediaType, PairRecord, PreparedRun, RawFile, RunArtifact, RunManifest, SharedSource,
-    SnapshotSubmission, Submission,
+    SnapshotSubmission, Submission, VersionRef, VersionedComponent,
 };
 
 fn source(registry_id: &str, provenance: &str, files: &[(&str, &str)]) -> SharedSource {
@@ -1038,6 +1045,13 @@ fn grouping_emits_shared_source_groups_and_full_explanations() {
 }
 
 fn replay_fixture(reversed: bool) -> (PreparedRun, RunManifest) {
+    replay_fixture_with(reversed, |_| {})
+}
+
+fn replay_fixture_with(
+    reversed: bool,
+    configure: impl FnOnce(&mut RunManifest),
+) -> (PreparedRun, RunManifest) {
     let a = a_body();
     let b = b_body();
     let c = c_body();
@@ -1074,6 +1088,7 @@ fn replay_fixture(reversed: bool) -> (PreparedRun, RunManifest) {
         collaboration("lab", &["a", "c"]),
         collaboration("study", &["b", "d"]),
     ];
+    configure(&mut manifest);
     if reversed {
         submissions.reverse();
         for item in &mut submissions {
@@ -1103,6 +1118,327 @@ fn replay_artifacts(manifest: &RunManifest) -> Vec<LoadedArtifact> {
             version: "encoder-1".to_owned(),
         },
     ]
+}
+
+fn artifact_provenance(artifact_id: &str, version: &str, seed: &[u8]) -> ArtifactProvenance {
+    ArtifactProvenance {
+        artifact_id: artifact_id.to_owned(),
+        version: version.to_owned(),
+        artifact_sha256: sha256_hex(seed),
+    }
+}
+
+fn calibration_artifact(version: &str) -> CalibrationArtifact {
+    let mut strata_params = BTreeMap::new();
+    strata_params.insert(
+        "language=en".to_owned(),
+        PlattParameters {
+            slope: 2.0,
+            intercept: -0.5,
+        },
+    );
+    strata_params.insert(
+        "modality=text".to_owned(),
+        PlattParameters {
+            slope: 1.0,
+            intercept: 0.0,
+        },
+    );
+    let mut applicability = BTreeMap::new();
+    applicability.insert(
+        "global".to_owned(),
+        ApplicabilityRange {
+            lower: -1.0,
+            upper: 3.0,
+        },
+    );
+    applicability.insert(
+        "language=en".to_owned(),
+        ApplicabilityRange {
+            lower: 0.1,
+            upper: 1.5,
+        },
+    );
+    applicability.insert(
+        "modality=text".to_owned(),
+        ApplicabilityRange {
+            lower: 0.0,
+            upper: 2.0,
+        },
+    );
+    CalibrationArtifact {
+        schema: CALIBRATION_ARTIFACT_SCHEMA.to_owned(),
+        artifact_id: format!("homework-model-platt-calibrator@{version}"),
+        version: version.to_owned(),
+        target: "copying_positive".to_owned(),
+        reference_population: "synthetic pipeline history fixture".to_owned(),
+        base_rate: 0.4,
+        global_params: Some(PlattParameters {
+            slope: 1.5,
+            intercept: -0.2,
+        }),
+        strata_params,
+        support_records: ["global", "language=en", "modality=text"]
+            .into_iter()
+            .map(|key| CalibrationSupportRecord {
+                key: key.to_owned(),
+                fit_positives: 25,
+                fit_negatives: 25,
+                fit_groups: 6,
+                check_positives: 22,
+                check_negatives: 22,
+                check_groups: 5,
+                supported: true,
+                reason: None,
+            })
+            .collect(),
+        stratum_names: vec!["language".to_owned(), "modality".to_owned()],
+        applicability,
+        min_positives: 20,
+        min_negatives: 20,
+        min_groups: 5,
+        uncertainty_z: 1.96,
+    }
+}
+
+fn calibration_provenance(artifact: &CalibrationArtifact) -> ArtifactProvenance {
+    let seed = format!(
+        "calibration-artifact:{}:{}",
+        artifact.artifact_id, artifact.version
+    );
+    artifact_provenance(&artifact.artifact_id, &artifact.version, seed.as_bytes())
+}
+
+fn threshold_policy(version: &str) -> ThresholdPolicyArtifact {
+    ThresholdPolicyArtifact {
+        artifact_id: format!("threshold-policy@{version}"),
+        version: version.to_owned(),
+        bands: vec![
+            ThresholdBand {
+                label: "high".to_owned(),
+                calibrated_risk_min: Some(0.8),
+                uncalibrated_ordinal_min: Some(2.0),
+            },
+            ThresholdBand {
+                label: "medium".to_owned(),
+                calibrated_risk_min: Some(0.5),
+                uncalibrated_ordinal_min: Some(1.0),
+            },
+            ThresholdBand {
+                label: "low".to_owned(),
+                calibrated_risk_min: Some(0.0),
+                uncalibrated_ordinal_min: None,
+            },
+        ],
+    }
+}
+
+fn threshold_provenance(policy: &ThresholdPolicyArtifact) -> ArtifactProvenance {
+    let seed = format!(
+        "threshold-policy:{}:{}",
+        policy.artifact_id, policy.version
+    );
+    artifact_provenance(&policy.artifact_id, &policy.version, seed.as_bytes())
+}
+
+fn run_with_policy(
+    prepared: &PreparedRun,
+    manifest: &RunManifest,
+    calibration: CalibrationInput<'_>,
+    threshold_policy: ThresholdPolicyInput<'_>,
+) -> PipelineOutput {
+    run_pipeline(
+        prepared,
+        PipelineOptions::lexical_only(manifest)
+            .with_calibration(calibration)
+            .with_threshold_policy(threshold_policy),
+    )
+    .expect("lexical pipeline with versioned policy artifacts should succeed")
+}
+
+fn loaded_policy_artifact(
+    role: LoadedArtifactRole,
+    provenance: &ArtifactProvenance,
+) -> LoadedArtifact {
+    LoadedArtifact {
+        role,
+        artifact_id: provenance.artifact_id.clone(),
+        artifact_sha256: provenance.artifact_sha256.clone(),
+        version: provenance.version.clone(),
+    }
+}
+
+fn assert_loaded_artifacts(output: &PipelineOutput, expected: &[LoadedArtifact]) {
+    assert_eq!(output.loaded_artifacts.as_slice(), expected);
+    assert_eq!(output.handoff.loaded_artifacts.as_slice(), expected);
+    let replay = output
+        .provenance
+        .replay_provenance
+        .as_ref()
+        .expect("pipeline output binds replay provenance");
+    assert_eq!(replay.artifacts.as_slice(), expected);
+}
+
+fn assert_version_ref(
+    output: &PipelineOutput,
+    component: VersionedComponent,
+    version: &str,
+    artifact_id: Option<&str>,
+    artifact_sha256: Option<&str>,
+) {
+    assert!(!output.artifact.pairs.is_empty());
+    for record in &output.artifact.pairs {
+        let references: Vec<&VersionRef> = record
+            .versions
+            .iter()
+            .filter(|reference| reference.component == component)
+            .collect();
+        assert_eq!(
+            references.len(),
+            1,
+            "pair {} must carry exactly one {component:?} version reference",
+            record.pair_id
+        );
+        assert_eq!(references[0].version.as_str(), version);
+        assert_eq!(references[0].artifact_id.as_deref(), artifact_id);
+        assert_eq!(references[0].artifact_sha256.as_deref(), artifact_sha256);
+    }
+}
+
+fn threshold_version_run(
+    version: &str,
+    policy: &ThresholdPolicyArtifact,
+    provenance: &ArtifactProvenance,
+) -> (PreparedRun, RunManifest, PipelineOutput) {
+    let version = version.to_owned();
+    let (prepared, manifest) = replay_fixture_with(false, move |manifest| {
+        manifest.versions.threshold_policy_version = version;
+    });
+    let output = run_with_policy(
+        &prepared,
+        &manifest,
+        CalibrationInput::Absent,
+        ThresholdPolicyInput::Supplied {
+            artifact: policy,
+            provenance,
+        },
+    );
+    (prepared, manifest, output)
+}
+
+fn calibration_version_run(
+    version: &str,
+    calibration: &CalibrationArtifact,
+    calibration_prov: &ArtifactProvenance,
+    threshold: &ThresholdPolicyArtifact,
+    threshold_prov: &ArtifactProvenance,
+) -> (PreparedRun, RunManifest, PipelineOutput) {
+    let version = version.to_owned();
+    let threshold_version = threshold.version.clone();
+    let (prepared, manifest) = replay_fixture_with(false, move |manifest| {
+        manifest.versions.calibration_version = Some(version);
+        manifest.versions.threshold_policy_version = threshold_version;
+    });
+    let output = run_with_policy(
+        &prepared,
+        &manifest,
+        CalibrationInput::Supplied {
+            artifact: calibration,
+            provenance: calibration_prov,
+        },
+        ThresholdPolicyInput::Supplied {
+            artifact: threshold,
+            provenance: threshold_prov,
+        },
+    );
+    (prepared, manifest, output)
+}
+
+fn assert_replay_prerequisites_match(
+    left_prepared: &PreparedRun,
+    left_manifest: &RunManifest,
+    left: &PipelineOutput,
+    right_prepared: &PreparedRun,
+    right_manifest: &RunManifest,
+    right: &PipelineOutput,
+) {
+    let left_snapshot = left_prepared
+        .verify_input_snapshot_sha256()
+        .expect("left snapshot verifies");
+    let right_snapshot = right_prepared
+        .verify_input_snapshot_sha256()
+        .expect("right snapshot verifies");
+    assert_eq!(left_snapshot, right_snapshot);
+    assert_eq!(left.provenance.input_snapshot_sha256, left_snapshot);
+    assert_eq!(right.provenance.input_snapshot_sha256, right_snapshot);
+    assert_eq!(&left.artifact.manifest, left_manifest);
+    assert_eq!(&right.artifact.manifest, right_manifest);
+    assert_eq!(left_manifest, right_manifest);
+    assert_eq!(
+        left.provenance.analysis_context,
+        right.provenance.analysis_context
+    );
+    assert_eq!(
+        left.provenance.analysis_context,
+        left.handoff.analysis_context
+    );
+    assert_eq!(
+        right.provenance.analysis_context,
+        right.handoff.analysis_context
+    );
+    assert_eq!(
+        left.artifact.manifest.versions,
+        right.artifact.manifest.versions
+    );
+    assert_eq!(left.loaded_artifacts, right.loaded_artifacts);
+    assert_eq!(left.handoff.loaded_artifacts, left.loaded_artifacts);
+    assert_eq!(right.handoff.loaded_artifacts, right.loaded_artifacts);
+    let left_replay = left
+        .provenance
+        .replay_provenance
+        .as_ref()
+        .expect("left replay provenance");
+    let right_replay = right
+        .provenance
+        .replay_provenance
+        .as_ref()
+        .expect("right replay provenance");
+    assert_eq!(left_replay.artifacts, left.loaded_artifacts);
+    assert_eq!(right_replay.artifacts, right.loaded_artifacts);
+    assert_eq!(
+        left_replay.replay_provenance_sha256,
+        right_replay.replay_provenance_sha256
+    );
+}
+
+fn assert_replay_gate_rejects(
+    left_prepared: &PreparedRun,
+    left: &PipelineOutput,
+    right_prepared: &PreparedRun,
+    right: &PipelineOutput,
+) {
+    let left_snapshot = left_prepared
+        .verify_input_snapshot_sha256()
+        .expect("left snapshot verifies");
+    let right_snapshot = right_prepared
+        .verify_input_snapshot_sha256()
+        .expect("right snapshot verifies");
+    assert_eq!(
+        left_snapshot, right_snapshot,
+        "gate rejection must not be caused by a snapshot difference"
+    );
+    assert_ne!(
+        left.provenance.analysis_context,
+        right.provenance.analysis_context
+    );
+    assert_ne!(
+        left.artifact.manifest.versions,
+        right.artifact.manifest.versions
+    );
+    assert_ne!(left.loaded_artifacts, right.loaded_artifacts);
+    let error = compare_pipeline_outputs(left_prepared, left, right_prepared, right)
+        .expect_err("different versioned runs must not compare as the same replay");
+    assert_eq!(error.code, "replay_provenance_mismatch");
 }
 
 #[test]
@@ -1166,6 +1502,434 @@ fn replay_matches_across_submission_file_and_manifest_order_permutations() {
     assert_eq!(output_a.artifact.coverage, output_b.artifact.coverage);
     assert_eq!(output_a.artifact.exclusions, output_b.artifact.exclusions);
     assert_eq!(output_a.artifact.audit_log, output_b.artifact.audit_log);
+}
+
+#[test]
+fn historical_output_preserved_across_threshold_version_change() {
+    let policy_one = threshold_policy("threshold-v1");
+    let provenance_one = threshold_provenance(&policy_one);
+    let (prepared_one, manifest_one) = replay_fixture_with(false, |manifest| {
+        manifest.versions.threshold_policy_version = "threshold-v1".to_owned();
+    });
+    let output_one = run_with_policy(
+        &prepared_one,
+        &manifest_one,
+        CalibrationInput::Absent,
+        ThresholdPolicyInput::Supplied {
+            artifact: &policy_one,
+            provenance: &provenance_one,
+        },
+    );
+    let preserved_one = output_one.clone();
+    assert_artifact_structure(&prepared_one, &output_one.artifact);
+    assert_no_score_claim(&output_one);
+    assert!(
+        output_one
+            .artifact
+            .pairs
+            .iter()
+            .any(|record| !record.evidence.is_empty()),
+        "threshold history fixture needs real lexical evidence"
+    );
+    assert!(
+        !output_one.artifact.groups.is_empty(),
+        "threshold history fixture needs group summaries"
+    );
+    assert_eq!(
+        output_one
+            .artifact
+            .manifest
+            .versions
+            .threshold_policy_version,
+        "threshold-v1"
+    );
+    let expected_one = vec![loaded_policy_artifact(
+        LoadedArtifactRole::Threshold,
+        &provenance_one,
+    )];
+    assert_loaded_artifacts(&output_one, &expected_one);
+    assert_version_ref(
+        &output_one,
+        VersionedComponent::ThresholdPolicy,
+        "threshold-v1",
+        Some(&policy_one.artifact_id),
+        Some(&provenance_one.artifact_sha256),
+    );
+    for group in &output_one.artifact.groups {
+        assert_eq!(group.threshold_policy_version, "threshold-v1");
+    }
+
+    let policy_two = threshold_policy("threshold-v2");
+    let provenance_two = threshold_provenance(&policy_two);
+    let (prepared_two, manifest_two) = replay_fixture_with(false, |manifest| {
+        manifest.versions.threshold_policy_version = "threshold-v2".to_owned();
+    });
+    let output_two = run_with_policy(
+        &prepared_two,
+        &manifest_two,
+        CalibrationInput::Absent,
+        ThresholdPolicyInput::Supplied {
+            artifact: &policy_two,
+            provenance: &provenance_two,
+        },
+    );
+    assert_artifact_structure(&prepared_two, &output_two.artifact);
+    assert_no_score_claim(&output_two);
+
+    assert_eq!(
+        output_one, preserved_one,
+        "running a newer threshold version must not alter the retained earlier output"
+    );
+    let snapshot_one = prepared_one
+        .verify_input_snapshot_sha256()
+        .expect("threshold-v1 snapshot verifies");
+    let snapshot_two = prepared_two
+        .verify_input_snapshot_sha256()
+        .expect("threshold-v2 snapshot verifies");
+    assert_eq!(snapshot_one, snapshot_two);
+    assert_eq!(output_one.provenance.input_snapshot_sha256, snapshot_one);
+    assert_eq!(output_two.provenance.input_snapshot_sha256, snapshot_two);
+    assert_ne!(
+        output_one.provenance.analysis_context,
+        output_two.provenance.analysis_context
+    );
+    let replay_one = output_one
+        .provenance
+        .replay_provenance
+        .as_ref()
+        .expect("threshold-v1 replay provenance");
+    let replay_two = output_two
+        .provenance
+        .replay_provenance
+        .as_ref()
+        .expect("threshold-v2 replay provenance");
+    assert_ne!(
+        replay_one.replay_provenance_sha256,
+        replay_two.replay_provenance_sha256
+    );
+    assert_eq!(
+        output_two
+            .artifact
+            .manifest
+            .versions
+            .threshold_policy_version,
+        "threshold-v2"
+    );
+    assert_ne!(
+        output_one.artifact.manifest.versions,
+        output_two.artifact.manifest.versions
+    );
+    let expected_two = vec![loaded_policy_artifact(
+        LoadedArtifactRole::Threshold,
+        &provenance_two,
+    )];
+    assert_loaded_artifacts(&output_two, &expected_two);
+    assert_version_ref(
+        &output_two,
+        VersionedComponent::ThresholdPolicy,
+        "threshold-v2",
+        Some(&policy_two.artifact_id),
+        Some(&provenance_two.artifact_sha256),
+    );
+    assert_version_ref(
+        &output_one,
+        VersionedComponent::ThresholdPolicy,
+        "threshold-v1",
+        Some(&policy_one.artifact_id),
+        Some(&provenance_one.artifact_sha256),
+    );
+    for group in &output_two.artifact.groups {
+        assert_eq!(group.threshold_policy_version, "threshold-v2");
+    }
+
+    assert_eq!(
+        output_one.artifact.pairs.len(),
+        output_two.artifact.pairs.len()
+    );
+    for (record_one, record_two) in output_one
+        .artifact
+        .pairs
+        .iter()
+        .zip(&output_two.artifact.pairs)
+    {
+        assert_eq!(record_one.pair_id, record_two.pair_id);
+        assert_eq!(record_one.status, record_two.status);
+        assert_eq!(
+            record_one.raw_similarity, record_two.raw_similarity,
+            "threshold-only version change must preserve raw similarity"
+        );
+        assert_eq!(
+            record_one.evidence, record_two.evidence,
+            "threshold-only version change must preserve evidence"
+        );
+        assert_eq!(record_one.explanations, record_two.explanations);
+        assert_eq!(record_one.explanation_status, record_two.explanation_status);
+    }
+    assert_eq!(output_one.artifact.coverage, output_two.artifact.coverage);
+    assert_eq!(
+        output_one.artifact.exclusions,
+        output_two.artifact.exclusions
+    );
+    assert_eq!(output_one.artifact.audit_log, output_two.artifact.audit_log);
+
+    let error = run_pipeline(
+        &prepared_two,
+        PipelineOptions::lexical_only(&manifest_two).with_threshold_policy(
+            ThresholdPolicyInput::Supplied {
+                artifact: &policy_one,
+                provenance: &provenance_one,
+            },
+        ),
+    )
+    .expect_err("declared threshold version must match the supplied artifact");
+    assert_eq!(error.code, "threshold_policy_version_mismatch");
+}
+
+#[test]
+fn historical_output_preserved_across_calibration_version_change() {
+    let threshold = threshold_policy("threshold-1");
+    let threshold_prov = threshold_provenance(&threshold);
+    let calibration_one = calibration_artifact("2.0.0");
+    let calibration_one_prov = calibration_provenance(&calibration_one);
+    let (prepared_one, manifest_one) = replay_fixture_with(false, |manifest| {
+        manifest.versions.calibration_version = Some("2.0.0".to_owned());
+        manifest.versions.threshold_policy_version = "threshold-1".to_owned();
+    });
+    let output_one = run_with_policy(
+        &prepared_one,
+        &manifest_one,
+        CalibrationInput::Supplied {
+            artifact: &calibration_one,
+            provenance: &calibration_one_prov,
+        },
+        ThresholdPolicyInput::Supplied {
+            artifact: &threshold,
+            provenance: &threshold_prov,
+        },
+    );
+    let preserved_one = output_one.clone();
+    assert_artifact_structure(&prepared_one, &output_one.artifact);
+    assert_no_score_claim(&output_one);
+    assert_eq!(
+        output_one
+            .artifact
+            .manifest
+            .versions
+            .calibration_version
+            .as_deref(),
+        Some("2.0.0")
+    );
+    let expected_one = vec![
+        loaded_policy_artifact(LoadedArtifactRole::Calibration, &calibration_one_prov),
+        loaded_policy_artifact(LoadedArtifactRole::Threshold, &threshold_prov),
+    ];
+    assert_loaded_artifacts(&output_one, &expected_one);
+    assert_version_ref(
+        &output_one,
+        VersionedComponent::Calibration,
+        "2.0.0",
+        Some(&calibration_one.artifact_id),
+        Some(&calibration_one_prov.artifact_sha256),
+    );
+    assert_version_ref(
+        &output_one,
+        VersionedComponent::ThresholdPolicy,
+        "threshold-1",
+        Some(&threshold.artifact_id),
+        Some(&threshold_prov.artifact_sha256),
+    );
+
+    let calibration_two = calibration_artifact("2.1.0");
+    let calibration_two_prov = calibration_provenance(&calibration_two);
+    let (prepared_two, manifest_two) = replay_fixture_with(false, |manifest| {
+        manifest.versions.calibration_version = Some("2.1.0".to_owned());
+        manifest.versions.threshold_policy_version = "threshold-1".to_owned();
+    });
+    let output_two = run_with_policy(
+        &prepared_two,
+        &manifest_two,
+        CalibrationInput::Supplied {
+            artifact: &calibration_two,
+            provenance: &calibration_two_prov,
+        },
+        ThresholdPolicyInput::Supplied {
+            artifact: &threshold,
+            provenance: &threshold_prov,
+        },
+    );
+    assert_artifact_structure(&prepared_two, &output_two.artifact);
+    assert_no_score_claim(&output_two);
+
+    assert_eq!(
+        output_one, preserved_one,
+        "running a newer calibration version must not alter the retained earlier output"
+    );
+    let snapshot_one = prepared_one
+        .verify_input_snapshot_sha256()
+        .expect("calibration 2.0.0 snapshot verifies");
+    let snapshot_two = prepared_two
+        .verify_input_snapshot_sha256()
+        .expect("calibration 2.1.0 snapshot verifies");
+    assert_eq!(snapshot_one, snapshot_two);
+    assert_eq!(output_one.provenance.input_snapshot_sha256, snapshot_one);
+    assert_eq!(output_two.provenance.input_snapshot_sha256, snapshot_two);
+    assert_ne!(
+        output_one.provenance.analysis_context,
+        output_two.provenance.analysis_context
+    );
+    let replay_one = output_one
+        .provenance
+        .replay_provenance
+        .as_ref()
+        .expect("calibration 2.0.0 replay provenance");
+    let replay_two = output_two
+        .provenance
+        .replay_provenance
+        .as_ref()
+        .expect("calibration 2.1.0 replay provenance");
+    assert_ne!(
+        replay_one.replay_provenance_sha256,
+        replay_two.replay_provenance_sha256
+    );
+    assert_eq!(
+        output_two
+            .artifact
+            .manifest
+            .versions
+            .calibration_version
+            .as_deref(),
+        Some("2.1.0")
+    );
+    assert_ne!(
+        output_one.artifact.manifest.versions,
+        output_two.artifact.manifest.versions
+    );
+    assert_ne!(calibration_one.artifact_id, calibration_two.artifact_id);
+    assert_ne!(
+        calibration_one_prov.artifact_sha256,
+        calibration_two_prov.artifact_sha256
+    );
+    let expected_two = vec![
+        loaded_policy_artifact(LoadedArtifactRole::Calibration, &calibration_two_prov),
+        loaded_policy_artifact(LoadedArtifactRole::Threshold, &threshold_prov),
+    ];
+    assert_loaded_artifacts(&output_two, &expected_two);
+    assert_version_ref(
+        &output_two,
+        VersionedComponent::Calibration,
+        "2.1.0",
+        Some(&calibration_two.artifact_id),
+        Some(&calibration_two_prov.artifact_sha256),
+    );
+    assert_version_ref(
+        &output_one,
+        VersionedComponent::Calibration,
+        "2.0.0",
+        Some(&calibration_one.artifact_id),
+        Some(&calibration_one_prov.artifact_sha256),
+    );
+    assert_version_ref(
+        &output_two,
+        VersionedComponent::ThresholdPolicy,
+        "threshold-1",
+        Some(&threshold.artifact_id),
+        Some(&threshold_prov.artifact_sha256),
+    );
+
+    let error = run_pipeline(
+        &prepared_two,
+        PipelineOptions::lexical_only(&manifest_two)
+            .with_calibration(CalibrationInput::Supplied {
+                artifact: &calibration_one,
+                provenance: &calibration_one_prov,
+            })
+            .with_threshold_policy(ThresholdPolicyInput::Supplied {
+                artifact: &threshold,
+                provenance: &threshold_prov,
+            }),
+    )
+    .expect_err("declared calibration version must match the supplied artifact");
+    assert_eq!(error.code, "calibration_version_mismatch");
+}
+
+#[test]
+fn replay_gate_distinguishes_same_and_different_policy_versions() {
+    let threshold_one = threshold_policy("threshold-v1");
+    let threshold_one_prov = threshold_provenance(&threshold_one);
+    let (prepared_a, manifest_a, output_a) =
+        threshold_version_run("threshold-v1", &threshold_one, &threshold_one_prov);
+    let threshold_two = threshold_policy("threshold-v2");
+    let threshold_two_prov = threshold_provenance(&threshold_two);
+    let (prepared_b, _manifest_b, output_b) =
+        threshold_version_run("threshold-v2", &threshold_two, &threshold_two_prov);
+    assert_replay_gate_rejects(&prepared_a, &output_a, &prepared_b, &output_b);
+
+    let (prepared_a_repeat, manifest_a_repeat, output_a_repeat) =
+        threshold_version_run("threshold-v1", &threshold_one, &threshold_one_prov);
+    assert_replay_prerequisites_match(
+        &prepared_a,
+        &manifest_a,
+        &output_a,
+        &prepared_a_repeat,
+        &manifest_a_repeat,
+        &output_a_repeat,
+    );
+    let same = compare_pipeline_outputs(
+        &prepared_a,
+        &output_a,
+        &prepared_a_repeat,
+        &output_a_repeat,
+    )
+    .expect("same-version independent rerun after the version change replays");
+    assert!(same.matched, "replay mismatches: {:?}", same.mismatches);
+
+    let calibration_one = calibration_artifact("2.0.0");
+    let calibration_one_prov = calibration_provenance(&calibration_one);
+    let (prepared_c, manifest_c, output_c) = calibration_version_run(
+        "2.0.0",
+        &calibration_one,
+        &calibration_one_prov,
+        &threshold_one,
+        &threshold_one_prov,
+    );
+    let calibration_two = calibration_artifact("2.1.0");
+    let calibration_two_prov = calibration_provenance(&calibration_two);
+    let (prepared_d, _manifest_d, output_d) = calibration_version_run(
+        "2.1.0",
+        &calibration_two,
+        &calibration_two_prov,
+        &threshold_one,
+        &threshold_one_prov,
+    );
+    assert_replay_gate_rejects(&prepared_c, &output_c, &prepared_d, &output_d);
+
+    let (prepared_c_repeat, manifest_c_repeat, output_c_repeat) = calibration_version_run(
+        "2.0.0",
+        &calibration_one,
+        &calibration_one_prov,
+        &threshold_one,
+        &threshold_one_prov,
+    );
+    assert_replay_prerequisites_match(
+        &prepared_c,
+        &manifest_c,
+        &output_c,
+        &prepared_c_repeat,
+        &manifest_c_repeat,
+        &output_c_repeat,
+    );
+    let same_calibration = compare_pipeline_outputs(
+        &prepared_c,
+        &output_c,
+        &prepared_c_repeat,
+        &output_c_repeat,
+    )
+    .expect("same-version calibration rerun after the version change replays");
+    assert!(
+        same_calibration.matched,
+        "replay mismatches: {:?}",
+        same_calibration.mismatches
+    );
 }
 
 #[test]

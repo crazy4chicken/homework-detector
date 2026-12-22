@@ -1,3 +1,9 @@
+//! Policy and risk-classification tests for the versioned calibration and
+//! threshold artifacts described in the M0-L1 lead decision record
+//! (`core/decisions/M0-L1-lead-decisions.md`): fixture-only inputs with no
+//! model substitute and no persistence. Version-change tests below keep
+//! earlier outcomes intact while binding new calibration or threshold versions.
+
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1344,5 +1350,113 @@ fn threshold_version_change_changes_only_bands_and_ranking() {
             lexical_two.evidence.clone(),
         ),
         raw_two
+    );
+}
+
+#[test]
+fn calibration_version_change_preserves_historical_outcome_and_binds_new_version() {
+    let calibration_one = supported_artifact();
+    let calibration_one_prov = provenance(
+        &calibration_one.artifact_id,
+        &calibration_one.version,
+        b"calibration-supported",
+    );
+    let threshold = threshold_policy("threshold-1");
+    let threshold_prov = threshold_provenance(&threshold);
+    let stratum = CalibrationStratum {
+        language: Some("en".to_owned()),
+        ..CalibrationStratum::default()
+    };
+    let base_request = RiskPolicyRequest {
+        explanation_status: ExplanationStatus::Unexplained,
+        raw_score: Some(0.6),
+        stratum: &stratum,
+        calibration_version: Some("2.0.0"),
+        calibration: CalibrationInput::Supplied {
+            artifact: &calibration_one,
+            provenance: &calibration_one_prov,
+        },
+        threshold_policy_version: "threshold-1",
+        threshold_policy: ThresholdPolicyInput::Supplied {
+            artifact: &threshold,
+            provenance: &threshold_prov,
+        },
+        small_cohort_caveat: false,
+    };
+    let outcome_one = apply_risk_policy(&base_request).expect("policy application succeeds");
+    let preserved_one = outcome_one.clone();
+    assert_eq!(outcome_one.scale, RiskScale::CalibratedRisk);
+    let assessment_one = outcome_one
+        .assessment
+        .as_ref()
+        .expect("assessment is present");
+    assert_eq!(
+        assessment_one.calibration_version.as_deref(),
+        Some("2.0.0")
+    );
+    assert_eq!(assessment_one.threshold_policy_version, "threshold-1");
+    let value_one = outcome_one.risk_value().expect("calibrated risk value");
+    assert_eq!(outcome_one.band().expect("band is present").label, "medium");
+
+    let mut calibration_two = supported_artifact();
+    calibration_two.artifact_id = "homework-model-platt-calibrator@2.1.0".to_owned();
+    calibration_two.version = "2.1.0".to_owned();
+    let changed_params = PlattParameters {
+        slope: 0.5,
+        intercept: -1.0,
+    };
+    calibration_two.global_params = Some(changed_params);
+    for params in calibration_two.strata_params.values_mut() {
+        *params = changed_params;
+    }
+    let calibration_two_prov = provenance(
+        &calibration_two.artifact_id,
+        &calibration_two.version,
+        b"calibration-supported-2.1.0",
+    );
+    let request_two = RiskPolicyRequest {
+        calibration_version: Some("2.1.0"),
+        calibration: CalibrationInput::Supplied {
+            artifact: &calibration_two,
+            provenance: &calibration_two_prov,
+        },
+        ..base_request
+    };
+    let outcome_two = apply_risk_policy(&request_two).expect("policy application succeeds");
+    assert_eq!(
+        outcome_one, preserved_one,
+        "applying a newer calibration must not alter the retained earlier outcome"
+    );
+    let assessment_two = outcome_two
+        .assessment
+        .as_ref()
+        .expect("assessment is present");
+    assert_eq!(
+        assessment_two.calibration_version.as_deref(),
+        Some("2.1.0")
+    );
+    assert_eq!(assessment_two.threshold_policy_version, "threshold-1");
+    let value_two = outcome_two.risk_value().expect("calibrated risk value");
+    assert!(
+        (value_one - value_two).abs() > 1e-6,
+        "changed calibration parameters must change calibrated risk"
+    );
+    assert_eq!(outcome_one.band().expect("band is present").label, "medium");
+    assert_eq!(outcome_two.band().expect("band is present").label, "low");
+    assert_eq!(preserved_one.risk_value(), Some(value_one));
+
+    let mismatched = RiskPolicyRequest {
+        calibration_version: Some("2.0.0"),
+        calibration: CalibrationInput::Supplied {
+            artifact: &calibration_two,
+            provenance: &calibration_two_prov,
+        },
+        ..base_request
+    };
+    assert_eq!(
+        apply_risk_policy(&mismatched)
+            .expect_err("declared version must match the calibration artifact")
+            .code,
+        "calibration_version_mismatch"
     );
 }
