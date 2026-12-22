@@ -1,26 +1,81 @@
 {
   "schema": "homework-model.m1-training-config/1",
-  "status": "prepared; no fitting, measurement, or threshold selection before M2 grouped split lock",
+  "status": "prepared; M1 inference-only smoke; no fitting, measurement, selection, or threshold selection before M2 grouped split lock",
   "protocol_documents": [
     "evaluation-protocol.md",
     "decisions/m0-model-decisions.md"
   ],
+  "formal_deployment_requirement": {
+    "encoder": "offline shared pretrained neural encoder for text and code",
+    "preferred_first_baseline": "Qwen3-Embedding-0.6B; replaceable only through REQ-044 controlled comparison under the same locked split, manifest, label rules, data, evaluation protocol, and scorer recipe",
+    "no_third_party_api": true,
+    "synthetic_hashing_or_stub": "synthetic structural fixtures only; never formal deployment, real-data runs, or formal selection",
+    "lora": "mandatory training comparison against a matched frozen-base control; deployment optional"
+  },
   "candidate_set": [
     {
       "candidate": "qwen3-embedding-0.6b",
-      "role": "first_offline_experiment",
+      "role": "preferred_first_pretrained_encoder_baseline",
       "deployment_dependency": false,
-      "network_or_third_party_runtime": "experiment-only; never default deployment dependency",
-      "split": "post-M2 locked development train/calibration only"
+      "replacement_rule": "replaceable only through controlled comparison under the same locked split, manifest, label rules, data, evaluation protocol, and scorer recipe",
+      "network_or_third_party_runtime": "offline local inference only; no third-party API calls",
+      "split": "locked train split only; component-disjoint inner validation for selection"
     },
     {
       "candidate": "qwen3-embedding-0.6b+lora",
-      "role": "optional_isolated_experiment",
+      "role": "mandatory_lora_comparison_arm",
       "deployment_dependency": false,
-      "training_data": "development split only; record adapter version and hyperparameters",
+      "matched_control": "frozen pretrained base with same base weights, train data and exclusions, evaluation protocol, and scorer recipe",
+      "training_data": "inner-train partition of the locked train split only; record training data version, base model/tokenizer version, adapter version, hyperparameters, seeds, and compute cost",
       "not_a_default_adapter": true
     }
   ],
+  "selection": {
+    "split": "locked train split only; calibration and test never used for fitting, tuning, or selection",
+    "inner_validation": "component-disjoint partition fixed on train units by companion component_id before any fitting; no component crosses inner train and inner validation",
+    "primary_metric": "average_precision on component-disjoint inner validation",
+    "tie_break_order": [
+      "highest_inner_validation_average_precision",
+      "lower_frozen_matched_inference_cost",
+      "ascending_stable_candidate_id"
+    ],
+    "cost_tie_break_requires_valid_measurement": true,
+    "missing_or_mismatched_cost_evidence": "AP tie unresolved; no proxy substitution (vector dimension, parameter count, M1 smoke latency, unrecorded wall time, or candidate ID)",
+    "calibration_and_test_in_selection": false,
+    "no_clock_dependent_scoring": true
+  },
+  "inference_cost": {
+    "purpose": "selection-only post-AP tie-break; never a feature, raw score, ranking input, AP input, calibration input, threshold input, or evaluation metric",
+    "metric": "median end-to-end inference latency per eligible inner-validation pair",
+    "unit": "ms/pair",
+    "timer": "perf_counter_ns",
+    "timed_path": "shared encoding, required feature extraction, and scoring per pair",
+    "excluded_from_timing": "artifact loading, training/fine-tuning, calibration fitting, evaluation/bootstrap, serialization, and IO",
+    "workload": "same frozen ordered workload of all eligible inner-validation pairs; recorded workload digest and eligible-pair count; no pruned, cached, or differently ordered workload",
+    "matched_conditions": "identical recorded hardware and runtime: CPU/GPU model and count, memory, OS, accelerator driver/device and precision if applicable, thread/BLAS settings, CPython 3.12, lockfile and environment, with no concurrent workload",
+    "batch_size_pairs": 16,
+    "encoder_chunk_batch_size": 16,
+    "warmup_iterations": 3,
+    "timed_repeats": 7,
+    "repeat_value": "elapsed_ns / eligible_pair_count converted to ms/pair",
+    "aggregation": "median of the 7 repeat values",
+    "recording": "frozen versioned measurement record with candidate identity, encoder/adapter hashes, workload digest, environment provenance, all 7 raw repeats, dispersion summary, and median; not re-measured, re-aggregated, or replaced after observing validation AP",
+    "missing_or_mismatched_measurement": "AP tie unresolved; selection MUST NOT substitute vector dimension, parameter count, M1 smoke latency, unrecorded wall time, or candidate ID as a cost proxy"
+  },
+  "lora_comparison": {
+    "registration": "candidate comparison and frozen handoff, distinct from the 12-family evaluator ablation registry",
+    "arms": [
+      "qwen3-embedding-0.6b",
+      "qwen3-embedding-0.6b+lora"
+    ],
+    "matched_control": "frozen pretrained base with same base weights, train data and exclusions, evaluation protocol, and scorer recipe",
+    "training_split": "inner-train partition of the locked train split only",
+    "selection_uses": [
+      "inner_validation_average_precision",
+      "frozen_matched_inference_cost"
+    ],
+    "deployment": "optional; deployed only if selected; omitting or removing the adapter leaves a conformant versioned pretrained encoder with recorded provenance"
+  },
   "classifier_baseline": {
     "family": "regularized_logistic_regression",
     "regularization": "L2",
@@ -33,14 +88,14 @@
     ],
     "missing_anomaly_compatibility": "0 + flag=1 may be scored by an explicitly compatible scorer",
     "other_missing_required_signal": "not_evaluated; no raw score",
-    "training_scope": "post-M2 locked train split only; fit/calibration guard tests enforced by trainer"
+    "training_scope": "post-M2 locked train split only (inner-train partition for fitting); no calibration or test data in fitting or selection; fit/split-lock guard tests enforced by trainer"
   },
   "fallback_baselines": {
     "exact_hash_baseline": "1.0 for identical raw UTF-8 content SHA-256, 0.0 otherwise",
     "lexical_fuzzy_baseline": "difflib SequenceMatcher ratio (autojunk disabled) over approved normalized text"
   },
   "measurement_requirements": {
-    "split_lock": "M2 grouped split fixed before any fitting or scoring; test never exposed to A",
+    "split_lock": "M2 grouped split fixed before any fitting or scoring; selection uses locked train split only; test never exposed to A",
     "bootstrap_resamples": 1000,
     "bootstrap_seed": 42,
     "confidence_level": 0.95,
@@ -69,9 +124,9 @@
   },
   "execution_gates": {
     "M0": "model-side decisions recorded; human/Lead review pending where required",
-    "M1": "structural encoder smoke only; no scoring/evaluation/model selection",
-    "M2": "B grouped split lock and real development/calibration handoff required before training/measurement",
-    "M3": "only after M2 lock; freeze artifacts/protocol/ablations before independent B evaluation"
+    "M1": "inference only: real offline shared pretrained neural encoder smoke/inference on B-provided same-assignment/cohort sample data once supplied; record structural correctness, latency, and memory only; M1 smoke latency and memory are structural observations only and not the inference-cost tie-break; no scoring, evaluation, fitting, or model selection",
+    "M2": "B grouped split lock and real train/calibration development handoff required before training or measurement",
+    "M3": "only after M2 lock; select on locked train component-disjoint inner validation by validation AP, then frozen matched inference cost, then stable candidate ID; freeze artifacts/protocol/ablations/inference-cost measurements before independent B evaluation"
   },
   "chunking": {
     "unicode_scalar_window": 256,
