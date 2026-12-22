@@ -373,6 +373,11 @@ pub struct EvaluationBundle {
     pub calibration_partition: BTreeMap<String, CalibrationPart>,
     pub split_proof: SplitProof,
     pub content_manifest: ContentManifest,
+    /// Adapter provenance for a bundle projected from a fully validated
+    /// canonical package. It binds the preserved original proof and original
+    /// package identity to a separate domain-separated projection identity.
+    /// `None` for directly sealed standalone fixture bundles.
+    pub package_projection: Option<crate::PackageProjectionBinding>,
 }
 
 impl EvaluationBundle {
@@ -391,6 +396,12 @@ impl EvaluationBundle {
         require_present(&self.seed, "missing_seed")?;
         validate_scope(&self.scope)?;
         self.split_proof.validate()?;
+        let included_splits: &[Split] =
+            if self.split_proof.package_kind == crate::PackageKind::DevelopmentSubset {
+                &[Split::Train, Split::Calibration]
+            } else {
+                &[Split::Train, Split::Calibration, Split::Test]
+            };
 
         if self.split_proof.policy_version != self.policy_version {
             return Err(DatasetError::InvalidInput(
@@ -474,6 +485,11 @@ impl EvaluationBundle {
             }
             if !row_ids.insert(row.example_id.as_str()) {
                 return Err(DatasetError::InvalidInput("duplicate_example_id"));
+            }
+            if !included_splits.contains(&row.split) {
+                return Err(DatasetError::InvalidInput(
+                    "test_rows_in_development_subset",
+                ));
             }
             *actual_counts.entry(row.split).or_insert(0) += 1;
 
@@ -599,12 +615,10 @@ impl EvaluationBundle {
         }
 
         for split in [Split::Train, Split::Calibration, Split::Test] {
-            let expected = self
-                .split_proof
-                .counts_by_split
-                .get(&split)
-                .copied()
-                .unwrap_or(0);
+            if !included_splits.contains(&split) {
+                continue;
+            }
+            let expected = self.split_proof.counts_by_split[&split];
             if expected != actual_counts[&split] {
                 return Err(DatasetError::InvalidInput("split_proof_count_mismatch"));
             }
@@ -615,11 +629,7 @@ impl EvaluationBundle {
                 .map(|class| {
                     (
                         class,
-                        BTreeMap::from([
-                            (Split::Train, 0),
-                            (Split::Calibration, 0),
-                            (Split::Test, 0),
-                        ]),
+                        included_splits.iter().map(|split| (*split, 0)).collect(),
                     )
                 })
                 .collect();
@@ -670,6 +680,9 @@ impl EvaluationBundle {
                 "calibration_example_count_mismatch",
             ));
         }
+        if let Some(binding) = &self.package_projection {
+            validate_package_projection_binding(self, binding)?;
+        }
         Ok(())
     }
 
@@ -683,6 +696,13 @@ impl EvaluationBundle {
     /// split proof match the canonical serialization of the current artifacts.
     pub fn verify_split_proof_hashes(&self) -> Result<(), DatasetError> {
         self.validate()?;
+        if self.package_projection.is_some() {
+            // `validate` already checked the preserved original proof binding
+            // and the linked projection identity. Original proof digests stay
+            // bound to the original package bytes and are never recomputed
+            // over projected bundle maps.
+            return Ok(());
+        }
         let actual = self.compute_artifact_digests();
         if actual.exchange_sha256 != self.split_proof.exchange_sha256 {
             return Err(DatasetError::InvalidInput("exchange_sha256_mismatch"));
@@ -706,7 +726,11 @@ impl EvaluationBundle {
     /// ontology/policy/seed, exchange, metadata, adjudications, strata, split
     /// proof, and content manifest.
     pub fn compute_bundle_sha256(&self) -> String {
-        crate::canonical::bundle_sha256(self)
+        if let Some(binding) = &self.package_projection {
+            crate::canonical::package_projection_sha256(self, binding)
+        } else {
+            crate::canonical::bundle_sha256(self)
+        }
     }
 
     /// Finish assembling a bundle by replacing the four artifact digests in its
@@ -718,6 +742,11 @@ impl EvaluationBundle {
     /// correct. When content changes, the caller must assign a new
     /// `bundle_version` (and matching proof version).
     pub fn seal(mut self) -> Result<Self, DatasetError> {
+        if self.package_projection.is_some() {
+            return Err(DatasetError::InvalidInput(
+                "cannot_seal_projected_package_bundle",
+            ));
+        }
         let digests = self.compute_artifact_digests();
         self.split_proof.exchange_sha256 = digests.exchange_sha256;
         self.split_proof.metadata_sha256 = digests.metadata_sha256;
@@ -726,4 +755,84 @@ impl EvaluationBundle {
         self.verify_split_proof_hashes()?;
         Ok(self)
     }
+}
+
+pub(crate) fn validate_package_projection_binding(
+    bundle: &EvaluationBundle,
+    binding: &crate::PackageProjectionBinding,
+) -> Result<(), DatasetError> {
+    if binding.projection_version != crate::PACKAGE_PROJECTION_VERSION {
+        return Err(DatasetError::InvalidInput("invalid_projection_version"));
+    }
+    require_present(&binding.package_id, "missing_package_id")?;
+    require_present(&binding.package_version, "missing_package_version")?;
+    if bundle.bundle_id != binding.package_id || bundle.bundle_version != binding.package_version {
+        return Err(DatasetError::InvalidInput(
+            "projection_package_identity_mismatch",
+        ));
+    }
+    if !is_lower_sha256_hex(&binding.package_sha256) {
+        return Err(DatasetError::InvalidInput("invalid_package_sha256"));
+    }
+    if !is_lower_sha256_hex(&binding.split_proof_sha256) {
+        return Err(DatasetError::InvalidInput("invalid_split_proof_sha256"));
+    }
+    let proof = &bundle.split_proof;
+    let canonical_proof_sha256 = crate::sha256::sha256_hex(proof.to_json_string().as_bytes());
+    if binding.split_proof_sha256 != canonical_proof_sha256 {
+        return Err(DatasetError::InvalidInput(
+            "projection_preserved_proof_mismatch",
+        ));
+    }
+    if binding.package_kind != proof.package_kind {
+        return Err(DatasetError::InvalidInput(
+            "projection_package_kind_mismatch",
+        ));
+    }
+    match (binding.projection_mode, binding.package_kind) {
+        (crate::PackageProjectionMode::FullEvaluation, crate::PackageKind::Full) => {}
+        (crate::PackageProjectionMode::DevelopmentOnly, crate::PackageKind::DevelopmentSubset) => {}
+        _ => {
+            return Err(DatasetError::InvalidInput(
+                "projection_mode_package_kind_mismatch",
+            ));
+        }
+    }
+    if binding.source_package_sha256 != proof.source_package_sha256
+        || binding.source_split_proof_sha256 != proof.source_split_proof_sha256
+    {
+        return Err(DatasetError::InvalidInput(
+            "projection_source_hash_mismatch",
+        ));
+    }
+    if binding.exchange_sha256 != proof.exchange_sha256
+        || binding.metadata_sha256 != proof.metadata_sha256
+        || binding.adjudication_sha256 != proof.adjudication_sha256
+        || binding.content_manifest_sha256 != proof.content_manifest_sha256
+    {
+        return Err(DatasetError::InvalidInput(
+            "projection_proof_digest_mismatch",
+        ));
+    }
+    if proof.immutable_version != format!("split-proof/{}", binding.package_version) {
+        return Err(DatasetError::InvalidInput(
+            "projection_immutable_version_mismatch",
+        ));
+    }
+    if binding.projection_mode == crate::PackageProjectionMode::DevelopmentOnly
+        && bundle
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Test)
+    {
+        return Err(DatasetError::InvalidInput(
+            "test_rows_not_allowed_in_development_projection",
+        ));
+    }
+    let expected_projection = crate::canonical::package_projection_sha256(bundle, binding);
+    if binding.projection_sha256 != expected_projection {
+        return Err(DatasetError::InvalidInput("projection_identity_mismatch"));
+    }
+    Ok(())
 }

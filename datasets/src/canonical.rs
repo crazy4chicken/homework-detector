@@ -515,6 +515,99 @@ pub(crate) fn bundle_sha256(bundle: &EvaluationBundle) -> String {
     hash_canonical_json(&bundle_json(bundle))
 }
 
+/// Canonical JSON for the projected bundle fields covered by the linked
+/// package-to-bundle projection identity. The preserved `split_proof` is
+/// deliberately excluded: it remains the original package proof and is bound
+/// through the separate original-package/proof link object.
+fn projected_bundle_json(bundle: &EvaluationBundle) -> String {
+    let mut output = String::from("{\"bundle_id\":");
+    push_json_string(&mut output, &bundle.bundle_id);
+    output.push_str(",\"bundle_version\":");
+    push_json_string(&mut output, &bundle.bundle_version);
+    output.push_str(",\"scope\":");
+    output.push_str(&scope_json(&bundle.scope));
+    output.push_str(",\"ontology_version\":");
+    push_json_string(&mut output, &bundle.ontology_version);
+    output.push_str(",\"policy_version\":");
+    push_json_string(&mut output, &bundle.policy_version);
+    output.push_str(",\"seed\":");
+    push_json_string(&mut output, &bundle.seed);
+    output.push_str(",\"exchange\":");
+    output.push_str(&exchange_json(&bundle.exchange));
+    output.push_str(",\"metadata\":");
+    output.push_str(&metadata_json(&bundle.metadata));
+    output.push_str(",\"adjudications\":");
+    output.push_str(&adjudications_json(&bundle.adjudications));
+    output.push_str(",\"strata\":");
+    output.push_str(&strata_json(&bundle.strata));
+    output.push_str(",\"calibration_partition\":");
+    output.push_str(&calibration_partition_json(&bundle.calibration_partition));
+    output.push_str(",\"content_manifest\":");
+    output.push_str(&content_manifest_json(&bundle.content_manifest));
+    output.push('}');
+    output
+}
+
+fn projection_link_json(binding: &crate::PackageProjectionBinding) -> String {
+    let mut output = String::from("{\"projection_version\":");
+    push_json_string(&mut output, &binding.projection_version);
+    output.push_str(",\"projection_mode\":");
+    push_json_string(&mut output, binding.projection_mode.as_str());
+    output.push_str(",\"package_id\":");
+    push_json_string(&mut output, &binding.package_id);
+    output.push_str(",\"package_version\":");
+    push_json_string(&mut output, &binding.package_version);
+    output.push_str(",\"package_sha256\":");
+    push_json_string(&mut output, &binding.package_sha256);
+    output.push_str(",\"split_proof_sha256\":");
+    push_json_string(&mut output, &binding.split_proof_sha256);
+    output.push_str(",\"package_kind\":");
+    push_json_string(&mut output, binding.package_kind.as_str());
+    for (name, value) in [
+        ("source_package_sha256", &binding.source_package_sha256),
+        (
+            "source_split_proof_sha256",
+            &binding.source_split_proof_sha256,
+        ),
+    ] {
+        output.push_str(&format!(",\"{name}\":"));
+        match value {
+            Some(digest) => push_json_string(&mut output, digest),
+            None => output.push_str("null"),
+        }
+    }
+    for (name, value) in [
+        ("exchange_sha256", &binding.exchange_sha256),
+        ("metadata_sha256", &binding.metadata_sha256),
+        ("adjudication_sha256", &binding.adjudication_sha256),
+        ("content_manifest_sha256", &binding.content_manifest_sha256),
+    ] {
+        output.push_str(&format!(",\"{name}\":"));
+        push_json_string(&mut output, value);
+    }
+    output.push('}');
+    output
+}
+
+/// Domain-separated linked projection identity for an adapter-produced
+/// evaluation bundle. The canonical JSON object binds every projected bundle
+/// field to the verified original package digest, exact proof bytes, proof
+/// artifact digests, package kind, and development-subset source provenance.
+/// The binding's stored `projection_sha256` is never part of its own preimage.
+pub(crate) fn package_projection_sha256(
+    bundle: &EvaluationBundle,
+    binding: &crate::PackageProjectionBinding,
+) -> String {
+    let payload = format!(
+        "{{\"projected_bundle\":{},\"original_package\":{}}}",
+        projected_bundle_json(bundle),
+        projection_link_json(binding)
+    );
+    let mut preimage = crate::PACKAGE_PROJECTION_DOMAIN.as_bytes().to_vec();
+    preimage.extend_from_slice(payload.as_bytes());
+    sha256_hex(&preimage)
+}
+
 #[cfg(test)]
 mod tests {
     use super::push_json_string;

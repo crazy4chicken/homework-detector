@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+﻿use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use homework_datasets::{
@@ -1445,4 +1445,755 @@ fn hardened_package_gate_rejects_leakage_proof_scope_conflict_and_annotation_vio
         ),
         Err(DatasetError::InvalidInput(_)) | Err(DatasetError::SplitLeakage)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Approved package-to-bundle projection and package-verified resolver (REQ-065)
+// ---------------------------------------------------------------------------
+
+use homework_datasets::{
+    AccessDecision, AuthorizedContentResolver, ByteRange, ContentRequest, EvaluationBundle,
+    InMemoryAuthorizedContentResolver, PACKAGE_PROJECTION_VERSION, PackageProjectionMode,
+    project_package_to_bundle, project_package_to_bundle_and_resolver,
+    verify_projected_bundle_against_package,
+};
+
+fn build_full_files() -> BTreeMap<String, Vec<u8>> {
+    let fixture = full_fixture();
+    build_full_package_files(
+        &fixture.manifest,
+        &fixture.annotations,
+        &fixture.companion,
+        &fixture.content_manifest,
+        &fixture.exchange,
+        &fixture.proof,
+        &[],
+        &fixture.originals,
+    )
+    .expect("valid fixture should build a canonical full package")
+}
+
+fn sha_for_file_id(files: &BTreeMap<String, Vec<u8>>, file_id: &str) -> String {
+    let decoded = decode_package_files(files).unwrap();
+    for submission in &decoded.manifest.submissions {
+        for file in &submission.files {
+            if file.file_id == file_id {
+                return file.content_sha256.clone();
+            }
+        }
+    }
+    panic!("unknown file id {file_id}");
+}
+
+fn request(
+    example_id: &str,
+    side: Side,
+    file_id: &str,
+    expected_content_sha256: &str,
+    requested_range: Option<ByteRange>,
+) -> ContentRequest {
+    ContentRequest {
+        example_id: example_id.to_owned(),
+        side,
+        file_id: file_id.to_owned(),
+        expected_content_sha256: expected_content_sha256.to_owned(),
+        requested_range,
+    }
+}
+
+#[test]
+fn full_package_projects_to_bundle_with_preserved_proof_and_linked_identity() {
+    let files = build_full_files();
+    let decoded = decode_package_files(&files).expect("full package must decode");
+    let original_proof = decoded.split_proof.clone();
+    let original_digests = decoded.digests.clone();
+    let files_before = files.clone();
+
+    let bundle = project_package_to_bundle(&files, PackageProjectionMode::FullEvaluation)
+        .expect("full package must project");
+    assert_eq!(
+        files, files_before,
+        "projection must not modify package bytes"
+    );
+    assert_eq!(bundle.bundle_id, decoded.manifest.package_id);
+    assert_eq!(bundle.bundle_version, decoded.manifest.package_version);
+    assert_eq!(bundle.scope, decoded.manifest.scope);
+    assert_eq!(bundle.exchange, decoded.exchange);
+    assert_eq!(bundle.content_manifest, decoded.content_manifest);
+    assert_eq!(
+        bundle.split_proof, original_proof,
+        "original proof must be unchanged"
+    );
+    assert_eq!(bundle.split_proof.immutable_version, "split-proof/1.0.0");
+    assert_eq!(bundle.split_proof.package_kind, PackageKind::Full);
+    assert_eq!(
+        bundle.split_proof.exchange_sha256,
+        original_digests.entries["exchange.json"]
+    );
+    for (artifact, digest) in [
+        ("exchange.json", &original_proof.exchange_sha256),
+        ("companion_metadata.json", &original_proof.metadata_sha256),
+        ("annotations.json", &original_proof.adjudication_sha256),
+        (
+            "content_manifest.json",
+            &original_proof.content_manifest_sha256,
+        ),
+    ] {
+        assert_eq!(&original_digests.entries[artifact], digest);
+    }
+
+    for row in &decoded.exchange.examples {
+        let companion = &decoded.companion[&row.example_id];
+        let projected_meta = &bundle.metadata[&row.example_id];
+        assert_eq!(
+            projected_meta.hard_negative_class,
+            companion.hard_negative_class
+        );
+        assert_eq!(projected_meta.synthetic, companion.synthetic);
+        assert_eq!(projected_meta.adjudication_id, companion.adjudication_id);
+        assert_eq!(projected_meta.component_id, companion.component_id);
+        assert_eq!(bundle.strata[&row.example_id], companion.stratum);
+        let annotation = &decoded.annotations[&companion.adjudication_id];
+        let projected = &bundle.adjudications[&companion.adjudication_id];
+        assert_eq!(projected.adjudicator, annotation.adjudicator);
+        assert_eq!(projected.adjudicated_on, annotation.adjudicated_on);
+        assert_eq!(projected.definition_version, annotation.definition_version);
+        assert_eq!(projected.rationale, annotation.rationale);
+        assert_eq!(projected.group_id, annotation.group_id);
+        assert_eq!(projected.supporting_spans, annotation.supporting_spans);
+        match companion.calibration_part {
+            Some(part) => assert_eq!(bundle.calibration_partition[&row.example_id], part),
+            None => assert!(!bundle.calibration_partition.contains_key(&row.example_id)),
+        }
+    }
+    assert_eq!(
+        bundle.exchange.examples.len(),
+        decoded.exchange.examples.len()
+    );
+    assert_eq!(
+        bundle.content_manifest.entries.len(),
+        decoded.content_manifest.entries.len()
+    );
+
+    let binding = bundle.package_projection.as_ref().expect("binding present");
+    assert_eq!(binding.projection_version, PACKAGE_PROJECTION_VERSION);
+    assert_eq!(
+        binding.projection_mode,
+        PackageProjectionMode::FullEvaluation
+    );
+    assert_eq!(binding.package_id, decoded.manifest.package_id);
+    assert_eq!(binding.package_version, decoded.manifest.package_version);
+    assert_eq!(binding.package_sha256, original_digests.package_sha256);
+    assert_eq!(
+        binding.split_proof_sha256,
+        original_digests.entries["split_proof.json"]
+    );
+    assert_eq!(binding.package_kind, PackageKind::Full);
+    assert_eq!(binding.source_package_sha256, None);
+    assert_eq!(binding.source_split_proof_sha256, None);
+    assert_eq!(binding.exchange_sha256, original_proof.exchange_sha256);
+    assert_eq!(binding.metadata_sha256, original_proof.metadata_sha256);
+    assert_eq!(
+        binding.adjudication_sha256,
+        original_proof.adjudication_sha256
+    );
+    assert_eq!(
+        binding.content_manifest_sha256,
+        original_proof.content_manifest_sha256
+    );
+    assert_eq!(binding.projection_sha256.len(), 64);
+    assert_ne!(binding.projection_sha256, original_digests.package_sha256);
+    assert_ne!(binding.projection_sha256, original_proof.exchange_sha256);
+
+    assert_eq!(bundle.compute_bundle_sha256(), binding.projection_sha256);
+    assert_eq!(bundle.verify_split_proof_hashes(), Ok(()));
+    assert_eq!(
+        verify_projected_bundle_against_package(&bundle, &files),
+        Ok(())
+    );
+    let again = project_package_to_bundle(&files, PackageProjectionMode::FullEvaluation).unwrap();
+    assert_eq!(again, bundle);
+    assert_eq!(again.compute_bundle_sha256(), binding.projection_sha256);
+    assert_eq!(
+        bundle.clone().seal().unwrap_err(),
+        DatasetError::InvalidInput("cannot_seal_projected_package_bundle")
+    );
+    // Projection provenance is adapter-only, never a canonical package field.
+    for (name, bytes) in &files {
+        if name.ends_with(".json") {
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert!(!text.contains(&binding.projection_sha256));
+            assert!(!text.contains("projection_mode"));
+            assert!(!text.contains("package_projection"));
+        }
+    }
+}
+
+#[test]
+fn development_subset_projects_only_in_development_mode_and_omits_test_keys() {
+    let full_files = build_full_files();
+    let full_bundle =
+        project_package_to_bundle(&full_files, PackageProjectionMode::FullEvaluation).unwrap();
+    let full_proof = decode_package_files(&full_files).unwrap().split_proof;
+    let subset_files = build_development_subset_files(&full_files, "package-fixture-dev", "1.1.0")
+        .expect("subset builder");
+    let subset_before = subset_files.clone();
+    let subset_decoded = decode_package_files(&subset_files).unwrap();
+    let subset_proof = subset_decoded.split_proof.clone();
+    let (bundle, mut resolver) = project_package_to_bundle_and_resolver(
+        &subset_files,
+        PackageProjectionMode::DevelopmentOnly,
+    )
+    .expect("subset must project in development mode");
+    assert_eq!(subset_files, subset_before);
+
+    assert_eq!(bundle.bundle_id, "package-fixture-dev");
+    assert_eq!(bundle.bundle_version, "1.1.0");
+    assert_eq!(bundle.split_proof, subset_proof);
+    assert_eq!(
+        bundle.split_proof.package_kind,
+        PackageKind::DevelopmentSubset
+    );
+    assert!(
+        bundle
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.split != Split::Test)
+    );
+    assert_eq!(bundle.exchange.examples.len(), 2);
+    assert_eq!(bundle.metadata.len(), 2);
+    assert_eq!(bundle.strata.len(), 2);
+    assert!(bundle.metadata.keys().all(|id| id != "ex-3"));
+    assert!(bundle.adjudications.keys().all(|id| id != "adj-3"));
+    assert!(
+        bundle
+            .content_manifest
+            .entries
+            .iter()
+            .all(|entry| entry.example_id != "ex-3")
+    );
+    assert!(subset_files.keys().all(|path| !path.contains("ex-3")));
+
+    // Every test key is absent rather than zero-filled in every per-split map.
+    for split in [Split::Train, Split::Calibration] {
+        assert!(bundle.split_proof.counts_by_split.contains_key(&split));
+    }
+    assert!(
+        !bundle
+            .split_proof
+            .counts_by_split
+            .contains_key(&Split::Test)
+    );
+    assert!(
+        !bundle
+            .split_proof
+            .target_group_counts
+            .contains_key(&Split::Test)
+    );
+    assert!(
+        !bundle
+            .split_proof
+            .actual_group_counts
+            .contains_key(&Split::Test)
+    );
+    assert!(
+        !bundle
+            .split_proof
+            .target_example_counts
+            .contains_key(&Split::Test)
+    );
+    assert!(
+        !bundle
+            .split_proof
+            .group_count_deviations
+            .contains_key(&Split::Test)
+    );
+    assert!(
+        !bundle
+            .split_proof
+            .unit_assignments
+            .contains_key(&Split::Test)
+    );
+    for counts in bundle.split_proof.hard_negative_class_counts.values() {
+        assert!(counts.contains_key(&Split::Train));
+        assert!(counts.contains_key(&Split::Calibration));
+        assert!(!counts.contains_key(&Split::Test));
+    }
+    assert_eq!(
+        bundle.split_proof.counts_by_split[&Split::Train],
+        full_proof.counts_by_split[&Split::Train]
+    );
+    assert_eq!(
+        bundle.split_proof.target_group_counts[&Split::Train],
+        full_proof.target_group_counts[&Split::Train]
+    );
+    assert_eq!(
+        bundle.split_proof.forced_constraints,
+        full_proof.forced_constraints
+    );
+    assert_eq!(
+        bundle.split_proof.calibration_fit_component_ids,
+        full_proof.calibration_fit_component_ids
+    );
+
+    let binding = bundle.package_projection.as_ref().unwrap();
+    assert_eq!(
+        binding.projection_mode,
+        PackageProjectionMode::DevelopmentOnly
+    );
+    assert_eq!(binding.package_kind, PackageKind::DevelopmentSubset);
+    assert_eq!(binding.package_id, "package-fixture-dev");
+    assert_eq!(binding.package_version, "1.1.0");
+    assert_eq!(
+        binding.package_sha256,
+        subset_decoded.digests.package_sha256
+    );
+    assert_eq!(
+        binding.split_proof_sha256,
+        subset_decoded.digests.entries["split_proof.json"]
+    );
+    assert_eq!(
+        binding.source_package_sha256.as_deref(),
+        Some(
+            full_bundle
+                .package_projection
+                .as_ref()
+                .unwrap()
+                .package_sha256
+                .as_str()
+        )
+    );
+    assert_eq!(
+        binding.source_split_proof_sha256.as_deref(),
+        Some(
+            full_bundle
+                .package_projection
+                .as_ref()
+                .unwrap()
+                .split_proof_sha256
+                .as_str()
+        )
+    );
+    assert_eq!(
+        bundle.split_proof.source_package_sha256,
+        binding.source_package_sha256
+    );
+    assert_eq!(
+        bundle.split_proof.source_split_proof_sha256,
+        binding.source_split_proof_sha256
+    );
+    assert_eq!(bundle.verify_split_proof_hashes(), Ok(()));
+    assert_eq!(
+        verify_projected_bundle_against_package(&bundle, &subset_files),
+        Ok(())
+    );
+
+    assert_eq!(
+        project_package_to_bundle(&subset_files, PackageProjectionMode::FullEvaluation)
+            .unwrap_err(),
+        DatasetError::InvalidInput("full_evaluation_requires_full_package")
+    );
+    assert_eq!(
+        project_package_to_bundle(&full_files, PackageProjectionMode::DevelopmentOnly).unwrap_err(),
+        DatasetError::InvalidInput("development_only_requires_development_subset")
+    );
+    assert!(
+        InMemoryAuthorizedContentResolver::from_package_files(
+            &full_files,
+            PackageProjectionMode::DevelopmentOnly
+        )
+        .is_err()
+    );
+    assert!(
+        InMemoryAuthorizedContentResolver::from_package_files(
+            &subset_files,
+            PackageProjectionMode::FullEvaluation
+        )
+        .is_err()
+    );
+
+    let scope = subset_decoded.manifest.scope.clone();
+    let train_sha = sha_for_file_id(&subset_files, "file-1a");
+    let resolved = resolver
+        .resolve(
+            &scope,
+            &request("ex-1", Side::Left, "file-1a", &train_sha, None),
+        )
+        .expect("train content should resolve from subset originals");
+    assert_eq!(resolved.bytes, b"abc");
+    assert_eq!(resolved.scope_id, "package-auth-1");
+    let excerpt = resolver
+        .resolve(
+            &scope,
+            &request(
+                "ex-1",
+                Side::Left,
+                "file-1a",
+                &train_sha,
+                Some(ByteRange {
+                    start_byte: 1,
+                    end_byte: 3,
+                }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(excerpt.bytes, b"bc");
+    assert_eq!((excerpt.start_byte, excerpt.end_byte), (1, 3));
+    assert_eq!(excerpt.content_sha256, train_sha);
+
+    // Test access from development mode is denied and never falls back to the
+    // full package; identifiers from that withheld row are unknown here.
+    let denied = resolver.resolve(
+        &scope,
+        &request(
+            "ex-3",
+            Side::Left,
+            "file-3a",
+            &sha_for_file_id(&full_files, "file-3a"),
+            None,
+        ),
+    );
+    assert_eq!(
+        denied.unwrap_err(),
+        DatasetError::InvalidInput("unknown_example")
+    );
+    let log = resolver.access_log();
+    assert_eq!(log.last().unwrap().decision, AccessDecision::Denied);
+    assert_eq!(log.last().unwrap().reason_code, "unknown_example");
+    assert_eq!(
+        resolver.verified_package_identity(),
+        Some((
+            "package-fixture-dev",
+            "1.1.0",
+            subset_decoded.digests.package_sha256.as_str()
+        ))
+    );
+}
+
+#[test]
+fn projected_bundle_rejects_tampered_maps_preserved_proof_and_binding() {
+    let files = build_full_files();
+    let bundle = project_package_to_bundle(&files, PackageProjectionMode::FullEvaluation).unwrap();
+
+    let mut changed = bundle.clone();
+    changed.metadata.get_mut("ex-1").unwrap().synthetic = true;
+    assert_eq!(
+        changed.verify_split_proof_hashes().unwrap_err(),
+        DatasetError::InvalidInput("projection_identity_mismatch")
+    );
+    assert_eq!(
+        verify_projected_bundle_against_package(&changed, &files).unwrap_err(),
+        DatasetError::InvalidInput("projection_does_not_match_original_package")
+    );
+
+    let mut changed_strata = bundle.clone();
+    changed_strata.strata.get_mut("ex-1").unwrap().language = Some("en".to_owned());
+    assert_eq!(
+        changed_strata.verify_split_proof_hashes().unwrap_err(),
+        DatasetError::InvalidInput("projection_identity_mismatch")
+    );
+
+    let mut changed_adj = bundle.clone();
+    changed_adj
+        .adjudications
+        .get_mut("adj-1")
+        .unwrap()
+        .rationale
+        .push_str(" changed");
+    assert_eq!(
+        changed_adj.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_identity_mismatch")
+    );
+
+    let mut changed_manifest = bundle.clone();
+    changed_manifest.content_manifest.entries[0].byte_length += 1;
+    assert_eq!(
+        changed_manifest.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_identity_mismatch")
+    );
+
+    let mut changed_scope = bundle.clone();
+    changed_scope.scope.scope_id = "other-scope".to_owned();
+    assert_eq!(
+        changed_scope.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_identity_mismatch")
+    );
+
+    // A preserved proof mutation breaks both the digest binding and identity.
+    let mut changed_proof = bundle.clone();
+    changed_proof
+        .split_proof
+        .blocked_or_unsupported_strata
+        .push("language".to_owned());
+    assert_eq!(
+        changed_proof.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_preserved_proof_mismatch")
+    );
+
+    // Binding tampering is rejected even with an otherwise intact bundle.
+    let mut bad_package_hash = bundle.clone();
+    bad_package_hash
+        .package_projection
+        .as_mut()
+        .unwrap()
+        .package_sha256 = "a".repeat(64);
+    assert_eq!(
+        bad_package_hash.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_identity_mismatch")
+    );
+    let mut bad_proof_hash = bundle.clone();
+    bad_proof_hash
+        .package_projection
+        .as_mut()
+        .unwrap()
+        .split_proof_sha256 = "b".repeat(64);
+    assert_eq!(
+        bad_proof_hash.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_preserved_proof_mismatch")
+    );
+    let mut bad_digest = bundle.clone();
+    bad_digest
+        .package_projection
+        .as_mut()
+        .unwrap()
+        .exchange_sha256 = "c".repeat(64);
+    assert_eq!(
+        bad_digest.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_proof_digest_mismatch")
+    );
+    let mut bad_source = bundle.clone();
+    bad_source
+        .package_projection
+        .as_mut()
+        .unwrap()
+        .source_package_sha256 = Some("d".repeat(64));
+    assert_eq!(
+        bad_source.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_source_hash_mismatch")
+    );
+    let mut bad_version = bundle.clone();
+    bad_version
+        .package_projection
+        .as_mut()
+        .unwrap()
+        .projection_version = "other/v1".to_owned();
+    assert_eq!(
+        bad_version.validate().unwrap_err(),
+        DatasetError::InvalidInput("invalid_projection_version")
+    );
+    let mut bad_mode = bundle.clone();
+    bad_mode
+        .package_projection
+        .as_mut()
+        .unwrap()
+        .projection_mode = PackageProjectionMode::DevelopmentOnly;
+    assert_eq!(
+        bad_mode.validate().unwrap_err(),
+        DatasetError::InvalidInput("projection_mode_package_kind_mismatch")
+    );
+
+    // Different original package bytes do not verify against this bundle.
+    let mut altered_files = files.clone();
+    altered_files.insert("exchange.json".to_owned(), {
+        let mut bytes = files["exchange.json"].clone();
+        bytes.push(b' ');
+        bytes
+    });
+    assert!(verify_projected_bundle_against_package(&bundle, &altered_files).is_err());
+
+    // A non-projected standalone bundle cannot verify as projected.
+    let fixture = full_fixture();
+    let direct = EvaluationBundle {
+        bundle_id: "standalone".to_owned(),
+        bundle_version: "1.0.0".to_owned(),
+        scope: fixture.manifest.scope.clone(),
+        ontology_version: fixture.manifest.ontology_version.clone(),
+        policy_version: fixture.proof.policy_version.clone(),
+        seed: fixture.proof.seed.clone(),
+        exchange: fixture.exchange.clone(),
+        metadata: BTreeMap::new(),
+        adjudications: BTreeMap::new(),
+        strata: BTreeMap::new(),
+        calibration_partition: BTreeMap::new(),
+        split_proof: fixture.proof.clone(),
+        content_manifest: fixture.content_manifest.clone(),
+        package_projection: None,
+    };
+    assert_eq!(
+        verify_projected_bundle_against_package(&direct, &files).unwrap_err(),
+        DatasetError::InvalidInput("bundle_not_projected_from_package")
+    );
+}
+
+#[test]
+fn package_verified_resolver_enforces_scope_side_file_and_original_bytes() {
+    let files = build_full_files();
+    let (bundle, mut resolver) =
+        project_package_to_bundle_and_resolver(&files, PackageProjectionMode::FullEvaluation)
+            .unwrap();
+    let scope = bundle.scope.clone();
+    let sha = |file_id: &str| sha_for_file_id(&files, file_id);
+
+    let full = resolver
+        .resolve(
+            &scope,
+            &request("ex-1", Side::Right, "file-1b", &sha("file-1b"), None),
+        )
+        .unwrap();
+    assert_eq!(full.bytes, b"def");
+    assert_eq!((full.start_byte, full.end_byte), (0, 3));
+    assert_eq!(full.content_sha256, sha("file-1b"));
+    assert_eq!(full.example_id, "ex-1");
+    assert_eq!(full.side, Side::Right);
+    let excerpt = resolver
+        .resolve(
+            &scope,
+            &request(
+                "ex-1",
+                Side::Right,
+                "file-1b",
+                &sha("file-1b"),
+                Some(ByteRange {
+                    start_byte: 0,
+                    end_byte: 2,
+                }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(excerpt.bytes, b"de");
+    assert_eq!((excerpt.start_byte, excerpt.end_byte), (0, 2));
+
+    // A file owned by the other side/submission is never served on this side.
+    assert_eq!(
+        resolver
+            .resolve(
+                &scope,
+                &request("ex-1", Side::Right, "file-1a", &sha("file-1a"), None),
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_content_file")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &scope,
+                &request("ex-1", Side::Left, "missing", &sha("file-1a"), None),
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_content_file")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &scope,
+                &request("ex-9", Side::Left, "file-1a", &sha("file-1a"), None),
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("unknown_example")
+    );
+    assert_eq!(
+        resolver
+            .resolve(
+                &scope,
+                &request("ex-1", Side::Left, "file-1a", &sha("file-2a"), None),
+            )
+            .unwrap_err(),
+        DatasetError::InvalidInput("content_hash_mismatch")
+    );
+    for range in [
+        ByteRange {
+            start_byte: 2,
+            end_byte: 2,
+        },
+        ByteRange {
+            start_byte: 3,
+            end_byte: 2,
+        },
+        ByteRange {
+            start_byte: 0,
+            end_byte: 4,
+        },
+    ] {
+        assert_eq!(
+            resolver
+                .resolve(
+                    &scope,
+                    &request("ex-1", Side::Left, "file-1a", &sha("file-1a"), Some(range),),
+                )
+                .unwrap_err(),
+            DatasetError::InvalidInput("invalid_requested_range")
+        );
+    }
+
+    // Active scope must cover the package assignment and cohorts.
+    let mut wrong_assignment = scope.clone();
+    wrong_assignment.assignment_id = "other-assignment".to_owned();
+    assert_eq!(
+        resolver
+            .resolve(
+                &wrong_assignment,
+                &request("ex-1", Side::Left, "file-1a", &sha("file-1a"), None),
+            )
+            .unwrap_err(),
+        DatasetError::Unauthorized
+    );
+    let mut missing_cohort = scope.clone();
+    missing_cohort.cohort_ids = vec!["cohort-z".to_owned()];
+    assert_eq!(
+        resolver
+            .resolve(
+                &missing_cohort,
+                &request("ex-1", Side::Left, "file-1a", &sha("file-1a"), None),
+            )
+            .unwrap_err(),
+        DatasetError::Unauthorized
+    );
+
+    let log = resolver.access_log();
+    assert!(log.len() >= 9);
+    assert!(
+        log.iter()
+            .any(|entry| entry.decision == AccessDecision::Denied)
+    );
+    let log_debug = format!("{:?}", log);
+    assert!(!log_debug.contains("abc"));
+    assert!(!log_debug.contains("def"));
+    assert!(!log_debug.contains("de\""));
+
+    // Raw byte tamper is rejected before anything is served.
+    let mut tampered = files.clone();
+    let original = tampered.get_mut("content/ex-1-left.txt").unwrap();
+    assert_eq!(original.as_slice(), b"abc");
+    original[0] = b'z';
+    assert_eq!(
+        project_package_to_bundle(&tampered, PackageProjectionMode::FullEvaluation).unwrap_err(),
+        DatasetError::InvalidInput("digest_mismatch")
+    );
+    assert!(
+        InMemoryAuthorizedContentResolver::from_package_files(
+            &tampered,
+            PackageProjectionMode::FullEvaluation
+        )
+        .is_err()
+    );
+
+    // Resealed with changed bytes, the manifest hash/length gate fails closed.
+    let fixture = full_fixture();
+    let mut changed_originals = fixture.originals.clone();
+    changed_originals.insert("content/ex-1-left.txt".to_owned(), b"xyz".to_vec());
+    assert_eq!(
+        build_full_package_files(
+            &fixture.manifest,
+            &fixture.annotations,
+            &fixture.companion,
+            &fixture.content_manifest,
+            &fixture.exchange,
+            &fixture.proof,
+            &[],
+            &changed_originals,
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("content_hash_mismatch")
+    );
 }

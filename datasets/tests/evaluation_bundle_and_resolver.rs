@@ -255,6 +255,7 @@ fn valid_bundle() -> EvaluationBundle {
             source_split_proof_sha256: None,
         },
         content_manifest: ContentManifest { entries },
+        package_projection: None,
     };
     let digests = bundle.compute_artifact_digests();
     bundle.split_proof.exchange_sha256 = digests.exchange_sha256;

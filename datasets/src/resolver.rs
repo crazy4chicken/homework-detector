@@ -3,12 +3,16 @@
 //! The resolver is a B-controlled evaluation-workspace component. It is not
 //! part of the model-development handoff and it must never log raw content.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::adapter::validate_package_for_projection;
+use crate::reader::DecodedPackage;
 use crate::sha256::sha256_hex;
 use crate::validation::{require_present, validate_scope};
-use crate::{DatasetError, DatasetScope, Side};
+use crate::{
+    DatasetError, DatasetScope, PackageKind, PackageProjectionMode, PackageSubmission, Side,
+};
 
 /// Zero-based, half-open raw byte range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +151,19 @@ pub struct InMemoryAuthorizedContentResolver {
     examples: Vec<StoredExampleContent>,
     access_log: Vec<ContentAccessLogEntry>,
     revoked_examples: BTreeSet<String>,
+    verified_package: Option<VerifiedPackageResolver>,
+}
+
+/// Provenance of a resolver constructed from verified canonical package
+/// bytes. The raw content bytes live only in `examples` and are never logged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedPackageResolver {
+    package_id: String,
+    package_version: String,
+    package_sha256: String,
+    package_kind: PackageKind,
+    mode: PackageProjectionMode,
+    scope: DatasetScope,
 }
 
 /// A canonical package-relative path is non-empty, uses `/`, has no drive
@@ -200,7 +217,179 @@ impl InMemoryAuthorizedContentResolver {
             examples,
             access_log: Vec::new(),
             revoked_examples: BTreeSet::new(),
+            verified_package: None,
         })
+    }
+
+    /// Construct a resolver only from exact canonical package bytes that pass
+    /// the full independent package reader gate, including digests, typed
+    /// cross-validation, original-file hash/length/UTF-8 checks, and
+    /// content-only near-duplicate verification.
+    ///
+    /// The caller mode must match the package kind: a full package is used
+    /// for B-controlled evaluation over its validated included splits; a
+    /// development subset is used only for development/calibration access.
+    /// No fallback package or other content source is consulted.
+    pub fn from_package_files(
+        files: &BTreeMap<String, Vec<u8>>,
+        mode: PackageProjectionMode,
+    ) -> Result<Self, DatasetError> {
+        let decoded = crate::decode_package_files(files)?;
+        validate_package_for_projection(&decoded, mode)?;
+        Self::from_validated_package(files, &decoded, mode)
+    }
+
+    /// Internal construction from raw package files already decoded and
+    /// validated by `decode_package_files` in the same call chain.
+    pub(crate) fn from_validated_package(
+        files: &BTreeMap<String, Vec<u8>>,
+        decoded: &DecodedPackage,
+        mode: PackageProjectionMode,
+    ) -> Result<Self, DatasetError> {
+        let manifest = &decoded.manifest;
+        let originals: BTreeMap<String, Vec<u8>> = files
+            .iter()
+            .filter(|(path, _)| !crate::package::RESERVED_ROOT_ARTIFACTS.contains(&path.as_str()))
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect();
+        let summary = manifest.validate_contents(&originals)?;
+        if !summary.oversized_file_ids.is_empty() {
+            return Err(DatasetError::InvalidInput("per_file_size_limit_exceeded"));
+        }
+        let submissions: BTreeMap<&str, &PackageSubmission> = manifest
+            .submissions
+            .iter()
+            .map(|submission| (submission.submission_id.as_str(), submission))
+            .collect();
+        let mut examples = Vec::with_capacity(decoded.exchange.examples.len());
+        for row in &decoded.exchange.examples {
+            if mode == PackageProjectionMode::DevelopmentOnly && row.split == crate::Split::Test {
+                return Err(DatasetError::InvalidInput(
+                    "test_rows_not_allowed_in_development_projection",
+                ));
+            }
+            let left = submissions
+                .get(row.left_id.as_str())
+                .copied()
+                .ok_or(DatasetError::InvalidInput("unknown_content_submission"))?;
+            let right = submissions
+                .get(row.right_id.as_str())
+                .copied()
+                .ok_or(DatasetError::InvalidInput("unknown_content_submission"))?;
+            for submission in [left, right] {
+                if submission.assignment_id != manifest.scope.assignment_id {
+                    return Err(DatasetError::Unauthorized);
+                }
+            }
+            let mut files = Vec::new();
+            for side in [Side::Left, Side::Right] {
+                let expected_submission = match side {
+                    Side::Left => left,
+                    Side::Right => right,
+                };
+                for entry in decoded
+                    .content_manifest
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.example_id == row.example_id && entry.side == side)
+                {
+                    let file_reference = expected_submission
+                        .files
+                        .iter()
+                        .find(|file| file.file_id == entry.file_id)
+                        .ok_or(DatasetError::InvalidInput("unknown_content_file"))?;
+                    if entry.cohort_id != expected_submission.cohort_id {
+                        return Err(DatasetError::InvalidInput("content_cohort_mismatch"));
+                    }
+                    if entry.content_sha256 != file_reference.content_sha256
+                        || entry.byte_length != file_reference.byte_length
+                    {
+                        return Err(DatasetError::InvalidInput("content_descriptor_mismatch"));
+                    }
+                    let bytes = originals
+                        .get(&file_reference.path)
+                        .ok_or(DatasetError::InvalidInput("missing_package_file"))?;
+                    file_reference.validate_bytes(bytes)?;
+                    if sha256_hex(bytes) != entry.content_sha256 {
+                        return Err(DatasetError::InvalidInput("content_hash_mismatch"));
+                    }
+                    files.push(StoredContentFile {
+                        side,
+                        file_id: entry.file_id.clone(),
+                        package_path: file_reference.path.clone(),
+                        is_symlink: false,
+                        bytes: bytes.clone(),
+                    });
+                }
+            }
+            for side in [Side::Left, Side::Right] {
+                if !files.iter().any(|file| file.side == side) {
+                    return Err(DatasetError::InvalidInput("missing_side_content_reference"));
+                }
+            }
+            examples.push(StoredExampleContent {
+                example_id: row.example_id.clone(),
+                assignment_id: manifest.scope.assignment_id.clone(),
+                left_cohort_id: left.cohort_id.clone(),
+                right_cohort_id: right.cohort_id.clone(),
+                files,
+            });
+        }
+        let resolver = Self {
+            examples,
+            access_log: Vec::new(),
+            revoked_examples: BTreeSet::new(),
+            verified_package: Some(VerifiedPackageResolver {
+                package_id: manifest.package_id.clone(),
+                package_version: manifest.package_version.clone(),
+                package_sha256: decoded.digests.package_sha256.clone(),
+                package_kind: manifest.package_kind,
+                mode,
+                scope: manifest.scope.clone(),
+            }),
+        };
+        resolver.verify_internal_consistency()?;
+        Ok(resolver)
+    }
+
+    /// The verified package identity bound to this resolver, when it was
+    /// constructed from canonical package bytes.
+    pub fn verified_package_identity(&self) -> Option<(&str, &str, &str)> {
+        self.verified_package.as_ref().map(|package| {
+            (
+                package.package_id.as_str(),
+                package.package_version.as_str(),
+                package.package_sha256.as_str(),
+            )
+        })
+    }
+
+    fn verify_internal_consistency(&self) -> Result<(), DatasetError> {
+        let Some(package) = &self.verified_package else {
+            return Ok(());
+        };
+        validate_scope(&package.scope)?;
+        if package.mode == PackageProjectionMode::DevelopmentOnly
+            && package.package_kind != PackageKind::DevelopmentSubset
+        {
+            return Err(DatasetError::InvalidInput(
+                "development_only_requires_development_subset",
+            ));
+        }
+        if package.mode == PackageProjectionMode::FullEvaluation
+            && package.package_kind != PackageKind::Full
+        {
+            return Err(DatasetError::InvalidInput(
+                "full_evaluation_requires_full_package",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        for example in &self.examples {
+            if !ids.insert(example.example_id.as_str()) {
+                return Err(DatasetError::InvalidInput("duplicate_example_id"));
+            }
+        }
+        Ok(())
     }
 
     /// Revoke future access to one example (for example after a withdrawal).
@@ -219,6 +408,7 @@ fn resolve_inner(
     authorization: &DatasetScope,
     request: &ContentRequest,
     revoked_examples: &BTreeSet<String>,
+    verified_package: Option<&VerifiedPackageResolver>,
 ) -> Result<ResolvedContent, DatasetError> {
     validate_scope(authorization)?;
     require_present(&request.example_id, "missing_example_id")?;
@@ -233,6 +423,25 @@ fn resolve_inner(
         .iter()
         .find(|example| example.example_id == request.example_id)
         .ok_or(DatasetError::InvalidInput("unknown_example"))?;
+    if let Some(package) = verified_package {
+        if !active_scope_covers_package(authorization, &package.scope) {
+            return Err(DatasetError::Unauthorized);
+        }
+        if package.mode == PackageProjectionMode::DevelopmentOnly
+            && package.package_kind != PackageKind::DevelopmentSubset
+        {
+            return Err(DatasetError::InvalidInput(
+                "development_only_requires_development_subset",
+            ));
+        }
+        if package.mode == PackageProjectionMode::FullEvaluation
+            && package.package_kind != PackageKind::Full
+        {
+            return Err(DatasetError::InvalidInput(
+                "full_evaluation_requires_full_package",
+            ));
+        }
+    }
     if example.assignment_id != authorization.assignment_id {
         return Err(DatasetError::Unauthorized);
     }
@@ -290,6 +499,23 @@ fn resolve_inner(
     })
 }
 
+/// An active caller scope covers a verified package when it targets the same
+/// assignment, authorizes every package cohort, and authorizes cross-cohort
+/// pairs whenever the package scope itself does.
+fn active_scope_covers_package(active: &DatasetScope, package: &DatasetScope) -> bool {
+    if active.assignment_id != package.assignment_id {
+        return false;
+    }
+    if package.cross_cohort_authorized && !active.cross_cohort_authorized {
+        return false;
+    }
+    let active_cohorts: BTreeSet<&str> = active.cohort_ids.iter().map(String::as_str).collect();
+    package
+        .cohort_ids
+        .iter()
+        .all(|cohort| active_cohorts.contains(cohort.as_str()))
+}
+
 fn denial_reason(error: &DatasetError) -> &'static str {
     match error {
         DatasetError::Unauthorized => "unauthorized",
@@ -309,6 +535,7 @@ impl AuthorizedContentResolver for InMemoryAuthorizedContentResolver {
             authorization,
             request,
             &self.revoked_examples,
+            self.verified_package.as_ref(),
         );
         let (decision, reason_code) = match &outcome {
             Ok(_) => (AccessDecision::Allowed, "allowed"),

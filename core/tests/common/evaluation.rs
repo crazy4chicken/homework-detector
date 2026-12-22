@@ -670,6 +670,7 @@ pub fn build_bundle_with_splits(
         calibration_partition: BTreeMap::<String, CalibrationPart>::new(),
         split_proof,
         content_manifest: ContentManifest { entries },
+        package_projection: None,
     };
     let sealed = bundle
         .seal()
@@ -727,6 +728,7 @@ pub fn build_resolver_with(
         }
         examples.push(StoredExampleContent {
             example_id: row.example_id.clone(),
+            assignment_id: RUN_ASSIGNMENT.to_owned(),
             left_cohort_id: RUN_COHORT.to_owned(),
             right_cohort_id: RUN_COHORT.to_owned(),
             files,

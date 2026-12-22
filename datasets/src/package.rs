@@ -1970,7 +1970,12 @@ fn validate_component_allocation_order(
     });
     let actual_train = proof.actual_group_counts[&Split::Train];
     let actual_calibration = proof.actual_group_counts[&Split::Calibration];
-    let expected_train_eligible = actual_train - synthetic_forced;
+    let expected_train_eligible =
+        actual_train
+            .checked_sub(synthetic_forced)
+            .ok_or(DatasetError::InvalidInput(
+                "split_allocation_order_mismatch",
+            ))?;
     let mut train_seen = 0u64;
     let mut calibration_seen = 0u64;
     let mut test_seen = 0u64;
