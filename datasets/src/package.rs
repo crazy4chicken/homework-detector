@@ -383,6 +383,21 @@ impl PackageDigestManifest {
         Ok(())
     }
 
+    /// Require the supplied package paths to be exactly the recorded entries
+    /// plus `digests.json` itself, with no missing, extra, or duplicate paths.
+    pub fn verify_exact_file_set(
+        &self,
+        actual_paths: &BTreeSet<String>,
+    ) -> Result<(), DatasetError> {
+        self.validate()?;
+        let mut expected: BTreeSet<String> = self.entries.keys().cloned().collect();
+        expected.insert("digests.json".to_owned());
+        if actual_paths != &expected {
+            return Err(DatasetError::InvalidInput("package_file_set_mismatch"));
+        }
+        Ok(())
+    }
+
     /// Map suitable for the shared digest manifest `entries` object consumed
     /// by the model-side pilot resolver.
     pub fn digest_files_map(&self) -> &BTreeMap<String, String> {

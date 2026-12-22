@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use homework_datasets::{
     CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
@@ -691,6 +691,31 @@ fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
         PackageDigestManifest::from_artifact_bytes("package-fixture-1", "1.0.0", &missing,)
             .unwrap_err(),
         DatasetError::InvalidInput("missing_required_digest_entry")
+    );
+}
+
+#[test]
+fn digest_manifest_requires_exact_package_file_set() {
+    let digests = valid_digest_manifest();
+    let actual: BTreeSet<String> = digests.entries.keys().cloned().collect();
+    assert_eq!(
+        digests.verify_exact_file_set(&actual).unwrap_err(),
+        DatasetError::InvalidInput("package_file_set_mismatch")
+    );
+    let mut with_digest = actual.clone();
+    with_digest.insert("digests.json".to_owned());
+    assert_eq!(digests.verify_exact_file_set(&with_digest), Ok(()));
+    let mut extra = with_digest.clone();
+    extra.insert("unexpected.txt".to_owned());
+    assert_eq!(
+        digests.verify_exact_file_set(&extra).unwrap_err(),
+        DatasetError::InvalidInput("package_file_set_mismatch")
+    );
+    let mut missing = with_digest;
+    missing.remove("exchange.json");
+    assert_eq!(
+        digests.verify_exact_file_set(&missing).unwrap_err(),
+        DatasetError::InvalidInput("package_file_set_mismatch")
     );
 }
 
