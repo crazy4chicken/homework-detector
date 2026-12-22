@@ -2,14 +2,13 @@ use std::collections::BTreeMap;
 
 use homework_datasets::{
     AccessDecision, Adjudication, AuthorizedContentResolver, ByteRange, CalibrationPart,
-    CleanupObject, CleanupRecord, ContentAccessLogEntry, ContentManifest, ContentManifestEntry,
-    ContentRequest, DatasetError, DatasetSplitExchange, DevelopmentFixture, EvaluationBundle,
-    EvaluationReport, EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord,
-    EvaluationRunStatus, ExampleMetadata, ExampleStratum, ForcedConstraints, GenerationProvenance,
-    HardNegativeClass, HeldOutUnitKind, InMemoryAuthorizedContentResolver, IngestionAuthorization,
-    Label, LeakageUnit, LeakageUnitKind, LockedCustodyRecord, ReportValue, ResolvedContent, Side,
-    Split, SplitExample, SplitProof, StoredContentFile, StoredExampleContent, SupportingSpan,
-    is_safe_package_path,
+    ContentAccessLogEntry, ContentManifest, ContentManifestEntry, ContentRequest, DatasetError,
+    DatasetSplitExchange, DevelopmentFixture, EvaluationBundle, EvaluationReport,
+    EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus,
+    ExampleMetadata, ExampleStratum, ForcedConstraints, GenerationProvenance, HardNegativeClass,
+    HeldOutUnitKind, InMemoryAuthorizedContentResolver, IngestionAuthorization, Label, LeakageUnit,
+    LeakageUnitKind, LockedCustodyRecord, ReportValue, ResolvedContent, Side, Split, SplitExample,
+    SplitProof, StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -1242,104 +1241,6 @@ fn development_fixture_validates_hashes_metadata_coverage_and_identity() {
     );
 }
 
-fn cleanup_object(reference: &str, hash_seed: u8) -> CleanupObject {
-    CleanupObject {
-        object_reference: reference.to_owned(),
-        object_sha256: hex_hash(hash_seed),
-        operator: "custodian-b".to_owned(),
-        date: "2026-12-21".to_owned(),
-        verification_result: "verified".to_owned(),
-    }
-}
-
-fn valid_cleanup_record() -> CleanupRecord {
-    CleanupRecord {
-        cleanup_id: "cleanup-fixture-1".to_owned(),
-        affected_bundle_versions: vec!["bundle-fixture-1@1.0.0".to_owned()],
-        affected_run_versions: vec!["bundle-run-record-1@1.0.0".to_owned()],
-        affected_report_versions: vec!["report-fixture-1@1.0.0".to_owned()],
-        removed: vec![cleanup_object("working-copy-1", 41)],
-        invalidated: vec![cleanup_object("cache-1", 42)],
-        retained: vec![cleanup_object("custody-record-1", 43)],
-    }
-}
-
-#[test]
-fn cleanup_record_lists_removed_invalidated_and_retained_objects_with_audit_fields() {
-    let record = valid_cleanup_record();
-    assert_eq!(record.validate(), Ok(()));
-    assert_eq!(record.removed[0].validate(), Ok(()));
-
-    let mut bad_hash = valid_cleanup_record();
-    bad_hash.removed[0].object_sha256 = "bad".to_owned();
-    assert_eq!(
-        bad_hash.validate(),
-        Err(DatasetError::InvalidInput("invalid_cleanup_object_sha256"))
-    );
-
-    let mut duplicate = valid_cleanup_record();
-    duplicate.retained[0].object_reference = "working-copy-1".to_owned();
-    assert_eq!(
-        duplicate.validate(),
-        Err(DatasetError::InvalidInput("duplicate_cleanup_object"))
-    );
-
-    let mut missing_operator = valid_cleanup_record();
-    missing_operator.invalidated[0].operator.clear();
-    assert_eq!(
-        missing_operator.validate(),
-        Err(DatasetError::InvalidInput("missing_cleanup_operator"))
-    );
-
-    let mut missing_verification = valid_cleanup_record();
-    missing_verification.retained[0].verification_result.clear();
-    assert_eq!(
-        missing_verification.validate(),
-        Err(DatasetError::InvalidInput(
-            "missing_cleanup_verification_result"
-        ))
-    );
-}
-
-#[test]
-fn cleanup_record_requires_identity_affected_versions_and_at_least_one_object() {
-    let mut missing_id = valid_cleanup_record();
-    missing_id.cleanup_id.clear();
-    assert_eq!(
-        missing_id.validate(),
-        Err(DatasetError::InvalidInput("missing_cleanup_id"))
-    );
-
-    let mut no_versions = valid_cleanup_record();
-    no_versions.affected_bundle_versions.clear();
-    no_versions.affected_run_versions.clear();
-    no_versions.affected_report_versions.clear();
-    assert_eq!(
-        no_versions.validate(),
-        Err(DatasetError::InvalidInput(
-            "missing_affected_version_reference"
-        ))
-    );
-
-    let mut blank_version = valid_cleanup_record();
-    blank_version.affected_report_versions = vec![" ".to_owned()];
-    assert_eq!(
-        blank_version.validate(),
-        Err(DatasetError::InvalidInput(
-            "empty_affected_version_reference"
-        ))
-    );
-
-    let mut no_objects = valid_cleanup_record();
-    no_objects.removed.clear();
-    no_objects.invalidated.clear();
-    no_objects.retained.clear();
-    assert_eq!(
-        no_objects.validate(),
-        Err(DatasetError::InvalidInput("empty_cleanup_record"))
-    );
-}
-
 #[test]
 fn canonical_digests_are_order_independent_and_cover_every_ledger() {
     let bundle = valid_bundle();
@@ -1771,7 +1672,6 @@ fn evaluation_report_binds_to_the_sealed_bundle_identity_and_digest() {
         exclusions: BTreeMap::new(),
         limitations: vec!["synthetic fixture only".to_owned()],
         reproducibility_manifest: BTreeMap::from([("workspace".to_owned(), "w1".to_owned())]),
-        cleanup_record_reference: None,
         public_summary_zh: "合成开发报告".to_owned(),
     };
     assert_eq!(report.validate_for_bundle(&bundle), Ok(()));
@@ -1793,26 +1693,6 @@ fn evaluation_report_binds_to_the_sealed_bundle_identity_and_digest() {
     assert_eq!(
         report.validate_for_run_record(&wrong_run),
         Err(DatasetError::InvalidInput("report_evaluator_mismatch"))
-    );
-    let cleanup = valid_cleanup_record();
-    assert_eq!(report.validate_cleanup_reference(&cleanup), Ok(()));
-    let mut final_report = report.clone();
-    final_report.status = EvaluationReportStatus::Final;
-    final_report.cleanup_record_reference = Some("cleanup-fixture-1".to_owned());
-    assert_eq!(final_report.validate_cleanup_reference(&cleanup), Ok(()));
-    let mut wrong_cleanup = cleanup.clone();
-    wrong_cleanup.cleanup_id = "cleanup-other".to_owned();
-    assert_eq!(
-        final_report.validate_cleanup_reference(&wrong_cleanup),
-        Err(DatasetError::InvalidInput("cleanup_reference_mismatch"))
-    );
-    let mut uncovered = cleanup;
-    uncovered.affected_report_versions.clear();
-    assert_eq!(
-        final_report.validate_cleanup_reference(&uncovered),
-        Err(DatasetError::InvalidInput(
-            "report_missing_from_cleanup_record"
-        ))
     );
     let mut wrong_hash = report;
     wrong_hash.bundle_sha256 = hex_hash(9);

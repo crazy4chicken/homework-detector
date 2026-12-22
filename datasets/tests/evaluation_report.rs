@@ -60,7 +60,6 @@ fn valid_report() -> EvaluationReport {
             "workspace".to_owned(),
             "fixture-repeatable-workspace".to_owned(),
         )]),
-        cleanup_record_reference: None,
         public_summary_zh: "合成开发用报告摘要，不构成真实评估结论。".to_owned(),
     }
 }
@@ -72,14 +71,9 @@ fn draft_report_validates_with_bundle_run_and_artifact_references() {
 }
 
 #[test]
-fn final_report_requires_cleanup_reference_and_nonempty_limitations() {
+fn final_report_validates_without_cleanup_reference_and_requires_limitations() {
     let mut final_report = valid_report();
     final_report.status = EvaluationReportStatus::Final;
-    assert_eq!(
-        final_report.validate().unwrap_err(),
-        DatasetError::InvalidInput("final_report_missing_cleanup_reference")
-    );
-    final_report.cleanup_record_reference = Some("cleanup-fixture-1".to_owned());
     assert_eq!(final_report.validate(), Ok(()));
 
     let mut no_limitations = valid_report();

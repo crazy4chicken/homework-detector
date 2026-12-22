@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 
 mod bundle;
 mod canonical;
-mod cleanup;
 mod fixture;
 mod ingestor;
 mod package;
@@ -26,7 +25,6 @@ pub use bundle::{
     LockedCustodyRecord, SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
-pub use cleanup::{CleanupObject, CleanupRecord};
 pub use fixture::{DevelopmentFixture, GenerationProvenance};
 pub use ingestor::AuthorizedDatasetIngestor;
 pub use package::{
