@@ -1,0 +1,70 @@
+{
+  "schema": "homework-model.m1-training-config/1",
+  "status": "prepared; no fitting, measurement, or threshold selection before M2 grouped split lock",
+  "protocol_documents": ["evaluation-protocol.md", "decisions/m0-model-decisions.md"],
+  "candidate_set": [
+    {
+      "candidate": "qwen3-embedding-0.6b",
+      "role": "first_offline_experiment",
+      "deployment_dependency": false,
+      "network_or_third_party_runtime": "experiment-only; never default deployment dependency",
+      "split": "post-M2 locked development train/calibration only"
+    },
+    {
+      "candidate": "qwen3-embedding-0.6b+lora",
+      "role": "optional_isolated_experiment",
+      "deployment_dependency": false,
+      "training_data": "development split only; record adapter version and hyperparameters",
+      "not_a_default_adapter": true
+    }
+  ],
+  "classifier_baseline": {
+    "family": "regularized_logistic_regression",
+    "regularization": "L2",
+    "features": [
+      "bilateral_min_coverage",
+      "max_char5_jaccard",
+      "max_cosine",
+      "robust_cohort_anomaly",
+      "missingness_flag"
+    ],
+    "missing_anomaly_compatibility": "0 + flag=1 may be scored by an explicitly compatible scorer",
+    "other_missing_required_signal": "not_evaluated; no raw score",
+    "training_scope": "post-M2 locked train split only; fit/calibration guard tests enforced by trainer"
+  },
+  "fallback_baselines": {
+    "exact_hash_baseline": "1.0 for identical raw UTF-8 content SHA-256, 0.0 otherwise",
+    "lexical_fuzzy_baseline": "difflib SequenceMatcher ratio (autojunk disabled) over approved normalized text"
+  },
+  "measurement_requirements": {
+    "split_lock": "M2 grouped split fixed before any fitting or scoring; test never exposed to A",
+    "bootstrap_resamples": 1000,
+    "bootstrap_seed": 42,
+    "confidence_level": 0.95,
+    "review_budget_k": 10,
+    "review_capacity": 10,
+    "fixed_precision_target": 0.90,
+    "tolerance": {"atol": 1e-06, "rtol": 1e-05},
+    "parity_python": "CPython 3.12",
+    "required_ablation_families": [
+      "exact_hash_baseline",
+      "lexical_fuzzy_baseline",
+      "whole_document_pooling",
+      "chunked_shared_encoder",
+      "cohort_normalization",
+      "normalization_view_variants",
+      "chunk_size_overlap_variants",
+      "aggregation",
+      "common_source_handling",
+      "evaluation_mode",
+      "small_cohort_fallback",
+      "calibration"
+    ]
+  },
+  "execution_gates": {
+    "M0": "model-side decisions recorded; human/Lead review pending where required",
+    "M1": "structural encoder smoke only; no scoring/evaluation/model selection",
+    "M2": "B grouped split lock and real development/calibration handoff required before training/measurement",
+    "M3": "only after M2 lock; freeze artifacts/protocol/ablations before independent B evaluation"
+  }
+}

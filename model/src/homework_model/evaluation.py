@@ -1078,7 +1078,25 @@ class ModelEvaluator:
                     for row in rows
                     if str(self._context.strata.get(row.example_id, {}).get(name, "")) == value
                 ]
-                slices[name][value] = _primary_metrics(subset, config)
+                subset_metrics = _primary_metrics(subset, config)
+                if frozen_threshold is not None:
+                    recall_value = _recall_at_score_threshold(subset, frozen_threshold.raw_score_threshold)
+                    precision_value = _precision_at_score_threshold(subset, frozen_threshold.raw_score_threshold)
+                    subset_metrics["recall_at_target_precision"] = MetricEstimate(
+                        value=recall_value,
+                        ci_low=None,
+                        ci_high=None,
+                        n=len(subset),
+                        status="ok" if recall_value is not None else "insufficient_data",
+                    )
+                    subset_metrics["precision_at_target_precision"] = MetricEstimate(
+                        value=precision_value,
+                        ci_low=None,
+                        ci_high=None,
+                        n=len(subset),
+                        status="ok" if precision_value is not None else "insufficient_data",
+                    )
+                slices[name][value] = subset_metrics
 
         threshold = _capacity_threshold(rows, config.review_capacity)
         hard_negative = _hard_negative_fpr(rows, threshold)
