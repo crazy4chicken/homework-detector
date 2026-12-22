@@ -1438,37 +1438,24 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
 }
 
 fn render_readme() -> &'static str {
-    r#"# m1-synthetic-v1 - pure synthetic development fixture
+    r#"# m1-synthetic-v1 —— 纯合成开发夹具
 
-Status: **development-only, all content synthetic**. This fixture was created as a pure
-synthetic development fixture for offline model debugging. It is not real data and is
-not M1/M2 acceptance evidence. It contains no real student work.
+状态：**仅用于开发，全部内容均为合成内容**。本夹具是为离线模型调试而创建的纯合成开发夹具，并非真实数据，也不能作为 M1/M2 验收证据。其中不包含任何真实学生作品。
 
-Every row is `synthetic = true` and `split = train`. There are no calibration or test
-rows. The fixture must never be the sole evidence of effectiveness, must not be
-reported as a formal evaluation result, and must not be used for calibration or
-threshold fitting. It exists so the Python model project can be developed and
-debugged independently through `uv` without building Rust.
+每一行均为 `synthetic = true` 且 `split = train`。夹具中没有校准行或测试行。不得将本夹具作为有效性的唯一证据，不得将其报告为正式评估结果，也不得用于校准或阈值拟合。本夹具的用途是让 Python 模型项目能够通过 `uv` 独立开发和调试，无需构建 Rust。
 
-## Files
+## 文件
 
-- `manifest.json` - fixture identity, generation provenance, counts, and
-  SHA-256 hashes of the generated artifacts.
-- `exchange.json` - the unchanged six-field exchange rows only:
-  `example_id`, `left_id`, `right_id`, `label`, `split`, `source_group_id`.
-- `companion_metadata.json` - map keyed by `example_id` with
-  `hard_negative_class` (or `null`), `synthetic`, and `adjudication_id`.
-- `adjudications.json` - synthetic annotations keyed by `adjudication_id`,
-  including supporting spans with raw UTF-8 byte offsets and content hashes.
-  The adjudicator is the generator, not a human; these records are not human
-  judgments about real work.
-- `content_manifest.json` - generated files with path, media type, language,
-  content SHA-256, byte length, and `synthetic = true`.
-- `content/` - original synthetic text and code generated for this fixture.
+- `manifest.json` —— 夹具标识、生成来源、计数，以及生成产物的 SHA-256 哈希。
+- `exchange.json` —— 仅包含保持不变的六字段 exchange 行：`example_id`、`left_id`、`right_id`、`label`、`split`、`source_group_id`。
+- `companion_metadata.json` —— 以 `example_id` 为键的映射，包含 `hard_negative_class`（或 `null`）、`synthetic` 和 `adjudication_id`。
+- `adjudications.json` —— 以 `adjudication_id` 为键的合成标注，包含带有原始 UTF-8 字节偏移和内容哈希的支撑片段。裁决者是生成器而非人工；这些记录并非针对真实作品的人工判断。
+- `content_manifest.json` —— 列出生成文件及其路径、媒体类型、语言、内容 SHA-256、字节长度和 `synthetic = true`。
+- `content/` —— 为本夹具生成的原始合成文本和代码。
 
-## Loading with the model `uv` workflow
+## 使用模型 `uv` 工作流加载
 
-Run from `model/` after `uv sync --locked`:
+在 `model/` 目录下执行 `uv sync --locked` 后运行：
 
 ```python
 import json
@@ -1512,18 +1499,16 @@ companion = {
 }
 ```
 
-## Regenerating and checking
+## 重新生成与检查
 
-From the repository root:
+在仓库根目录执行：
 
 ```text
 cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture -- --write
 cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture -- --check
 ```
 
-The generator is deterministic: the same generator source and scenario table
-produce the same bytes. `--check` compares every generated file with the
-committed fixture and reports extra or missing files.
+生成器是确定性的：相同的生成器源码和场景表会产生相同的字节。`--check` 会将每个生成文件与已提交的夹具逐一比较，并报告多余或缺失的文件。
 "#
 }
 

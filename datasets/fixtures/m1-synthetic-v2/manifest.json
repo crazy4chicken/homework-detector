@@ -10,7 +10,7 @@
   "generation_provenance": {
     "generator_name": "homework-datasets/m1-synthetic-fixture-generator-v2/1",
     "generator_source": "datasets/src/bin/generate-m1-fixture-v2.rs",
-    "generator_source_sha256": "3b7004097a0d39d8951767f73a5e25a8fcd54744d5c69835510f111f46592007",
+    "generator_source_sha256": "aae8ea86371b5673239fc11746265ffb514ffc71c88c2e4cb70f48dc9234efc8",
     "command": "cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --write",
     "deterministic": true,
     "seed": "not_applicable_deterministic_procedural_generator",

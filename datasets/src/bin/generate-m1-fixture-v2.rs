@@ -1175,51 +1175,33 @@ fn push_count_object(output: &mut String, name: &str, counts: &BTreeMap<&str, us
 }
 
 fn render_readme() -> &'static str {
-    r##"# m1-synthetic-v2 - expanded pure synthetic development fixture
+    r##"# m1-synthetic-v2 —— 扩展的纯合成开发夹具
 
-Status: **development-only, all content synthetic**. This supplementary fixture
-expands the pure synthetic development fixture; it is not real data and is not
-M1/M2 acceptance evidence. It does not replace or modify `m1-synthetic-v1`.
+状态：**仅用于开发，全部内容均为合成内容**。本补充夹具扩展了纯合成开发夹具，并非真实数据，也不能作为 M1/M2 验收证据。它不会替换或修改 `m1-synthetic-v1`。
 
-Every row is `synthetic = true` and `split = train`. There are no real
-submissions, no calibration or test rows, no locked-test content, and no resolver
-access. It must never be the sole evidence of effectiveness, must not be reported
-as a formal evaluation result, and must not be used for calibration or threshold
-fitting. It exists only for standalone `uv` model development/debugging and
-development-only structural checks.
+每一行均为 `synthetic = true` 且 `split = train`。其中不包含真实提交，没有校准行或测试行，不包含锁定测试内容，也不提供解析器访问权限。不得将其作为有效性的唯一证据，不得报告为正式评估结果，也不得用于校准或阈值拟合。本夹具仅用于通过 `uv` 独立进行模型开发和调试，以及仅限开发阶段的结构检查。
 
-## What is new relative to m1-synthetic-v1
+## 相对于 m1-synthetic-v1 的新增内容
 
-- 22 new examples / 44 original generated content files.
-- Modalities: text, code, and mixed Markdown-with-code examples.
-- Languages: English (`en`), Spanish (`es`), Simplified Chinese (`zh-CN`), and
-  Japanese (`ja`).
-- Boundary cases: a long text with its shared paragraph near the end, long code
-  files, very short single-sentence and tiny-function examples, an exact-duplicate
-  full-content pair, and multibyte UTF-8 punctuation/emoji inside a shared span.
-- Complete synthetic `strata.json` tags for every example (`modality`, `language`,
-  `length_regime`, `cohort_size_regime`, `group_size_regime`, `assignment_family`).
-  These tags are developer labels chosen to exercise slice keys; they are not
-  real cohort properties.
+- 22 个新示例 / 44 个原创合成内容文件。
+- 模态：文本、代码，以及 Markdown 与代码混合的示例。
+- 语言：英语（`en`）、西班牙语（`es`）、简体中文（`zh-CN`）和日语（`ja`）。
+- 边界情形：共享段落靠近末尾的长文本、长代码文件、极短的单句示例和微型函数示例、全文完全重复的一对示例，以及共享片段中包含多字节 UTF-8 标点或表情符号的示例。
+- 为每个示例提供完整的合成 `strata.json` 标签（`modality`、`language`、`length_regime`、`cohort_size_regime`、`group_size_regime`、`assignment_family`）。这些标签是开发者为覆盖不同切片键而选择的，并不代表真实的 cohort 属性。
 
-## Files
+## 文件
 
-- `manifest.json` - identity, generation provenance, counts, hashes.
-- `exchange.json` - the unchanged six-field exchange rows only:
-  `example_id`, `left_id`, `right_id`, `label`, `split`, `source_group_id`.
-- `companion_metadata.json` - map keyed by `example_id` with
-  `hard_negative_class` (or `null`), `synthetic`, and `adjudication_id`.
-- `adjudications.json` - synthetic annotations keyed by `adjudication_id`,
-  including gold-style supporting spans with raw UTF-8 byte offsets. The
-  adjudicator is the generator, not a human.
-- `content_manifest.json` - generated files with path, media type, language,
-  content SHA-256, byte length, and `synthetic = true`.
-- `strata.json` - per-example synthetic slice tags keyed by `example_id`.
-- `content/` - original synthetic text, code, and mixed Markdown files.
+- `manifest.json` —— 标识、生成来源、计数和哈希。
+- `exchange.json` —— 仅包含保持不变的六字段 exchange 行：`example_id`、`left_id`、`right_id`、`label`、`split`、`source_group_id`。
+- `companion_metadata.json` —— 以 `example_id` 为键的映射，包含 `hard_negative_class`（或 `null`）、`synthetic` 和 `adjudication_id`。
+- `adjudications.json` —— 以 `adjudication_id` 为键的合成标注，包含带有原始 UTF-8 字节偏移的 gold 风格支撑片段。裁决者是生成器而非人工。
+- `content_manifest.json` —— 列出生成文件及其路径、媒体类型、语言、内容 SHA-256、字节长度和 `synthetic = true`。
+- `strata.json` —— 以 `example_id` 为键的逐示例合成切片标签。
+- `content/` —— 原始的合成文本、代码和混合 Markdown 文件。
 
-## Loading with the model `uv` workflow
+## 使用模型 `uv` 工作流加载
 
-Run from `model/` after `uv sync --locked`:
+在 `model/` 目录下执行 `uv sync --locked` 后运行：
 
 ```python
 import json
@@ -1256,9 +1238,9 @@ companion = {
 strata = json.loads((fixture / "strata.json").read_text(encoding="utf-8"))
 ```
 
-## Regenerating and checking
+## 重新生成与检查
 
-From the repository root:
+在仓库根目录执行：
 
 ```text
 cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --write
