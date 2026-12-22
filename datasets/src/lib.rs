@@ -40,6 +40,7 @@ pub use package::{
 pub use reader::{
     DecodedAnnotations, decode_annotations_json, decode_companion_metadata_json,
     decode_content_manifest_json, decode_exchange_json, decode_package_manifest,
+    decode_split_proof_json,
 };
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{

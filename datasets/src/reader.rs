@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use crate::json::{JsonValue, parse_json_bytes};
 use crate::{
     CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
-    DatasetScope, DatasetSplitExchange, ExampleStratum, GenerationProvenance, HardNegativeClass,
-    Label, PackageAnnotationRecord, PackageCompanionRecord, PackageFileReference, PackageKind,
-    PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
+    DatasetScope, DatasetSplitExchange, ExampleStratum, ForcedConstraints, GenerationProvenance,
+    HardNegativeClass, HeldOutUnitKind, Label, LeakageUnit, LeakageUnitKind,
+    PackageAnnotationRecord, PackageCompanionRecord, PackageFileReference, PackageKind,
+    PackageManifest, PackageSubmission, Side, Split, SplitExample, SplitProof, SupportingSpan,
     annotations_to_json_string, companion_metadata_to_json_string, validate_conflict_resolutions,
 };
 
@@ -383,4 +384,155 @@ pub fn decode_companion_metadata_json(
         ));
     }
     Ok(companion)
+}
+
+fn decode_split_u64_map(value: &JsonValue) -> Result<BTreeMap<Split, u64>, DatasetError> {
+    let object = as_object(value)?;
+    let mut map = BTreeMap::new();
+    for (key, value) in object {
+        let split = match key.as_str() {
+            "train" => Split::Train,
+            "calibration" => Split::Calibration,
+            "test" => Split::Test,
+            _ => return Err(malformed()),
+        };
+        let JsonValue::Number(number) = value else {
+            return Err(malformed());
+        };
+        map.insert(split, number.parse().map_err(|_| malformed())?);
+    }
+    Ok(map)
+}
+
+fn decode_split_i64_map(value: &JsonValue) -> Result<BTreeMap<Split, i64>, DatasetError> {
+    let object = as_object(value)?;
+    let mut map = BTreeMap::new();
+    for (key, value) in object {
+        let split = match key.as_str() {
+            "train" => Split::Train,
+            "calibration" => Split::Calibration,
+            "test" => Split::Test,
+            _ => return Err(malformed()),
+        };
+        let JsonValue::Number(number) = value else {
+            return Err(malformed());
+        };
+        map.insert(split, number.parse().map_err(|_| malformed())?);
+    }
+    Ok(map)
+}
+
+fn decode_unit_kind(value: &str) -> Result<LeakageUnitKind, DatasetError> {
+    match value {
+        "Author" => Ok(LeakageUnitKind::Author),
+        "CopyingCluster" => Ok(LeakageUnitKind::CopyingCluster),
+        "NearDuplicateCluster" => Ok(LeakageUnitKind::NearDuplicateCluster),
+        "SharedSourceTemplate" => Ok(LeakageUnitKind::SharedSourceTemplate),
+        _ => Err(malformed()),
+    }
+}
+
+/// Decode `split_proof.json` and require canonical serialization.
+pub fn decode_split_proof_json(raw: &[u8]) -> Result<SplitProof, DatasetError> {
+    let value = parse_json_bytes(raw)?;
+    let object = as_object(&value)?;
+    let mut unit_assignments: BTreeMap<Split, Vec<LeakageUnit>> = BTreeMap::new();
+    for (key, value) in as_object(field(object, "unit_assignments")?)? {
+        let split = match key.as_str() {
+            "train" => Split::Train,
+            "calibration" => Split::Calibration,
+            "test" => Split::Test,
+            _ => return Err(malformed()),
+        };
+        let JsonValue::Array(items) = value else {
+            return Err(malformed());
+        };
+        let mut units = Vec::new();
+        for item in items {
+            let unit = as_object(item)?;
+            units.push(LeakageUnit {
+                kind: decode_unit_kind(&string_field(unit, "kind")?)?,
+                id: string_field(unit, "id")?,
+            });
+        }
+        unit_assignments.insert(split, units);
+    }
+    let forced = as_object(field(object, "forced_constraints")?)?;
+    let forced_constraints = ForcedConstraints {
+        synthetic_components_to_train: u64_field(forced, "synthetic_components_to_train")?,
+        held_out_components_to_test: u64_field(forced, "held_out_components_to_test")?,
+    };
+    let mut hard_negative_class_counts = BTreeMap::new();
+    for class in HardNegativeClass::ALL {
+        let counts = field(object, "hard_negative_class_counts")?;
+        let class_value = field(as_object(counts)?, class.as_str())?;
+        hard_negative_class_counts.insert(class, decode_split_u64_map(class_value)?);
+    }
+    let package_kind = match string_field(object, "package_kind")?.as_str() {
+        "full" => PackageKind::Full,
+        "development_subset" => PackageKind::DevelopmentSubset,
+        _ => return Err(malformed()),
+    };
+    let optional_hash = |name: &str| -> Result<Option<String>, DatasetError> {
+        optional_string_field(object, name)
+    };
+    let held_out_unit_kind = match field(object, "held_out_unit_kind")? {
+        JsonValue::Null => None,
+        JsonValue::String(value) => Some(match value.as_str() {
+            "Time" => HeldOutUnitKind::Time,
+            "Offering" => HeldOutUnitKind::Offering,
+            _ => return Err(malformed()),
+        }),
+        _ => return Err(malformed()),
+    };
+    let proof = SplitProof {
+        policy_version: string_field(object, "policy_version")?,
+        seed: string_field(object, "seed")?,
+        ontology_version: string_field(object, "ontology_version")?,
+        near_duplicate_version: string_field(object, "near_duplicate_version")?,
+        counts_by_split: decode_split_u64_map(field(object, "counts_by_split")?)?,
+        unit_assignments,
+        target_group_counts: decode_split_u64_map(field(object, "target_group_counts")?)?,
+        actual_group_counts: decode_split_u64_map(field(object, "actual_group_counts")?)?,
+        target_example_counts: decode_split_u64_map(field(object, "target_example_counts")?)?,
+        group_count_deviations: decode_split_i64_map(field(object, "group_count_deviations")?)?,
+        forced_constraints,
+        hard_negative_class_counts,
+        calibration_fit_component_ids: string_array(field(
+            object,
+            "calibration_fit_component_ids",
+        )?)?,
+        calibration_check_component_ids: string_array(field(
+            object,
+            "calibration_check_component_ids",
+        )?)?,
+        calibration_fit_group_count: u64_field(object, "calibration_fit_group_count")?,
+        calibration_check_group_count: u64_field(object, "calibration_check_group_count")?,
+        calibration_fit_example_count: u64_field(object, "calibration_fit_example_count")?,
+        calibration_check_example_count: u64_field(object, "calibration_check_example_count")?,
+        blocked_or_unsupported_strata: string_array(field(
+            object,
+            "blocked_or_unsupported_strata",
+        )?)?,
+        zero_crossing_verified: bool_field(object, "zero_crossing_verified")?,
+        near_duplicate_edges_crossing_splits: u64_field(
+            object,
+            "near_duplicate_edges_crossing_splits",
+        )?,
+        synthetic_train_only_verified: bool_field(object, "synthetic_train_only_verified")?,
+        held_out_unit_kind,
+        exchange_sha256: string_field(object, "exchange_sha256")?,
+        metadata_sha256: string_field(object, "metadata_sha256")?,
+        adjudication_sha256: string_field(object, "adjudication_sha256")?,
+        content_manifest_sha256: string_field(object, "content_manifest_sha256")?,
+        immutable_version: string_field(object, "immutable_version")?,
+        package_kind,
+        source_package_sha256: optional_hash("source_package_sha256")?,
+        source_split_proof_sha256: optional_hash("source_split_proof_sha256")?,
+    };
+    proof.validate()?;
+    if proof.to_json_string().as_bytes() != raw {
+        return Err(DatasetError::InvalidInput("non_canonical_split_proof_json"));
+    }
+    Ok(proof)
 }
