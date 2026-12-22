@@ -42,7 +42,6 @@ fn valid_manifest() -> PackageManifest {
         schema_version: "1".to_owned(),
         ontology_version: "homework-ontology/1".to_owned(),
         authorization: authorization(),
-        approved_retention_expiry: "2027-01-01".to_owned(),
         submissions: vec![PackageSubmission {
             submission_id: "submission-1".to_owned(),
             author_key: Some("author-key-1".to_owned()),
@@ -71,14 +70,7 @@ fn valid_manifest_and_contents_pass_standalone_validation() {
 }
 
 #[test]
-fn manifest_requires_retention_expiry_and_authorization_scope() {
-    let mut no_retention = valid_manifest();
-    no_retention.approved_retention_expiry.clear();
-    assert_eq!(
-        no_retention.validate().unwrap_err(),
-        DatasetError::InvalidInput("missing_approved_retention_expiry")
-    );
-
+fn manifest_requires_shared_schema_version() {
     let mut wrong_schema = valid_manifest();
     wrong_schema.schema_version = "datasets-package/1".to_owned();
     assert_eq!(
@@ -403,32 +395,6 @@ fn annotations_companion_gold_spans_and_calibration_partition_validate() {
 }
 
 #[test]
-fn retention_expiry_is_validated_and_compared_without_reading_a_clock() {
-    let manifest = valid_manifest();
-    assert_eq!(manifest.retention_expired_on("2026-12-31"), Ok(false));
-    assert_eq!(manifest.validate_retention_on("2026-12-31"), Ok(()));
-    assert_eq!(manifest.retention_expired_on("2027-01-01"), Ok(true));
-    assert_eq!(
-        manifest.validate_retention_on("2027-01-01").unwrap_err(),
-        DatasetError::InvalidInput("retention_expired")
-    );
-    assert_eq!(manifest.retention_expired_on("2027-01-02"), Ok(true));
-    assert_eq!(
-        manifest.retention_expired_on("not-a-date").unwrap_err(),
-        DatasetError::InvalidInput("invalid_as_of_date")
-    );
-
-    let mut invalid = valid_manifest();
-    invalid.approved_retention_expiry = "2027-02-30".to_owned();
-    assert_eq!(
-        invalid.validate().unwrap_err(),
-        DatasetError::InvalidInput("invalid_retention_expiry")
-    );
-    invalid.approved_retention_expiry = "2028-02-29".to_owned();
-    assert!(invalid.validate().is_ok());
-}
-
-#[test]
 fn manifest_json_matches_shared_pilot_package_shape() {
     let manifest = valid_manifest();
     let json = manifest.to_json_string();
@@ -436,7 +402,6 @@ fn manifest_json_matches_shared_pilot_package_shape() {
     assert!(json.contains("\"package_id\":\"package-fixture-1\""));
     assert!(json.contains("\"cohort_ids\":[\"cohort-a\"]"));
     assert!(json.contains("\"cross_cohort_authorized\":false"));
-    assert!(json.contains("\"approved_retention_expiry\":\"2027-01-01\""));
     assert!(json.contains("\"submission_id\":\"submission-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"author_key\":\"author-key-1\",\"files\":[{"));
     assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
     assert_eq!(manifest.to_json_bytes(), json.as_bytes());

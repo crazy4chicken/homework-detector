@@ -531,7 +531,7 @@ const SHA_HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e7304336
 const SHA_ALPHA: &str = "7665e7b94c02d23ed7338c3ae2c44ebf04e43370e61de907b34f36fb6a42b13b";
 
 fn resolver_fixture() -> InMemoryAuthorizedContentResolver {
-    let mut resolver = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
+    InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "res-example-1".to_owned(),
         left_cohort_id: "cohort-a".to_owned(),
         right_cohort_id: "cohort-a".to_owned(),
@@ -552,11 +552,7 @@ fn resolver_fixture() -> InMemoryAuthorizedContentResolver {
             },
         ],
     }])
-    .expect("valid resolver fixture");
-    resolver
-        .set_retention_context("2027-01-01", "2026-12-21")
-        .expect("valid fixture retention context");
-    resolver
+    .expect("valid resolver fixture")
 }
 
 fn full_request(side: Side, file_id: &str, expected_hash: &str) -> ContentRequest {
@@ -642,10 +638,6 @@ fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authori
         }],
     }])
     .expect("valid cross-cohort fixture");
-    resolver
-        .set_retention_context("2027-01-01", "2026-12-21")
-        .expect("valid fixture retention context");
-
     let mut auth = authorization();
     auth.cohort_ids = vec!["cohort-a".to_owned(), "cohort-b".to_owned()];
     let request = ContentRequest {
@@ -1444,9 +1436,6 @@ fn resolver_denies_non_utf8_content_and_honors_revocation() {
         }],
     }])
     .expect("structurally valid resolver fixture");
-    resolver
-        .set_retention_context("2027-01-01", "2026-12-21")
-        .expect("valid fixture retention context");
     let non_utf8_request = ContentRequest {
         example_id: "non-utf8-example".to_owned(),
         side: Side::Left,
@@ -1478,35 +1467,6 @@ fn resolver_denies_non_utf8_content_and_honors_revocation() {
     assert_eq!(last.decision, AccessDecision::Denied);
     assert_eq!(last.reason_code, "access_revoked");
     assert_eq!(valid.access_log().len(), 2);
-}
-
-#[test]
-fn resolver_fails_closed_without_or_after_retention_expiry() {
-    let mut resolver = InMemoryAuthorizedContentResolver::new(Vec::new()).expect("empty resolver");
-    let request = full_request(Side::Left, "left-file", SHA_ALPHA);
-    assert_eq!(
-        resolver.resolve(&authorization(), &request).unwrap_err(),
-        DatasetError::InvalidInput("retention_not_approved")
-    );
-    resolver
-        .set_retention_context("2027-01-01", "2027-01-01")
-        .expect("valid expiry date");
-    assert_eq!(
-        resolver.resolve(&authorization(), &request).unwrap_err(),
-        DatasetError::InvalidInput("retention_expired")
-    );
-    assert_eq!(
-        resolver
-            .set_retention_context("2027-02-30", "2026-12-21")
-            .unwrap_err(),
-        DatasetError::InvalidInput("invalid_retention_expiry")
-    );
-    assert_eq!(
-        resolver
-            .set_retention_context("2027-01-01", "not-a-date")
-            .unwrap_err(),
-        DatasetError::InvalidInput("invalid_as_of_date")
-    );
 }
 
 #[test]

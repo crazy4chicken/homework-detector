@@ -25,31 +25,6 @@ pub const MAX_TOTAL_DECODED_BYTES: u64 = 33_554_432;
 /// resolver (`model/src/homework_model/pilot_package.py`).
 pub const PACKAGE_SCHEMA_VERSION: &str = "1";
 
-pub(crate) fn parse_iso_date(value: &str) -> Option<(i32, u32, u32)> {
-    if !value.is_ascii() {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let year: i32 = value[0..4].parse().ok()?;
-    let month: u32 = value[5..7].parse().ok()?;
-    let day: u32 = value[8..10].parse().ok()?;
-    if !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => unreachable!(),
-    };
-    (day <= days_in_month).then_some((year, month, day))
-}
-
 fn require_lower_sha256(value: &str, reason: &'static str) -> Result<(), DatasetError> {
     if is_sha256_hex(value)
         && value
@@ -177,7 +152,6 @@ pub struct PackageManifest {
     pub schema_version: String,
     pub ontology_version: String,
     pub authorization: IngestionAuthorization,
-    pub approved_retention_expiry: String,
     pub submissions: Vec<PackageSubmission>,
 }
 
@@ -192,13 +166,6 @@ impl PackageManifest {
             return Err(DatasetError::InvalidInput("invalid_package_schema_version"));
         }
         require_present(&self.ontology_version, "missing_ontology_version")?;
-        require_present(
-            &self.approved_retention_expiry,
-            "missing_approved_retention_expiry",
-        )?;
-        if parse_iso_date(&self.approved_retention_expiry).is_none() {
-            return Err(DatasetError::InvalidInput("invalid_retention_expiry"));
-        }
         validate_authorization(&self.authorization)?;
 
         if self.submissions.is_empty() {
@@ -266,27 +233,6 @@ impl PackageManifest {
             total_decoded_bytes,
             oversized_file_ids,
         })
-    }
-
-    /// Return whether the approved retention has expired as of `as_of_date`
-    /// (an ISO `YYYY-MM-DD` date). The bundle is expired on the expiry date
-    /// itself. This is a pure comparison: no clock is read.
-    pub fn retention_expired_on(&self, as_of_date: &str) -> Result<bool, DatasetError> {
-        let expiry = parse_iso_date(&self.approved_retention_expiry)
-            .ok_or(DatasetError::InvalidInput("invalid_retention_expiry"))?;
-        let today =
-            parse_iso_date(as_of_date).ok_or(DatasetError::InvalidInput("invalid_as_of_date"))?;
-        Ok(today >= expiry)
-    }
-
-    /// Fail closed when the retention approval is missing, malformed, or
-    /// expired on the supplied date.
-    pub fn validate_retention_on(&self, as_of_date: &str) -> Result<(), DatasetError> {
-        self.validate()?;
-        if self.retention_expired_on(as_of_date)? {
-            return Err(DatasetError::InvalidInput("retention_expired"));
-        }
-        Ok(())
     }
 
     /// Validate an exact set of on-disk file bytes against the manifest.
@@ -499,7 +445,7 @@ impl PackageManifest {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"authorization\":{{\"authorization_id\":{},\"policy_version\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{},\"authorized_by\":{},\"authorized_on\":{}}},\"approved_retention_expiry\":{},\"submissions\":[{}]}}",
+            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"authorization\":{{\"authorization_id\":{},\"policy_version\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{},\"authorized_by\":{},\"authorized_on\":{}}},\"submissions\":[{}]}}",
             json_quote(&self.schema_version),
             json_quote(&self.package_id),
             json_quote(&self.package_version),
@@ -515,7 +461,6 @@ impl PackageManifest {
             },
             json_quote(&authorization.authorized_by),
             json_quote(&authorization.authorized_on),
-            json_quote(&self.approved_retention_expiry),
             submissions
         )
     }
