@@ -6,6 +6,7 @@
 
 - **共享编码器**：正式部署使用离线的共享预训练神经编码器处理文本、代码和混合内容，`Qwen3-Embedding-0.6B` 是首选基线候选，仅经受控对比替换；基座权重、tokenizer、预处理、池化和部署时使用的适配器均以标识与内容哈希固定。同一产物同向编码配对两侧；不部署适配器时仍是合规的版本化预训练编码器。
 - **训练与选型**：LoRA 微调是训练期必经对照臂，与相同基座权重、`train` 数据与排除项、评估协议和 scorer 配方绑定的冻结基座对照比较。选型只使用锁定 `train` 划分上按 `component_id` 互不交叉的内部验证：先取验证 AP 最高者；AP 相同则取预注册匹配协议下冻结记录中的中位端到端推理延迟（`ms/pair`）更低者；仍相同按稳定候选 ID 决定。calibration 和 test 不参与拟合、调参或选型；缺失或不匹配的推理成本记录不能用于打破 AP 平局。
+- **本地选型协议组件**：`SelectionProtocol`、`build_inner_validation_partition`、`measure_inference_cost`/`save_inference_cost_measurement`/`load_inference_cost_measurement` 与 `select_deployment_candidate` 提供可复现的预注册规则、按 `component_id` 分组的内部训练/验证划分、成本测量记录和确定性选型决策。这些接口只在合成数据测试和结构校验中验证；当前没有在真实数据上执行训练、拟合、LoRA 或正式选型。
 - **校准与评估**：选定模型后，scorer 仅在 `train` 上拟合，Platt 校准仅在 calibration `fit` 上拟合，质量检查与目标精确率阈值仅在互不交叉的 calibration `check` 上完成；评估器只读取冻结模型与显式阈值，不重新拟合、不调阈值。独立 test 评估由评估方在冻结后执行。raw score、校准概率与风险带保持区分，缺失信号不静默补零或判为低风险。
 - **本地命令边界**：下面的离线命令用于合成单元夹具结构验证，或读取只读 `development_subset` 包训练线性 scorer 与 Platt 校准；合成夹具命令与 `train-development-package` 使用固定哈希编码器产物，不训练 LoRA，也不替代使用共享预训练神经编码器的正式训练与选型。
 
@@ -79,6 +80,7 @@ uv run --locked python -m homework_model freeze
   - `calibration.py`：`fit`/`check` 分区的 Platt 校准、分层支持规则与 `Calibrator`
   - `evaluation.py`：`ModelEvaluator`、`EvaluationReport`、指标/切片/聚类 bootstrap/证据/排除与消融注册表
   - `selection.py`：`train` 划分上的确定性候选编码器/基线结构对比
+  - `formal_selection.py`：预注册的 `train` 内部组件互斥验证划分、冻结推理成本记录及按验证 AP/冻结成本/稳定 ID 的确定性选型决策（仅合成结构测试）
   - `pilot_package.py`、`development_package.py`：只读包解析器（完整包 `schema_version: "3"` 与 `development_subset` `schema_version: "2"`）与 `development_subset` 训练/校准入口
   - `smoke.py`、`handoff.py`：结构编码 smoke 与冻结产物清单校验
   - `debug.py`、`__main__.py`：离线命令入口与合成产物重建；`load_frozen_bundle` 对清单、路径、产物 ID 与哈希错误统一报类型化 `ArtifactError`
@@ -99,3 +101,6 @@ uv run --locked python -m homework_model freeze
 - `LinearScorer.score(features)`：按排序后的特征名做补偿求和，返回原始浮点分数，不返回概率或校准声明；未知、缺失、非有限或重复声明特征报类型化错误。`LinearTrainer.train(examples, not_evaluated=...)` 只接受 `train` 划分，排除 `uncertain`、显式 `not_evaluated` 及缺少必需信号的训练行，并在 `exclusions`/`excluded_example_ids` 记录类型化排除计数与 ID；`fit_calibrator` 只接受 `calibration` 划分与互不交叉的 `fit`/`check` 分区，被排除行无需分数也不进入分母；评估器接收显式冻结阈值与 provenance，不重新拟合、不调阈值。
 - `ModelEvaluator` 的自动评分路径（给定 `scorer` 与 `feature_provider`，且缺少显式冻结原始分数）只接受完整声明 v1 契约且 `LinearScorer.is_v1_compatible` 为真的 scorer；旧版未声明契约的 parity scorer 即使可加载也不得用于自动评分，报 `EvaluationError`（code `scorer_not_v1_compatible`），且不会调用 feature provider 或 scorer。仅显式提供 `EvaluationContext.raw_scores` 的冻结分数评估仍可加载旧 scorer 作为 provenance，不重新评分。对可自动评分但必需信号缺失的行（空归一化内容、缺失或非有限特征等），不发出原始分数，也不进入指标分母，按 `EvaluationReport.not_evaluated_reasons` 记录逐例原因（非 anomaly 必需特征缺失或非有限、或特征完全缺席时为 `required_signal_unavailable`；显式声明者记为 `declared_not_evaluated`），并在 `coverage.scoring_coverage.not_evaluated_by_reason` 给出原因计数；未知特征、布尔或非数值、以及 anomaly/missingness 字段缺失或非有限等畸形输入仍抛类型化 `FeatureError`，不伪装成缺失。完整五特征但 anomaly 不可用的记录以 anomaly `0`、`missingness_flag=1` 交给 v1 scorer 正常评分。类型化错误带稳定 `code` 与 `category`（`validation`/`artifact`/`feature`/`split_leakage`/`training`/`calibration`/`evaluation`/`package`/`model_error`），错误信息不包含凭据、令牌、堆栈或内部诊断。
 - 独立入口与嵌入式调用面共享同一组公开 Python 函数；嵌入式调用以内存中的类型化批次传递数据，不假定 HTTP、子进程、RPC、文件、管道或 JSONL 交换边界。Python 与嵌入式一致性的容差为 `atol 1e-6`、`rtol 1e-5`，ID、状态、排名、类型化错误码与类别必须完全一致。
+- `build_inner_validation_partition(examples, companion_metadata, *, protocol=None)` 仅接受 `train` 行；任何 `calibration`/`test` 行在读取元数据前报 `SplitLeakageError`（`split_lock_violation`）。它以同伴 `component_id` 为单位，按预注册组件哈希排序与比例确定性划分 inner-train/inner-validation，同一组件不跨越分区；排除 `uncertain`、把 `synthetic` 仅保留为 inner-train 开发补充，并在验证侧剔除 synthetic 行。返回记录携带 `protocol_sha256` 与 `partition_sha256`。
+- `measure_inference_cost(...)` 针对给定冻结工作负载回调按预注册协议执行 3 次不计时完整 warm-up 与 7 次完整计时重复（`perf_counter_ns`），记录每次原始纳秒和 `ms/pair`、六位小数中位数与离散摘要；`save_inference_cost_measurement`/`load_inference_cost_measurement` 以规范化 JSON 字节和规范化主体 SHA-256 固定记录并校验摘要，默认拒绝覆盖已有冻结记录。该测量只用于选型平局裁决，不属于编码器/评分器/评估器打分路径。
+- `select_deployment_candidate(candidates, *, expected_workload_digest, eligible_pair_count, expected_environment, cost_measurements=..., protocol=None)` 只读取已记录验证 AP 与冻结成本记录，不读取时钟；验证 AP 唯一最高者直接胜出。AP 平局时每个平局臂必须恰有一个有效、冻结且与协议、候选身份（含可选适配器哈希）、工作负载摘要/对数及预期环境完全匹配的记录，缺少、不完整、未冻结或不匹配时返回 `selection_status="average_precision_tie_unresolved"` 且 `selected_candidate=None`，不使用任何代理指标。只有所有平局记录有效且最低记录中位数相等时才按稳定候选 ID 升序裁决；状态、证据摘要与缺失/不匹配问题列表均记录在返回决策中。
