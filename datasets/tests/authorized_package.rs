@@ -751,6 +751,10 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
             .iter()
             .all(|row| row.split != Split::Test)
     );
+    let compat_root = std::path::Path::new("target/trimmed-resolver-package");
+    let _ = fs::remove_dir_all(compat_root);
+    write_package_files(compat_root, &files)
+        .expect("trimmed-resolver compatibility fixture should write");
     let mut tampered = files.clone();
     tampered.get_mut("content/sample.txt").unwrap().push(b'x');
     assert_eq!(

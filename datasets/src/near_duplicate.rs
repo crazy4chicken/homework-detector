@@ -136,6 +136,12 @@ fn stripped_normal_form(input: &str) -> String {
         .collect()
 }
 
+/// Normalize, full-casefold, and strip Unicode whitespace to the scalar
+/// sequence used by near-duplicate comparison.
+pub fn normalized_stripped_sequence(input: &str) -> String {
+    stripped_normal_form(input)
+}
+
 fn shingles(sequence: &str) -> BTreeSet<[u32; SHINGLE_WIDTH]> {
     let characters: Vec<u32> = sequence.chars().map(|character| character as u32).collect();
     let mut set = BTreeSet::new();

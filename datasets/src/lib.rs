@@ -30,7 +30,9 @@ pub use bundle::{
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, GenerationProvenance};
 pub use ingestor::DefaultDatasetIngestor;
-pub use near_duplicate::{NearDuplicateEdge, NearDuplicateResult, detect_near_duplicates};
+pub use near_duplicate::{
+    NearDuplicateEdge, NearDuplicateResult, detect_near_duplicates, normalized_stripped_sequence,
+};
 pub use package::{
     ConflictResolutionRecord, MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES,
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
