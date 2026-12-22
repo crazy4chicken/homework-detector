@@ -117,9 +117,6 @@ pub struct SplitProof {
     pub metadata_sha256: String,
     pub adjudication_sha256: String,
     pub content_manifest_sha256: String,
-    pub lock_id: String,
-    pub locked_by: String,
-    pub locked_on: String,
     pub immutable_version: String,
 }
 
@@ -131,9 +128,6 @@ impl SplitProof {
         require_present(&self.policy_version, "missing_policy_version")?;
         require_present(&self.seed, "missing_seed")?;
         require_present(&self.ontology_version, "missing_ontology_version")?;
-        require_present(&self.lock_id, "missing_lock_id")?;
-        require_present(&self.locked_by, "missing_locked_by")?;
-        require_present(&self.locked_on, "missing_locked_on")?;
         require_present(&self.immutable_version, "missing_immutable_version")?;
 
         if !is_sha256_hex(&self.exchange_sha256) {
@@ -504,8 +498,7 @@ impl EvaluationBundle {
     /// Compute SHA-256 over the entire canonical bundle
     /// (`homework-datasets/canonical-json/v1`), including authorization,
     /// ontology/policy/seed, exchange, metadata, adjudications, strata, split
-    /// proof, and content manifest. This is the value a `LockedCustodyRecord`
-    /// records as `bundle_sha256`.
+    /// proof, and content manifest.
     pub fn compute_bundle_sha256(&self) -> String {
         crate::canonical::bundle_sha256(self)
     }
@@ -517,8 +510,7 @@ impl EvaluationBundle {
     /// The bundle is consumed so a failed sealing attempt cannot leave a
     /// half-sealed value behind. All other split-proof fields must already be
     /// correct. When content changes, the caller must assign a new
-    /// `bundle_version` (and matching proof version); a custody record issued
-    /// for the previous sealed bytes will no longer verify.
+    /// `bundle_version` (and matching proof version).
     pub fn seal(mut self) -> Result<Self, DatasetError> {
         let digests = self.compute_artifact_digests();
         self.split_proof.exchange_sha256 = digests.exchange_sha256;
@@ -527,91 +519,5 @@ impl EvaluationBundle {
         self.split_proof.content_manifest_sha256 = digests.content_manifest_sha256;
         self.verify_split_proof_hashes()?;
         Ok(self)
-    }
-}
-
-/// B-controlled locked-test custody record. The record binds a sealed bundle to
-/// its lock identity, policy versions, and access-log reference.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LockedCustodyRecord {
-    pub lock_id: String,
-    pub bundle_id: String,
-    pub bundle_version: String,
-    pub bundle_sha256: String,
-    pub locked_on: String,
-    pub locked_by: String,
-    pub access_policy_version: String,
-    pub retention_policy_version: String,
-    pub access_log_reference: String,
-}
-
-impl LockedCustodyRecord {
-    /// Build a custody record bound to an already sealed bundle, filling the
-    /// bundle identity, version, and canonical bundle digest automatically.
-    /// The lock identity, locker, date, policy versions, and access-log
-    /// reference must match the sealed proof where applicable.
-    pub fn for_bundle(
-        bundle: &EvaluationBundle,
-        lock_id: &str,
-        locked_by: &str,
-        locked_on: &str,
-        access_policy_version: &str,
-        retention_policy_version: &str,
-        access_log_reference: &str,
-    ) -> Result<Self, DatasetError> {
-        bundle.verify_split_proof_hashes()?;
-        let record = Self {
-            lock_id: lock_id.to_owned(),
-            bundle_id: bundle.bundle_id.clone(),
-            bundle_version: bundle.bundle_version.clone(),
-            bundle_sha256: bundle.compute_bundle_sha256(),
-            locked_on: locked_on.to_owned(),
-            locked_by: locked_by.to_owned(),
-            access_policy_version: access_policy_version.to_owned(),
-            retention_policy_version: retention_policy_version.to_owned(),
-            access_log_reference: access_log_reference.to_owned(),
-        };
-        record.validate_for_bundle(bundle)?;
-        Ok(record)
-    }
-
-    pub fn validate(&self) -> Result<(), DatasetError> {
-        require_present(&self.lock_id, "missing_lock_id")?;
-        require_present(&self.bundle_id, "missing_bundle_id")?;
-        require_present(&self.bundle_version, "missing_bundle_version")?;
-        if !is_sha256_hex(&self.bundle_sha256) {
-            return Err(DatasetError::InvalidInput("invalid_bundle_sha256"));
-        }
-        require_present(&self.locked_on, "missing_locked_on")?;
-        require_present(&self.locked_by, "missing_locked_by")?;
-        require_present(&self.access_policy_version, "missing_access_policy_version")?;
-        require_present(
-            &self.retention_policy_version,
-            "missing_retention_policy_version",
-        )?;
-        require_present(&self.access_log_reference, "missing_access_log_reference")?;
-        Ok(())
-    }
-
-    /// Validate the custody record and its binding to the bundle and split
-    /// proof, including recomputing the canonical bundle SHA-256 and checking
-    /// the proof's four artifact digests.
-    pub fn validate_for_bundle(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
-        bundle.verify_split_proof_hashes()?;
-        self.validate()?;
-        if self.bundle_id != bundle.bundle_id || self.bundle_version != bundle.bundle_version {
-            return Err(DatasetError::InvalidInput("custody_bundle_mismatch"));
-        }
-        let proof = &bundle.split_proof;
-        if self.lock_id != proof.lock_id
-            || self.locked_by != proof.locked_by
-            || self.locked_on != proof.locked_on
-        {
-            return Err(DatasetError::InvalidInput("custody_lock_mismatch"));
-        }
-        if self.bundle_sha256 != bundle.compute_bundle_sha256() {
-            return Err(DatasetError::InvalidInput("bundle_sha256_mismatch"));
-        }
-        Ok(())
     }
 }

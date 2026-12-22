@@ -22,7 +22,7 @@ mod validation;
 
 pub use bundle::{
     ContentManifest, ContentManifestEntry, EvaluationBundle, ExampleStratum, HeldOutUnitKind,
-    LockedCustodyRecord, SplitProof,
+    SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, GenerationProvenance};

@@ -401,12 +401,6 @@ fn split_proof_json(proof: &SplitProof) -> String {
     push_json_string(&mut output, &proof.adjudication_sha256);
     output.push_str(",\"content_manifest_sha256\":");
     push_json_string(&mut output, &proof.content_manifest_sha256);
-    output.push_str(",\"lock_id\":");
-    push_json_string(&mut output, &proof.lock_id);
-    output.push_str(",\"locked_by\":");
-    push_json_string(&mut output, &proof.locked_by);
-    output.push_str(",\"locked_on\":");
-    push_json_string(&mut output, &proof.locked_on);
     output.push_str(",\"immutable_version\":");
     push_json_string(&mut output, &proof.immutable_version);
     output.push('}');

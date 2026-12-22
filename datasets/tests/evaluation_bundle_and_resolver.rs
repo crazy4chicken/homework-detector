@@ -7,8 +7,8 @@ use homework_datasets::{
     EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus,
     ExampleMetadata, ExampleStratum, ForcedConstraints, GenerationProvenance, HardNegativeClass,
     HeldOutUnitKind, InMemoryAuthorizedContentResolver, IngestionAuthorization, Label, LeakageUnit,
-    LeakageUnitKind, LockedCustodyRecord, ReportValue, ResolvedContent, Side, Split, SplitExample,
-    SplitProof, StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
+    LeakageUnitKind, ReportValue, ResolvedContent, Side, Split, SplitExample, SplitProof,
+    StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -217,9 +217,6 @@ fn valid_bundle() -> EvaluationBundle {
             metadata_sha256: hex_hash(202),
             adjudication_sha256: hex_hash(203),
             content_manifest_sha256: hex_hash(204),
-            lock_id: "bundle-lock-1".to_owned(),
-            locked_by: "custodian-b".to_owned(),
-            locked_on: "2026-12-21".to_owned(),
             immutable_version: "bundle-fixture-1/1.0.0".to_owned(),
         },
         content_manifest: ContentManifest { entries },
@@ -232,26 +229,12 @@ fn valid_bundle() -> EvaluationBundle {
     bundle
 }
 
-fn valid_custody(bundle: &EvaluationBundle) -> LockedCustodyRecord {
-    LockedCustodyRecord {
-        lock_id: bundle.split_proof.lock_id.clone(),
-        bundle_id: bundle.bundle_id.clone(),
-        bundle_version: bundle.bundle_version.clone(),
-        bundle_sha256: bundle.compute_bundle_sha256(),
-        locked_on: bundle.split_proof.locked_on.clone(),
-        locked_by: bundle.split_proof.locked_by.clone(),
-        access_policy_version: "access-policy/1".to_owned(),
-        retention_policy_version: "retention-policy/1".to_owned(),
-        access_log_reference: "access-log://bundle-lock-1".to_owned(),
-    }
-}
-
 fn assert_invalid(bundle: &EvaluationBundle, expected: DatasetError) {
     assert_eq!(bundle.validate(), Err(expected));
 }
 
 #[test]
-fn valid_bundle_and_custody_pass_relational_validation() {
+fn valid_bundle_passes_relational_validation() {
     let bundle = valid_bundle();
     assert_eq!(bundle.validate(), Ok(()));
     assert_eq!(bundle.split_proof.validate(), Ok(()));
@@ -259,10 +242,6 @@ fn valid_bundle_and_custody_pass_relational_validation() {
     let bundle_hash = bundle.compute_bundle_sha256();
     assert_eq!(bundle_hash.len(), 64);
     assert!(bundle_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let custody = valid_custody(&bundle);
-    assert_eq!(custody.bundle_sha256, bundle_hash);
-    assert_eq!(custody.validate(), Ok(()));
-    assert_eq!(custody.validate_for_bundle(&bundle), Ok(()));
 }
 
 #[test]
@@ -544,40 +523,6 @@ fn split_proof_requires_zero_crossing_hashes_counts_and_version_agreement() {
         .expect("fixture test units")
         .push(unit);
     assert_invalid(&duplicate_unit, DatasetError::SplitLeakage);
-}
-
-#[test]
-fn custody_record_validates_and_binds_to_bundle_identity_and_lock() {
-    let bundle = valid_bundle();
-    let valid = valid_custody(&bundle);
-
-    let mut bad_hash = valid.clone();
-    bad_hash.bundle_sha256 = "not-a-digest".to_owned();
-    assert_eq!(
-        bad_hash.validate(),
-        Err(DatasetError::InvalidInput("invalid_bundle_sha256"))
-    );
-
-    let mut missing_policy = valid.clone();
-    missing_policy.access_policy_version.clear();
-    assert_eq!(
-        missing_policy.validate(),
-        Err(DatasetError::InvalidInput("missing_access_policy_version"))
-    );
-
-    let mut wrong_bundle = valid.clone();
-    wrong_bundle.bundle_id = "another-bundle".to_owned();
-    assert_eq!(
-        wrong_bundle.validate_for_bundle(&bundle),
-        Err(DatasetError::InvalidInput("custody_bundle_mismatch"))
-    );
-
-    let mut wrong_lock = valid;
-    wrong_lock.lock_id = "another-lock".to_owned();
-    assert_eq!(
-        wrong_lock.validate_for_bundle(&bundle),
-        Err(DatasetError::InvalidInput("custody_lock_mismatch"))
-    );
 }
 
 // Resolver tests use real SHA-256 vectors for their immutable bytes.
@@ -1269,10 +1214,8 @@ fn canonical_digests_are_order_independent_and_cover_every_ledger() {
 }
 
 #[test]
-fn custody_bundle_hash_detects_changes_outside_split_proof_digests() {
+fn bundle_hash_detects_changes_outside_split_proof_digests() {
     let bundle = valid_bundle();
-    let mut custody = valid_custody(&bundle);
-    assert_eq!(custody.validate_for_bundle(&bundle), Ok(()));
 
     let mut changed_strata = bundle.clone();
     changed_strata
@@ -1286,14 +1229,6 @@ fn custody_bundle_hash_detects_changes_outside_split_proof_digests() {
         changed_strata.compute_bundle_sha256(),
         bundle.compute_bundle_sha256()
     );
-    assert_eq!(
-        custody.validate_for_bundle(&changed_strata),
-        Err(DatasetError::InvalidInput("bundle_sha256_mismatch"))
-    );
-
-    custody.bundle_sha256 = changed_strata.compute_bundle_sha256();
-    assert_eq!(custody.validate_for_bundle(&changed_strata), Ok(()));
-
     let mut changed_immutable_version = bundle.clone();
     changed_immutable_version.split_proof.immutable_version = "bundle-fixture-1/1.0.1".to_owned();
     assert_eq!(changed_immutable_version.validate(), Ok(()));
@@ -1301,9 +1236,9 @@ fn custody_bundle_hash_detects_changes_outside_split_proof_digests() {
         changed_immutable_version.verify_split_proof_hashes(),
         Ok(())
     );
-    assert_eq!(
-        valid_custody(&bundle).validate_for_bundle(&changed_immutable_version),
-        Err(DatasetError::InvalidInput("bundle_sha256_mismatch"))
+    assert_ne!(
+        changed_immutable_version.compute_bundle_sha256(),
+        bundle.compute_bundle_sha256()
     );
 }
 
@@ -1435,67 +1370,11 @@ fn seal_handles_changed_content_but_still_rejects_invalid_bundle_fields() {
         old_digests.adjudication_sha256
     );
     assert_ne!(resealed.compute_bundle_sha256(), old_bundle_hash);
-    assert_eq!(
-        valid_custody(&original).validate_for_bundle(&resealed),
-        Err(DatasetError::InvalidInput("custody_bundle_mismatch"))
-    );
-
     let mut invalid = valid_bundle();
     invalid.split_proof.counts_by_split.insert(Split::Test, 9);
     assert_eq!(
         invalid.seal().unwrap_err(),
         DatasetError::InvalidInput("split_proof_count_mismatch")
-    );
-}
-
-#[test]
-fn custody_for_bundle_fills_identity_version_and_canonical_hash() {
-    let bundle = valid_bundle();
-    let built = LockedCustodyRecord::for_bundle(
-        &bundle,
-        "bundle-lock-1",
-        "custodian-b",
-        "2026-12-21",
-        "access-policy/1",
-        "retention-policy/1",
-        "access-log://bundle-lock-1",
-    )
-    .expect("valid bundle should bind a custody record");
-    assert_eq!(built, valid_custody(&bundle));
-    assert_eq!(built.bundle_sha256, bundle.compute_bundle_sha256());
-    assert_eq!(built.validate_for_bundle(&bundle), Ok(()));
-
-    assert_eq!(
-        LockedCustodyRecord::for_bundle(
-            &bundle,
-            "wrong-lock",
-            "custodian-b",
-            "2026-12-21",
-            "access-policy/1",
-            "retention-policy/1",
-            "access-log://wrong-lock",
-        ),
-        Err(DatasetError::InvalidInput("custody_lock_mismatch"))
-    );
-
-    let mut tampered = valid_bundle();
-    tampered
-        .adjudications
-        .get_mut("bundle-adj-1")
-        .unwrap()
-        .rationale
-        .push_str(" tampered");
-    assert_eq!(
-        LockedCustodyRecord::for_bundle(
-            &tampered,
-            "bundle-lock-1",
-            "custodian-b",
-            "2026-12-21",
-            "access-policy/1",
-            "retention-policy/1",
-            "access-log://bundle-lock-1",
-        ),
-        Err(DatasetError::InvalidInput("adjudication_sha256_mismatch"))
     );
 }
 
