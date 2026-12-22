@@ -142,10 +142,10 @@ def _build_evidence() -> dict[str, Any]:
                 raise AssertionError(f"fixture evidence phrase missing for {example_id} {side}")
             end = start + len(needle)
             gold_spans.append(
-                {"side": side, "start": start, "end": end, "content_hash": _content_hash(data)}
+                {"side": side, "start": start, "end": end, "content_hash": _content_hash(data), "file_id": submission_id}
             )
             predicted_spans.append(
-                {"side": side, "start": start, "end": end, "content_hash": _content_hash(data)}
+                {"side": side, "start": start, "end": end, "content_hash": _content_hash(data), "file_id": submission_id}
             )
         gold[example_id] = gold_spans
         predicted[example_id] = predicted_spans

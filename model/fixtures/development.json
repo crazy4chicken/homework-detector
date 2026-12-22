@@ -248,12 +248,14 @@
         {
           "content_hash": "b25ceec676d184f25d89475b4ffaba9aff3245410c3ea52e97433eb43286a485",
           "end": 27,
+          "file_id": "s33",
           "side": "left",
           "start": 0
         },
         {
           "content_hash": "cc6ee53b561243cfd0b2d54efec1c884861e3ad9d2d3ad5fca243c8652805126",
           "end": 27,
+          "file_id": "s34",
           "side": "right",
           "start": 0
         }
@@ -262,12 +264,14 @@
         {
           "content_hash": "8447a4b2b3e64f1a3fdecefe13fea40be789ff14b860acbcfee7736c1029bc02",
           "end": 42,
+          "file_id": "s35",
           "side": "left",
           "start": 16
         },
         {
           "content_hash": "6acb1e9fe1555cbe7882c7ac149a32dffc23b931ad1024ffa54dfc82de33b1a2",
           "end": 42,
+          "file_id": "s36",
           "side": "right",
           "start": 16
         }
@@ -278,12 +282,14 @@
         {
           "content_hash": "b25ceec676d184f25d89475b4ffaba9aff3245410c3ea52e97433eb43286a485",
           "end": 27,
+          "file_id": "s33",
           "side": "left",
           "start": 0
         },
         {
           "content_hash": "cc6ee53b561243cfd0b2d54efec1c884861e3ad9d2d3ad5fca243c8652805126",
           "end": 27,
+          "file_id": "s34",
           "side": "right",
           "start": 0
         }
@@ -292,12 +298,14 @@
         {
           "content_hash": "8447a4b2b3e64f1a3fdecefe13fea40be789ff14b860acbcfee7736c1029bc02",
           "end": 42,
+          "file_id": "s35",
           "side": "left",
           "start": 16
         },
         {
           "content_hash": "6acb1e9fe1555cbe7882c7ac149a32dffc23b931ad1024ffa54dfc82de33b1a2",
           "end": 42,
+          "file_id": "s36",
           "side": "right",
           "start": 16
         }

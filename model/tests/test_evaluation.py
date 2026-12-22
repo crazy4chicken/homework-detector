@@ -316,14 +316,14 @@ class EvidenceTests(unittest.TestCase):
             strata=STRATA,
             gold_spans=gold,
             predicted_spans=predicted,
-            content_resolver=self.resolver,
+            file_content_resolver=lambda reference: self.content[reference.file_id],
         )
 
     def test_evidence_span_precision_recall_iou_and_validity(self) -> None:
         left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
         right_hash = hashlib.sha256(self.content["r1"]).hexdigest()
-        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash), EvidenceSpan("right", 0, 10, right_hash))}
-        predicted = {"p1": (EvidenceSpan("left", 0, 10), EvidenceSpan("right", 0, 10))}
+        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"), EvidenceSpan("right", 0, 10, right_hash, "r1"))}
+        predicted = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"), EvidenceSpan("right", 0, 10, right_hash, "r1"))}
         report = ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
             self.examples, self.metadata
         )
@@ -339,8 +339,8 @@ class EvidenceTests(unittest.TestCase):
 
     def test_invalid_span_offset_fails_validity(self) -> None:
         left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
-        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash),)}
-        predicted = {"p1": (EvidenceSpan("left", 0, 999),)}
+        gold = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, 999, left_hash, "l1"),)}
         report = ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
             self.examples, self.metadata
         )
@@ -349,8 +349,9 @@ class EvidenceTests(unittest.TestCase):
 
     def test_hash_mismatch_from_resolver_raises_typed_error(self) -> None:
         wrong_hash = "0" * 64
-        gold = {"p1": (EvidenceSpan("left", 0, 10, wrong_hash),)}
-        predicted = {"p1": (EvidenceSpan("left", 0, 10),)}
+        left_hash = hashlib.sha256(self.content["l1"]).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, 10, wrong_hash, "l1"),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, 10, left_hash, "l1"),)}
         with self.assertRaises(EvaluationError) as context:
             ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
                 self.examples, self.metadata
@@ -361,8 +362,8 @@ class EvidenceTests(unittest.TestCase):
         data = b"\xff\xfe invalid utf8"
         self.content["l1"] = data
         span_hash = hashlib.sha256(data).hexdigest()
-        gold = {"p1": (EvidenceSpan("left", 0, len(data), span_hash),)}
-        predicted = {"p1": (EvidenceSpan("left", 0, len(data)),)}
+        gold = {"p1": (EvidenceSpan("left", 0, len(data), span_hash, "l1"),)}
+        predicted = {"p1": (EvidenceSpan("left", 0, len(data), span_hash, "l1"),)}
         with self.assertRaises(EvaluationError) as context:
             ModelEvaluator(context=self.make_context(predicted, gold), config=config()).evaluate(
                 self.examples, self.metadata
