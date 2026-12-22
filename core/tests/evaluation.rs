@@ -1,28 +1,37 @@
-//! Integration tests for the validated evaluation-bundle projection.
+//! Integration tests for the validated evaluation-bundle projection and real
+//! in-process evaluator.
 //!
 //! These tests use only the committed public synthetic development fixture
-//! (`datasets/fixtures/m1-synthetic-v2`), a real sealed `EvaluationBundle`, a
-//! real prepared Core run, and the real lexical-only pipeline. No model, scorer,
-//! or evaluator is mocked and no score is fabricated; these are structural
-//! development fixtures, not real acceptance data.
+//! (`datasets/fixtures/m1-synthetic-v2`), canonical package files produced by
+//! the real package writer and reader, the real Package-to-bundle projection,
+//! a real prepared Core run, and the real lexical-only pipeline. No model,
+//! scorer, or evaluator is mocked and no score is fabricated; these are
+//! structural development fixtures, not real acceptance data.
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::evaluation::{
-    CODE_PAIR_EXAMPLE, EXACT_DUPLICATE_EXAMPLE, EvaluationFixture, ExpectedEvidenceMetrics,
-    FixtureRunOptions, HARD_NEGATIVE_EXAMPLE, MULTIBYTE_EXAMPLE, REVERSED_PAIR_EXAMPLE,
-    RealEvaluationView, RealMetricView, SyntheticFixture, all_eligible_pair_ids,
-    build_bundle_with_splits, build_prepared, build_resolver, build_resolver_with,
-    evaluate_fixture_real, evaluation_fixture, expected_evidence_metrics, mismatched_file,
-    reference_for, run_lexical, run_lexical_with_reference, run_real_evaluation,
+    CALIBRATION_PACKAGE_ROWS, CODE_PAIR_EXAMPLE, CountingResolver, DEVELOPMENT_SUBSET_ID,
+    DEVELOPMENT_SUBSET_VERSION, EXACT_DUPLICATE_EXAMPLE, EvaluationFixture,
+    ExpectedEvidenceMetrics, FixtureRunOptions, HARD_NEGATIVE_EXAMPLE, MULTIBYTE_EXAMPLE,
+    REVERSED_PAIR_EXAMPLE, RealEvaluationView, RealMetricView, SyntheticFixture,
+    all_eligible_pair_ids, build_bundle_with_splits, build_package_parts, build_prepared,
+    build_resolver_with, calibration_package_files, canonical_package_fixture,
+    evaluate_fixture_real, evaluation_fixture, evaluation_fixture_with, evaluation_options,
+    expected_evidence_metrics, fresh_package_projection, generate_calibration_files,
+    mismatched_file, package_build_parts, prepare_fixture_run, real_evaluation_view, reference_for,
+    run_lexical, run_lexical_with_reference, run_real_evaluation, submissions_for,
     try_run_lexical_with_reference,
 };
-use common::sha256_hex;
+use common::{RUN_ASSIGNMENT, RUN_COHORT, encode, sha256_hex};
 use homework_core::coverage::PairStatus;
+use homework_core::evaluation::bridge::{
+    CalibrationFileBinding, FrozenThresholdInput, run_package_evaluation,
+};
 use homework_core::evaluation::{
-    EvaluationInput, EvaluationOrientation, EvaluationSpan, verify_evaluation_split_isolation,
+    EvaluationInput, EvaluationOrientation, EvaluationValue, verify_evaluation_preflight,
 };
 use homework_core::evidence::Side as CanonicalSide;
 use homework_core::pipeline::PipelineOutput;
@@ -31,28 +40,54 @@ use homework_core::{
     ExclusionReason, ExhaustiveRecallReference, PreparedRun, RunManifest,
 };
 use homework_datasets::{
-    ContentManifestEntry, EvaluationBundle, InMemoryAuthorizedContentResolver,
-    Label as DatasetLabel, Side as ExchangeSide, Split, SupportingSpan,
+    AuthorizedContentResolver, DatasetError, EvaluationBundle, Label as DatasetLabel,
+    PACKAGE_PROJECTION_VERSION, PackageKind, PackageProjectionMode, ProjectedPackage,
+    Side as ExchangeSide, Split, decode_package_files, project_decoded_package,
+    project_development_package_files, project_package_files,
 };
 
-fn project<'a>(fixture: &'a EvaluationFixture) -> EvaluationInput<'a> {
-    let mut resolver = fixture.resolver.clone();
+fn project_with_resolver<'a, R: AuthorizedContentResolver>(
+    fixture: &'a EvaluationFixture,
+    output: &'a PipelineOutput,
+    reference: Option<&'a ExhaustiveRecallReference>,
+    resolver: &mut R,
+) -> Result<EvaluationInput<'a>, DetectionError> {
     EvaluationInput::new(
         &fixture.prepared,
-        &fixture.output,
+        output,
         &fixture.bundle,
         Split::Train,
-        &mut resolver,
-        fixture.recall_reference.as_ref(),
+        resolver,
+        reference,
     )
-    .expect("valid synthetic evaluation fixture must project")
 }
 
-fn expect_error(
+fn project_fixture_with<'a>(
+    fixture: &'a EvaluationFixture,
+    output: &'a PipelineOutput,
+    reference: Option<&'a ExhaustiveRecallReference>,
+) -> Result<EvaluationInput<'a>, DetectionError> {
+    let mut projected = fresh_package_projection(fixture);
+    project_with_resolver(fixture, output, reference, projected.resolver_mut())
+}
+
+fn project<'a>(fixture: &'a EvaluationFixture) -> EvaluationInput<'a> {
+    project_fixture_with(fixture, &fixture.output, fixture.recall_reference.as_ref())
+        .expect("valid synthetic package-backed evaluation fixture must project")
+}
+
+fn assert_typed_error(error: &DetectionError, expected_code: &str) {
+    assert_eq!(error.code, expected_code, "unexpected rejection: {error:?}");
+    assert!(!error.message.is_empty());
+    assert!(!error.message.contains("Traceback"));
+    assert!(!error.message.contains("File \""));
+}
+
+fn expect_projection_error_for<R: AuthorizedContentResolver>(
     prepared: &PreparedRun,
     output: &PipelineOutput,
     bundle: &EvaluationBundle,
-    resolver: &mut InMemoryAuthorizedContentResolver,
+    resolver: &mut R,
     split: Split,
     reference: Option<&ExhaustiveRecallReference>,
     expected_code: &str,
@@ -61,67 +96,72 @@ fn expect_error(
         Ok(_) => panic!("expected evaluation projection rejection with `{expected_code}`"),
         Err(error) => error,
     };
-    assert_eq!(error.code, expected_code, "unexpected rejection: {error:?}");
-    assert!(!error.message.is_empty());
-    for forbidden in [
-        "Synthetic long-form essay",
-        "salt marsh",
-        "café",
-        "🧭",
-        "courier left a note",
-    ] {
-        assert!(
-            !error.message.contains(forbidden),
-            "redacted error leaked raw content `{forbidden}`: {}",
-            error.message
-        );
-    }
+    assert_typed_error(&error, expected_code);
     error
 }
 
-fn span_on<'a>(
-    spans: &'a [EvaluationSpan<'a>],
-    example_id: &str,
-    side: ExchangeSide,
-) -> &'a EvaluationSpan<'a> {
-    spans
-        .iter()
-        .find(|span| span.example_id == example_id && span.side == side)
-        .unwrap_or_else(|| panic!("missing {side:?} span for `{example_id}`"))
+fn expect_preflight_projection_error<R: AuthorizedContentResolver>(
+    prepared: &PreparedRun,
+    output: &PipelineOutput,
+    bundle: &EvaluationBundle,
+    resolver: &mut CountingResolver<R>,
+    split: Split,
+    reference: Option<&ExhaustiveRecallReference>,
+    expected_code: &str,
+) -> DetectionError {
+    let error = expect_projection_error_for(
+        prepared,
+        output,
+        bundle,
+        resolver,
+        split,
+        reference,
+        expected_code,
+    );
+    assert_eq!(
+        resolver.calls(),
+        0,
+        "preflight rejection `{expected_code}` must occur before any resolver call"
+    );
+    error
 }
 
-fn manifest_entry_mut<'a>(
-    bundle: &'a mut EvaluationBundle,
-    example_id: &str,
-    side: ExchangeSide,
-    file_id: &str,
-) -> &'a mut ContentManifestEntry {
-    bundle
-        .content_manifest
-        .entries
-        .iter_mut()
-        .find(|entry| {
-            entry.example_id == example_id && entry.side == side && entry.file_id == file_id
-        })
-        .unwrap_or_else(|| panic!("missing manifest entry `{file_id}` for `{example_id}` {side:?}"))
+fn expect_real_preflight_error<R: AuthorizedContentResolver>(
+    prepared: &PreparedRun,
+    manifest: &RunManifest,
+    bundle: &EvaluationBundle,
+    resolver: &mut CountingResolver<R>,
+    split: Split,
+    reference: Option<&ExhaustiveRecallReference>,
+    expected_code: &str,
+) -> DetectionError {
+    let error = run_real_evaluation(prepared, manifest, bundle, split, resolver, reference)
+        .expect_err("expected real evaluator preflight rejection");
+    assert_typed_error(&error, expected_code);
+    assert_eq!(
+        resolver.calls(),
+        0,
+        "preflight rejection `{expected_code}` must occur before any resolver call"
+    );
+    error
 }
 
-fn gold_span_mut<'a>(
-    bundle: &'a mut EvaluationBundle,
-    adjudication_id: &str,
-    side: ExchangeSide,
-    file_id: &str,
-) -> &'a mut SupportingSpan {
-    bundle
-        .adjudications
-        .get_mut(adjudication_id)
-        .expect("fixture adjudication exists")
-        .supporting_spans
-        .iter_mut()
-        .find(|span| span.side == side && span.file_id == file_id)
-        .unwrap_or_else(|| {
-            panic!("missing gold span `{file_id}` in `{adjudication_id}` on {side:?}")
-        })
+fn expect_package_preflight_error(
+    prepared: &PreparedRun,
+    manifest: &RunManifest,
+    projected: &mut ProjectedPackage,
+    split: Split,
+    expected_code: &str,
+) -> DetectionError {
+    let options = evaluation_options(manifest, None);
+    let error = run_package_evaluation(prepared, options, projected, split, None, None)
+        .expect_err("expected package-based evaluator preflight rejection");
+    assert_typed_error(&error, expected_code);
+    assert!(
+        projected.resolver().access_log().is_empty(),
+        "preflight rejection `{expected_code}` must not resolve package content"
+    );
+    error
 }
 
 fn post_budget_evaluated(status: PairStatus) -> bool {
@@ -188,41 +228,11 @@ fn assert_evidence_matches(actual: &ExpectedEvidenceMetrics, expected: &Expected
     );
 }
 
-fn assert_redacted_message(message: &str) {
-    for forbidden in [
-        "Synthetic long-form essay",
-        "salt marsh",
-        "café",
-        "🧭",
-        "courier left a note",
-    ] {
-        assert!(
-            !message.contains(forbidden),
-            "redacted diagnostic leaked raw content `{forbidden}`: {message}"
-        );
-    }
-}
-
-fn expect_real_error(
-    prepared: &PreparedRun,
-    manifest: &RunManifest,
-    bundle: &EvaluationBundle,
-    resolver: &mut InMemoryAuthorizedContentResolver,
-    split: Split,
-    reference: Option<&ExhaustiveRecallReference>,
-    expected_code: &str,
-) -> DetectionError {
-    let error = match run_real_evaluation(prepared, manifest, bundle, split, resolver, reference) {
-        Ok(view) => panic!(
-            "expected real evaluator rejection `{expected_code}` but got {:?}",
-            view.evidence_status
-        ),
-        Err(error) => error,
-    };
-    assert_eq!(error.code, expected_code, "unexpected rejection: {error:?}");
-    assert!(!error.message.is_empty());
-    assert_redacted_message(&error.message);
-    error
+fn assert_ok_evidence(view: &RealEvaluationView, expected: &ExpectedEvidenceMetrics) {
+    assert_eq!(view.evidence_status, "ok");
+    assert_eq!(view.evidence.offset_validity, 1.0);
+    assert_eq!(view.evidence.hash_validity, Some(1.0));
+    assert_evidence_matches(&view.evidence, expected);
 }
 
 fn assert_coverage_recall(
@@ -236,359 +246,760 @@ fn assert_coverage_recall(
     assert_eq!(actual.status, expected_status, "coverage recall status");
 }
 
-fn assert_ok_evidence(view: &RealEvaluationView, expected: &ExpectedEvidenceMetrics) {
-    assert_eq!(view.evidence_status, "ok");
-    assert_eq!(view.evidence.offset_validity, 1.0);
-    assert_eq!(view.evidence.hash_validity, Some(1.0));
-    assert_evidence_matches(&view.evidence, expected);
+fn evaluation_map(value: &EvaluationValue) -> &BTreeMap<String, EvaluationValue> {
+    match value {
+        EvaluationValue::Map(map) => map,
+        other => panic!("expected evaluator map value, got {other:?}"),
+    }
+}
+
+fn evaluation_map_string<'a>(value: &'a EvaluationValue, key: &str) -> &'a str {
+    match evaluation_map(value).get(key) {
+        Some(EvaluationValue::String(text)) => text.as_str(),
+        Some(other) => panic!("expected string at `{key}`, got {other:?}"),
+        None => panic!("missing evaluator map key `{key}`"),
+    }
+}
+
+fn evaluation_map_integer(value: &EvaluationValue, key: &str) -> i64 {
+    match evaluation_map(value).get(key) {
+        Some(EvaluationValue::Integer(number)) => *number,
+        Some(other) => panic!("expected integer at `{key}`, got {other:?}"),
+        None => panic!("missing evaluator map key `{key}`"),
+    }
+}
+
+fn assert_full_coverage_ledger(view: &RealEvaluationView, complete: bool) {
+    let ledger = &view.coverage.ledger;
+    for key in [
+        "eligible_pairs",
+        "candidate_pairs",
+        "evaluated_pairs",
+        "partial_pairs",
+        "not_evaluated_pairs",
+        "complete",
+    ] {
+        assert!(ledger.contains_key(key), "ledger is missing `{key}`");
+    }
+    let mut reason_sum = 0i64;
+    for reason in CoverageReason::ALL {
+        let key = format!("not_evaluated_reason_{}", reason.as_str());
+        let count = *ledger
+            .get(&key)
+            .unwrap_or_else(|| panic!("ledger is missing reason key `{key}`"));
+        assert!(count >= 0, "reason count `{key}` must be non-negative");
+        reason_sum += count;
+    }
+    assert_eq!(
+        reason_sum,
+        *ledger
+            .get("not_evaluated_pairs")
+            .expect("not_evaluated_pairs"),
+        "all closed not-evaluated reason counts must be preserved and sum to not_evaluated_pairs"
+    );
+    assert_eq!(
+        ledger.get("complete"),
+        Some(&if complete { 1 } else { 0 }),
+        "coverage completeness must be preserved verbatim"
+    );
+    let eligible = *ledger.get("eligible_pairs").expect("eligible_pairs");
+    let evaluated = *ledger.get("evaluated_pairs").expect("evaluated_pairs");
+    let not_evaluated = *ledger
+        .get("not_evaluated_pairs")
+        .expect("not_evaluated_pairs");
+    assert_eq!(
+        eligible,
+        evaluated + not_evaluated,
+        "coverage ledger counts must remain internally consistent"
+    );
+}
+
+fn assert_uncalibrated_precision_unavailable(view: &RealEvaluationView) {
+    assert_ne!(view.precision_target.status, "ok");
+    assert!(view.precision_target.reason.is_some());
+    assert!(view.precision_target.recall_at_target_precision.is_none());
+    assert!(view.precision_target.raw_score_threshold.is_none());
+    assert!(view.precision_target.calibration_artifact_id.is_none());
+    assert!(view.precision_target.calibration_artifact_sha256.is_none());
+    for key in [
+        "recall_at_fixed_precision",
+        "recall_at_target_precision",
+        "precision_at_target_precision",
+    ] {
+        if let Some(metric) = view.metrics.get(key) {
+            assert!(
+                metric.value.is_none(),
+                "unavailable precision metric `{key}` must not fabricate a value"
+            );
+            assert_ne!(metric.status, "ok");
+        }
+    }
+}
+
+fn assert_no_scoreless_metric_fabrication(view: &RealEvaluationView) {
+    assert_eq!(
+        view.average_precision,
+        RealMetricView::new(None, 0, "insufficient_data")
+    );
+    assert_uncalibrated_precision_unavailable(view);
+    assert_eq!(
+        evaluation_map_string(&view.calibration, "status"),
+        "not_configured"
+    );
 }
 
 #[test]
-fn reversed_exchange_pair_projects_distinct_file_identities_in_exchange_orientation() {
+fn canonical_package_projection_preserves_identity_and_runs_real_evaluator() {
     let fixture = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE, EXACT_DUPLICATE_EXAMPLE],
         &[REVERSED_PAIR_EXAMPLE],
         &FixtureRunOptions::exhaustive(),
         false,
     );
-    let input = project(&fixture);
 
-    // Bound provenance/versions/split proof come from the real prepared run,
-    // real pipeline output, and sealed bundle.
-    assert_eq!(input.bundle_id, fixture.bundle.bundle_id.as_str());
-    assert_eq!(input.bundle_version, fixture.bundle.bundle_version.as_str());
-    let expected_bundle_sha256 = fixture.bundle.compute_bundle_sha256();
-    assert_eq!(
-        input.bundle_sha256.as_str(),
-        expected_bundle_sha256.as_str()
+    let decoded_full = decode_package_files(&fixture.full_package_files)
+        .expect("canonical full package must decode and verify");
+    assert_eq!(decoded_full.manifest.package_kind, PackageKind::Full);
+    assert!(
+        decoded_full
+            .split_proof
+            .counts_by_split
+            .contains_key(&Split::Test)
     );
-    assert_eq!(input.split, Split::Train);
-    assert_eq!(input.dataset_scope, &fixture.bundle.scope);
-    assert_eq!(input.run_scope, fixture.prepared.scope());
-    let snapshot = fixture
-        .prepared
-        .verify_input_snapshot_sha256()
-        .expect("prepared snapshot verifies");
-    assert_eq!(input.input_snapshot_sha256, snapshot.as_str());
-    assert_eq!(input.manifest, &fixture.manifest);
     assert_eq!(
-        input.analysis_context,
-        &fixture.output.provenance.analysis_context
+        fixture.decoded_package.manifest.package_kind,
+        PackageKind::DevelopmentSubset
     );
-    let replay = fixture
-        .output
-        .provenance
-        .replay_provenance
+    assert!(
+        !fixture
+            .decoded_package
+            .split_proof
+            .counts_by_split
+            .contains_key(&Split::Test)
+    );
+    assert_eq!(
+        fixture
+            .decoded_package
+            .split_proof
+            .source_package_sha256
+            .as_deref(),
+        Some(decoded_full.digests.package_sha256.as_str())
+    );
+
+    let explicit = project_decoded_package(
+        &fixture.package_files,
+        &fixture.decoded_package,
+        PackageProjectionMode::DevelopmentOnly,
+    )
+    .expect("decoded development package must project");
+    let projection = fixture
+        .bundle
+        .package_projection
         .as_ref()
-        .expect("pipeline output carries verified replay provenance");
-    assert_eq!(input.replay_provenance, replay);
+        .expect("package projection must carry linked provenance");
+    let explicit_projection = explicit
+        .bundle()
+        .package_projection
+        .as_ref()
+        .expect("decoded package projection must carry linked provenance");
+    assert_eq!(projection.projection_version, PACKAGE_PROJECTION_VERSION);
     assert_eq!(
-        input.loaded_artifacts,
-        fixture.output.loaded_artifacts.as_slice()
+        explicit_projection.projection_sha256,
+        projection.projection_sha256
+    );
+    assert_eq!(projection.package_binding.package_id, DEVELOPMENT_SUBSET_ID);
+    assert_eq!(
+        projection.package_binding.package_version,
+        DEVELOPMENT_SUBSET_VERSION
     );
     assert_eq!(
-        input.pipeline_version,
-        fixture.manifest.versions.pipeline_version.as_str()
+        projection.package_binding.package_kind,
+        PackageKind::DevelopmentSubset
     );
     assert_eq!(
-        input.handoff_version,
-        fixture.manifest.versions.handoff_version.as_str()
+        projection.package_binding.package_sha256,
+        fixture.decoded_package.digests.package_sha256
     );
-    assert_eq!(input.split_proof, &fixture.bundle.split_proof);
+    assert_eq!(
+        projection.package_binding.split_proof_sha256,
+        sha256_hex(
+            fixture
+                .decoded_package
+                .split_proof
+                .to_json_string()
+                .as_bytes()
+        )
+    );
+    assert_eq!(
+        projection.package_binding.source_package_sha256,
+        fixture.decoded_package.split_proof.source_package_sha256
+    );
+    assert_eq!(
+        projection.package_binding.source_split_proof_sha256,
+        fixture
+            .decoded_package
+            .split_proof
+            .source_split_proof_sha256
+    );
+    assert_eq!(
+        fixture.bundle.split_proof, fixture.decoded_package.split_proof,
+        "original package proof must be preserved unchanged"
+    );
+    assert_eq!(
+        fixture.bundle.exchange, fixture.decoded_package.exchange,
+        "six-field exchange rows must be preserved unchanged"
+    );
+    fixture
+        .bundle
+        .verify_linked_projection()
+        .expect("linked projection must verify");
+    assert!(
+        fixture.bundle.clone().seal().is_err(),
+        "linked package projection must never be resealed"
+    );
 
-    // No raw fixture bytes are retained or rendered by the projection.
-    let rendered = format!("{input:?}");
-    for forbidden in ["Synthetic long-form essay", "salt marsh", "café", "🧭"] {
+    let input = project(&fixture);
+    assert_eq!(input.package_projection, Some(projection));
+    let expected = expected_evidence_metrics(&input, &input.candidate_evaluated_ids);
+    let view = evaluate_fixture_real(&fixture, Split::Train)
+        .expect("real package-based evaluator must succeed");
+    assert_ok_evidence(&view, &expected);
+    assert_full_coverage_ledger(&view, true);
+    assert_eq!(view.coverage.mode, "exhaustive");
+    assert_eq!(view.coverage.status, "exhaustive");
+    let scoring = evaluation_map(&view.coverage.scoring_coverage);
+    for key in [
+        "eligible_examples",
+        "evaluated_examples",
+        "excluded_examples",
+        "status",
+    ] {
         assert!(
-            !rendered.contains(forbidden),
-            "projection Debug leaked raw content `{forbidden}`"
+            scoring.contains_key(key),
+            "scoring coverage missing `{key}`"
         );
     }
+    assert_eq!(
+        evaluation_map_string(&view.coverage.retrieval_coverage, "status"),
+        "not_applicable"
+    );
+    assert_no_scoreless_metric_fabrication(&view);
 
-    assert_eq!(input.examples.len(), 2);
-    assert!(input.calibration_partition.is_empty());
-    let metadata = *input
-        .metadata
-        .get(REVERSED_PAIR_EXAMPLE)
-        .expect("metadata projected");
+    let provenance = &view.provenance;
     assert_eq!(
-        metadata.component_id,
-        fixture.fixture.example(REVERSED_PAIR_EXAMPLE).component_id
+        provenance.get("evaluation_scope").map(String::as_str),
+        Some("development_only")
     );
     assert_eq!(
-        *input
-            .strata
-            .get(REVERSED_PAIR_EXAMPLE)
-            .expect("strata projected"),
-        &fixture.fixture.example(REVERSED_PAIR_EXAMPLE).stratum
-    );
-
-    let file_001 = &fixture.fixture.submissions["syn2-sub-001"].files[0];
-    let file_002 = &fixture.fixture.submissions["syn2-sub-002"].files[0];
-    let file_003 = &fixture.fixture.submissions["syn2-sub-003"].files[0];
-    let file_004 = &fixture.fixture.submissions["syn2-sub-004"].files[0];
-
-    // Reversed exchange row: canonical left is syn2-sub-001, exchange left is
-    // syn2-sub-002. The projection must keep exchange sides and distinct file
-    // identities while exposing the scoped canonical pair join.
-    let reversed = input
-        .examples
-        .iter()
-        .find(|example| example.example_id == REVERSED_PAIR_EXAMPLE)
-        .expect("reversed example projected");
-    assert_eq!(reversed.left_id, "syn2-sub-002");
-    assert_eq!(reversed.right_id, "syn2-sub-001");
-    assert_eq!(reversed.label, DatasetLabel::CopyingPositive);
-    assert_eq!(reversed.split, Split::Train);
-    assert_eq!(reversed.source_group_id, "syn2-group-001");
-
-    let reversed_join = input
-        .joins
-        .get(REVERSED_PAIR_EXAMPLE)
-        .expect("reversed join projected");
-    assert_eq!(reversed_join.example_id, REVERSED_PAIR_EXAMPLE);
-    assert_eq!(reversed_join.assignment_id, "assignment-1");
-    assert_eq!(reversed_join.exchange_left_id, "syn2-sub-002");
-    assert_eq!(reversed_join.exchange_right_id, "syn2-sub-001");
-    assert_eq!(reversed_join.canonical_left_submission_id, "syn2-sub-001");
-    assert_eq!(reversed_join.canonical_right_submission_id, "syn2-sub-002");
-    assert_eq!(reversed_join.orientation, EvaluationOrientation::Swapped);
-    assert!(reversed_join.reversed());
-    assert_eq!(reversed_join.as_str(), "swapped");
-    assert_eq!(
-        reversed_join.canonical_side_for_exchange_side(ExchangeSide::Left),
-        CanonicalSide::Right
+        provenance.get("locked_test").map(String::as_str),
+        Some("false")
     );
     assert_eq!(
-        reversed_join.canonical_side_for_exchange_side(ExchangeSide::Right),
-        CanonicalSide::Left
+        provenance
+            .get("package_projection_version")
+            .map(String::as_str),
+        Some(PACKAGE_PROJECTION_VERSION)
     );
     assert_eq!(
-        reversed_join.exchange_side_for_canonical_side(CanonicalSide::Left),
-        ExchangeSide::Right
+        provenance
+            .get("package_projection_sha256")
+            .map(String::as_str),
+        Some(projection.projection_sha256.as_str())
     );
     assert_eq!(
-        reversed_join.exchange_side_for_canonical_side(CanonicalSide::Right),
-        ExchangeSide::Left
-    );
-    let reversed_pair = fixture
-        .output
-        .handoff
-        .pairs
-        .iter()
-        .find(|pair| pair.pair_id == reversed_join.canonical_pair_id)
-        .expect("joined pair exists in pipeline output");
-    assert_eq!(reversed_pair.left_submission_id, "syn2-sub-001");
-    assert_eq!(reversed_pair.right_submission_id, "syn2-sub-002");
-
-    // Resolved per-side file identities are exchange-oriented and sorted.
-    let resolved = input
-        .resolved_files
-        .get(REVERSED_PAIR_EXAMPLE)
-        .expect("resolved files projected");
-    assert_eq!(resolved.len(), 2);
-    assert_eq!(resolved[0].exchange_side, ExchangeSide::Left);
-    assert_eq!(resolved[0].canonical_side, CanonicalSide::Right);
-    assert_eq!(resolved[0].submission_id, "syn2-sub-002");
-    assert_eq!(resolved[0].file_id, file_002.file_id);
-    assert_eq!(resolved[0].content_sha256, file_002.content_sha256);
-    assert_eq!(resolved[0].byte_length, file_002.byte_length);
-    assert_eq!(resolved[1].exchange_side, ExchangeSide::Right);
-    assert_eq!(resolved[1].canonical_side, CanonicalSide::Left);
-    assert_eq!(resolved[1].submission_id, "syn2-sub-001");
-    assert_eq!(resolved[1].file_id, file_001.file_id);
-    assert_eq!(resolved[1].content_sha256, file_001.content_sha256);
-    assert_eq!(resolved[1].byte_length, file_001.byte_length);
-
-    // Gold spans are remapped from the reversed adjudication to exchange sides:
-    // exchange Left owns syn2-sub-002/syn2-file-002; exchange Right owns
-    // syn2-sub-001/syn2-file-001.
-    let original = fixture.fixture.example(REVERSED_PAIR_EXAMPLE);
-    let expected_exchange_left_gold = original
-        .adjudication
-        .supporting_spans
-        .iter()
-        .find(|span| span.side == ExchangeSide::Right)
-        .expect("original right gold span");
-    let expected_exchange_right_gold = original
-        .adjudication
-        .supporting_spans
-        .iter()
-        .find(|span| span.side == ExchangeSide::Left)
-        .expect("original left gold span");
-    let gold = input
-        .gold_spans
-        .get(REVERSED_PAIR_EXAMPLE)
-        .expect("gold spans projected");
-    assert_eq!(gold.len(), 2);
-    let gold_left = span_on(gold, REVERSED_PAIR_EXAMPLE, ExchangeSide::Left);
-    assert_eq!(gold_left.submission_id, "syn2-sub-002");
-    assert_eq!(gold_left.file_id, file_002.file_id);
-    assert_eq!(gold_left.content_sha256, file_002.content_sha256);
-    assert_eq!(gold_left.canonical_side, CanonicalSide::Right);
-    assert_eq!(gold_left.file_byte_length, file_002.byte_length);
-    assert_eq!(gold_left.start_byte, expected_exchange_left_gold.start_byte);
-    assert_eq!(gold_left.end_byte, expected_exchange_left_gold.end_byte);
-    let gold_right = span_on(gold, REVERSED_PAIR_EXAMPLE, ExchangeSide::Right);
-    assert_eq!(gold_right.submission_id, "syn2-sub-001");
-    assert_eq!(gold_right.file_id, file_001.file_id);
-    assert_eq!(gold_right.content_sha256, file_001.content_sha256);
-    assert_eq!(gold_right.canonical_side, CanonicalSide::Left);
-    assert_eq!(gold_right.file_byte_length, file_001.byte_length);
-    assert_eq!(
-        gold_right.start_byte,
-        expected_exchange_right_gold.start_byte
-    );
-    assert_eq!(gold_right.end_byte, expected_exchange_right_gold.end_byte);
-
-    // Predicted evidence is remapped once from canonical to exchange sides.
-    let predicted = input
-        .predicted_spans
-        .get(REVERSED_PAIR_EXAMPLE)
-        .expect("predicted spans projected");
-    assert!(!predicted.is_empty());
-    assert!(predicted.iter().any(|span| span.side == ExchangeSide::Left));
-    assert!(
-        predicted
-            .iter()
-            .any(|span| span.side == ExchangeSide::Right)
-    );
-    assert_eq!(predicted.len(), 2 * reversed_pair.evidence.len());
-    for span in predicted {
-        assert!(span.start_byte < span.end_byte);
-        assert!(span.end_byte <= span.file_byte_length);
-        assert_eq!(span.example_id, REVERSED_PAIR_EXAMPLE);
-        match span.side {
-            ExchangeSide::Left => {
-                assert_eq!(span.submission_id, "syn2-sub-002");
-                assert_eq!(span.file_id, file_002.file_id);
-                assert_eq!(span.content_sha256, file_002.content_sha256);
-                assert_eq!(span.canonical_side, CanonicalSide::Right);
-                assert_eq!(span.file_byte_length, file_002.byte_length);
-            }
-            ExchangeSide::Right => {
-                assert_eq!(span.submission_id, "syn2-sub-001");
-                assert_eq!(span.file_id, file_001.file_id);
-                assert_eq!(span.content_sha256, file_001.content_sha256);
-                assert_eq!(span.canonical_side, CanonicalSide::Left);
-                assert_eq!(span.file_byte_length, file_001.byte_length);
-            }
-        }
-    }
-
-    // Forward exchange row: even though syn2-ex-002 has byte-identical files,
-    // file ids and submissions must stay distinct and unswapped per side.
-    let forward = input
-        .examples
-        .iter()
-        .find(|example| example.example_id == EXACT_DUPLICATE_EXAMPLE)
-        .expect("forward example projected");
-    assert_eq!(forward.left_id, "syn2-sub-003");
-    assert_eq!(forward.right_id, "syn2-sub-004");
-    let forward_join = input
-        .joins
-        .get(EXACT_DUPLICATE_EXAMPLE)
-        .expect("forward join projected");
-    assert_eq!(forward_join.orientation, EvaluationOrientation::Forward);
-    assert!(!forward_join.reversed());
-    assert_eq!(forward_join.as_str(), "forward");
-    assert_eq!(forward_join.exchange_left_id, "syn2-sub-003");
-    assert_eq!(forward_join.exchange_right_id, "syn2-sub-004");
-    assert_eq!(
-        forward_join.canonical_side_for_exchange_side(ExchangeSide::Left),
-        CanonicalSide::Left
+        provenance.get("package_id").map(String::as_str),
+        Some(DEVELOPMENT_SUBSET_ID)
     );
     assert_eq!(
-        forward_join.canonical_side_for_exchange_side(ExchangeSide::Right),
-        CanonicalSide::Right
-    );
-    let forward_gold = input
-        .gold_spans
-        .get(EXACT_DUPLICATE_EXAMPLE)
-        .expect("forward gold spans projected");
-    let forward_gold_left = span_on(forward_gold, EXACT_DUPLICATE_EXAMPLE, ExchangeSide::Left);
-    assert_eq!(forward_gold_left.submission_id, "syn2-sub-003");
-    assert_eq!(forward_gold_left.file_id, file_003.file_id);
-    assert_eq!(forward_gold_left.canonical_side, CanonicalSide::Left);
-    let forward_gold_right = span_on(forward_gold, EXACT_DUPLICATE_EXAMPLE, ExchangeSide::Right);
-    assert_eq!(forward_gold_right.submission_id, "syn2-sub-004");
-    assert_eq!(forward_gold_right.file_id, file_004.file_id);
-    assert_eq!(forward_gold_right.canonical_side, CanonicalSide::Right);
-    assert_eq!(file_003.content_sha256, file_004.content_sha256);
-    let forward_predicted = input
-        .predicted_spans
-        .get(EXACT_DUPLICATE_EXAMPLE)
-        .expect("forward predicted spans projected");
-    assert!(!forward_predicted.is_empty());
-    for span in forward_predicted {
-        match span.side {
-            ExchangeSide::Left => {
-                assert_eq!(span.file_id, file_003.file_id);
-                assert_eq!(span.submission_id, "syn2-sub-003");
-                assert_eq!(span.canonical_side, CanonicalSide::Left);
-            }
-            ExchangeSide::Right => {
-                assert_eq!(span.file_id, file_004.file_id);
-                assert_eq!(span.submission_id, "syn2-sub-004");
-                assert_eq!(span.canonical_side, CanonicalSide::Right);
-            }
-        }
-    }
-
-    // Outcomes match real canonical pairs; lexical-only run exposes no score.
-    let outcome = input
-        .outcomes
-        .get(REVERSED_PAIR_EXAMPLE)
-        .expect("outcome projected");
-    assert_eq!(outcome.pair_id, reversed_pair.pair_id.as_str());
-    assert_eq!(outcome.status, PairStatus::Evaluated);
-    assert_eq!(outcome.reason_codes, reversed_pair.reason_codes.as_slice());
-    assert_eq!(outcome.rank, reversed_pair.rank);
-    assert_eq!(outcome.raw_score, None);
-    assert_eq!(outcome.evidence_count, reversed_pair.evidence.len());
-    assert!(input.raw_scores.is_empty());
-    assert!(!input.fully_explained_ids.contains(REVERSED_PAIR_EXAMPLE));
-
-    // Coverage and reference IDs are filtered to the exchange projection while
-    // retaining the full pair counts.
-    let ledger = &fixture.output.artifact.coverage;
-    assert_eq!(input.coverage.scope, fixture.prepared.scope());
-    assert_eq!(input.coverage.mode, ComparisonMode::Exhaustive);
-    assert_eq!(input.coverage.eligible_pairs, 6);
-    assert_eq!(input.coverage.evaluated_pairs, 6);
-    assert_eq!(input.coverage.partial_pairs, 0);
-    assert_eq!(input.coverage.not_evaluated_pairs, 0);
-    assert!(input.coverage.complete);
-    assert_eq!(input.coverage.recall, &ledger.recall);
-    assert_eq!(
-        input.coverage.inclusion_rules,
-        ledger.inclusion_rules.as_str()
+        provenance.get("package_version").map(String::as_str),
+        Some(DEVELOPMENT_SUBSET_VERSION)
     );
     assert_eq!(
-        input.coverage.enumeration_rule,
-        ledger.enumeration_rule.as_deref()
+        provenance.get("package_kind").map(String::as_str),
+        Some("development_subset")
     );
     assert_eq!(
-        input.coverage.not_evaluated_by_reason,
-        ledger.not_evaluated_by_reason.as_slice()
+        provenance.get("package_sha256").map(String::as_str),
+        Some(projection.package_binding.package_sha256.as_str())
     );
-    assert!(input.coverage.approximation.is_none());
-    let exchange_examples: BTreeSet<&str> =
-        fixture.example_ids.iter().map(String::as_str).collect();
-    assert_eq!(input.candidate_evaluated_ids, exchange_examples);
-    // All outcomes lack a real raw score in this lexical-only run.
-    assert_eq!(input.not_evaluated_ids, exchange_examples);
     assert_eq!(
-        input.exhaustive_reference_ids,
-        Some(exchange_examples.clone())
+        provenance.get("split_proof_sha256").map(String::as_str),
+        Some(projection.package_binding.split_proof_sha256.as_str())
     );
-    assert_eq!(input.exhaustive_reference_pair_count, Some(6));
-    assert_eq!(input.exhaustive_reference_unmapped_pair_count, Some(4));
-    assert_eq!(input.exclusions, fixture.prepared.exclusions());
+    assert_eq!(
+        provenance.get("source_package_sha256").map(String::as_str),
+        projection.package_binding.source_package_sha256.as_deref()
+    );
+    assert_eq!(
+        provenance
+            .get("source_split_proof_sha256")
+            .map(String::as_str),
+        projection
+            .package_binding
+            .source_split_proof_sha256
+            .as_deref()
+    );
+    assert_eq!(
+        provenance
+            .get("preserved_exchange_sha256")
+            .map(String::as_str),
+        Some(
+            projection
+                .package_binding
+                .artifact_digests
+                .exchange_sha256
+                .as_str()
+        )
+    );
+    assert_eq!(
+        provenance
+            .get("preserved_metadata_sha256")
+            .map(String::as_str),
+        Some(
+            projection
+                .package_binding
+                .artifact_digests
+                .metadata_sha256
+                .as_str()
+        )
+    );
+    assert_eq!(
+        provenance
+            .get("preserved_adjudication_sha256")
+            .map(String::as_str),
+        Some(
+            projection
+                .package_binding
+                .artifact_digests
+                .adjudication_sha256
+                .as_str()
+        )
+    );
+    assert_eq!(
+        provenance
+            .get("preserved_content_manifest_sha256")
+            .map(String::as_str),
+        Some(
+            projection
+                .package_binding
+                .artifact_digests
+                .content_manifest_sha256
+                .as_str()
+        )
+    );
+    assert_eq!(
+        provenance.get("coverage_complete").map(String::as_str),
+        Some("true")
+    );
 }
 
 #[test]
-fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
+fn development_package_isolation_rejects_test_rows_before_resolver() {
+    let synthetic = SyntheticFixture::load();
+    let package = canonical_package_fixture(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    let full_files = &package.full_files;
+    let subset_files = &package.subset_files;
+    assert!(
+        package
+            .decoded_full
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Test)
+    );
+
+    let included = project_package_files(full_files)
+        .expect("included-splits projection must preserve a valid full package");
+    assert!(
+        included
+            .bundle()
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Test)
+    );
+    assert_eq!(
+        included
+            .bundle()
+            .package_projection
+            .as_ref()
+            .expect("included projection provenance")
+            .package_binding
+            .package_kind,
+        PackageKind::Full
+    );
+    included
+        .bundle()
+        .verify_linked_projection()
+        .expect("full linked projection must verify");
+
+    assert!(
+        project_development_package_files(full_files).is_err(),
+        "development-only projection must reject test rows and test proof keys"
+    );
+    assert!(
+        project_decoded_package(
+            full_files,
+            &package.decoded_full,
+            PackageProjectionMode::DevelopmentOnly
+        )
+        .is_err(),
+        "decoded development-only projection must reject test rows and test proof keys"
+    );
+    let development = project_development_package_files(subset_files)
+        .expect("development_subset package must project in development-only mode");
+    assert!(
+        development
+            .bundle()
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.split != Split::Test)
+    );
+
+    let (prepared, manifest) = build_prepared(
+        &synthetic,
+        &[REVERSED_PAIR_EXAMPLE],
+        &FixtureRunOptions::exhaustive(),
+    );
+
+    let mut included = included;
+    expect_package_preflight_error(
+        &prepared,
+        &manifest,
+        &mut included,
+        Split::Train,
+        "evaluation_test_split_rejected",
+    );
+
+    let mut development = development;
+    expect_package_preflight_error(
+        &prepared,
+        &manifest,
+        &mut development,
+        Split::Test,
+        "evaluation_test_split_rejected",
+    );
+
+    let content_path = subset_files
+        .keys()
+        .find(|path| path.starts_with("content/"))
+        .expect("canonical package contains content files")
+        .clone();
+    let mut tampered = subset_files.clone();
+    tampered
+        .get_mut(&content_path)
+        .expect("content file exists")
+        .push(b'x');
+    assert!(
+        decode_package_files(&tampered).is_err(),
+        "tampered canonical package content must fail package digest verification"
+    );
+    assert!(
+        project_development_package_files(&tampered).is_err(),
+        "tampered canonical package must never project"
+    );
+}
+
+#[test]
+fn preflight_rejections_do_not_call_resolver() {
+    let synthetic = SyntheticFixture::load();
+    let base = evaluation_fixture(
+        &[REVERSED_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::exhaustive(),
+        false,
+    );
+    let eligible = all_eligible_pair_ids(&base.prepared);
+
+    let assignment_mismatch = evaluation_fixture_with(
+        &[REVERSED_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::exhaustive(),
+        false,
+        |parts| {
+            parts.manifest.scope.assignment_id = "assignment-other".to_owned();
+            for submission in &mut parts.manifest.submissions {
+                submission.assignment_id = "assignment-other".to_owned();
+            }
+        },
+    );
+    let mut resolver = CountingResolver::new(
+        fresh_package_projection(&assignment_mismatch)
+            .into_parts()
+            .1,
+    );
+    expect_preflight_projection_error(
+        &assignment_mismatch.prepared,
+        &assignment_mismatch.output,
+        &assignment_mismatch.bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_scope_mismatch",
+    );
+
+    let cohort_mismatch = evaluation_fixture_with(
+        &[REVERSED_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::exhaustive(),
+        false,
+        |parts| {
+            parts.manifest.scope.cohort_ids = vec!["cohort-2".to_owned()];
+            for submission in &mut parts.manifest.submissions {
+                submission.cohort_id = "cohort-2".to_owned();
+            }
+            for entry in &mut parts.content_manifest.entries {
+                entry.cohort_id = "cohort-2".to_owned();
+            }
+        },
+    );
+    let mut resolver =
+        CountingResolver::new(fresh_package_projection(&cohort_mismatch).into_parts().1);
+    expect_preflight_projection_error(
+        &cohort_mismatch.prepared,
+        &cohort_mismatch.output,
+        &cohort_mismatch.bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_scope_mismatch",
+    );
+
+    let cross_cohort_authorized = evaluation_fixture_with(
+        &[REVERSED_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::exhaustive(),
+        false,
+        |parts| {
+            parts.manifest.scope.cross_cohort_authorized = true;
+        },
+    );
+    let mut resolver = CountingResolver::new(
+        fresh_package_projection(&cross_cohort_authorized)
+            .into_parts()
+            .1,
+    );
+    expect_preflight_projection_error(
+        &cross_cohort_authorized.prepared,
+        &cross_cohort_authorized.output,
+        &cross_cohort_authorized.bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_scope_mismatch",
+    );
+
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &base.bundle,
+        &mut resolver,
+        Split::Calibration,
+        None,
+        "evaluation_off_split_submission",
+    );
+
+    let unassigned_package =
+        canonical_package_fixture(&synthetic, &[(CODE_PAIR_EXAMPLE, Split::Train)], &[]);
+    let unassigned_projected = project_development_package_files(&unassigned_package.subset_files)
+        .expect("unassigned package must project");
+    let (unassigned_bundle, unassigned_resolver) = unassigned_projected.into_parts();
+    let mut resolver = CountingResolver::new(unassigned_resolver);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &unassigned_bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_unassigned_submission",
+    );
+
+    let off_split_package = canonical_package_fixture(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Calibration),
+        ],
+        &[],
+    );
+    let off_split_projected = project_development_package_files(&off_split_package.subset_files)
+        .expect("mixed train/calibration package must project");
+    let (off_split_prepared, off_split_manifest) = build_prepared(
+        &synthetic,
+        &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
+        &FixtureRunOptions::exhaustive(),
+    );
+    let off_split_output = run_lexical(&off_split_prepared, &off_split_manifest);
+    let (off_split_bundle, off_split_resolver) = off_split_projected.into_parts();
+    let mut resolver = CountingResolver::new(off_split_resolver);
+    expect_preflight_projection_error(
+        &off_split_prepared,
+        &off_split_output,
+        &off_split_bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_off_split_submission",
+    );
+    let mut off_split_projected =
+        project_development_package_files(&off_split_package.subset_files)
+            .expect("mixed train/calibration package must project again");
+    expect_package_preflight_error(
+        &off_split_prepared,
+        &off_split_manifest,
+        &mut off_split_projected,
+        Split::Train,
+        "evaluation_off_split_submission",
+    );
+
+    let mut bad_reference = reference_for(&base.prepared, "synthetic-reference");
+    bad_reference.input_snapshot_sha256 = sha256_hex(b"mismatched snapshot");
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &base.bundle,
+        &mut resolver,
+        Split::Train,
+        Some(&bad_reference),
+        "evaluation_reference_mismatch",
+    );
+
+    let mut unknown_pair_reference =
+        ExhaustiveRecallReference::for_prepared(&base.prepared, Vec::new(), "synthetic-unknown");
+    unknown_pair_reference
+        .reference_pair_ids
+        .push("pair-outside-prepared-run".to_owned());
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &base.bundle,
+        &mut resolver,
+        Split::Train,
+        Some(&unknown_pair_reference),
+        "evaluation_reference_mismatch",
+    );
+
+    let mut duplicate_ids = eligible.clone();
+    duplicate_ids.push(eligible[0].clone());
+    let duplicate_reference = ExhaustiveRecallReference::for_prepared(
+        &base.prepared,
+        duplicate_ids,
+        "synthetic-duplicate-reference",
+    );
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &base.bundle,
+        &mut resolver,
+        Split::Train,
+        Some(&duplicate_reference),
+        "evaluation_reference_mismatch",
+    );
+
+    let mut changed_submissions = submissions_for(&synthetic, &[REVERSED_PAIR_EXAMPLE]);
+    let changed_file = changed_submissions
+        .iter_mut()
+        .find(|submission| submission.submission_id == "syn2-sub-001")
+        .expect("left submission exists")
+        .files
+        .iter_mut()
+        .find(|file| file.file_id == "syn2-file-001")
+        .expect("left file exists");
+    let changed_bytes = b"synthetic changed preparation content";
+    changed_file.content_base64 = encode(changed_bytes);
+    changed_file.content_sha256 = sha256_hex(changed_bytes);
+    let (changed_prepared, changed_manifest) = prepare_fixture_run(changed_submissions, |_| {});
+    let changed_output = run_lexical(&changed_prepared, &changed_manifest);
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &changed_prepared,
+        &changed_output,
+        &base.bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_content_manifest_mismatch",
+    );
+
+    let mut renamed_submissions = submissions_for(&synthetic, &[REVERSED_PAIR_EXAMPLE]);
+    let renamed_file = renamed_submissions
+        .iter_mut()
+        .find(|submission| submission.submission_id == "syn2-sub-001")
+        .expect("left submission exists")
+        .files
+        .iter_mut()
+        .find(|file| file.file_id == "syn2-file-001")
+        .expect("left file exists");
+    renamed_file.file_id = "syn2-file-999".to_owned();
+    let (renamed_prepared, renamed_manifest) = prepare_fixture_run(renamed_submissions, |_| {});
+    let renamed_output = run_lexical(&renamed_prepared, &renamed_manifest);
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &renamed_prepared,
+        &renamed_output,
+        &base.bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_content_manifest_mismatch",
+    );
+
+    let mut duplicate_bundle = base.bundle.clone();
+    let duplicate_row = duplicate_bundle.exchange.examples[0].clone();
+    duplicate_bundle.exchange.examples.push(duplicate_row);
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &duplicate_bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_bundle_invalid",
+    );
+
+    let mut metadata_bundle = base.bundle.clone();
+    metadata_bundle.metadata.remove(REVERSED_PAIR_EXAMPLE);
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &metadata_bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_bundle_invalid",
+    );
+
+    let mut scope_bundle = base.bundle.clone();
+    scope_bundle.scope.assignment_id = "assignment-other".to_owned();
+    let mut resolver = CountingResolver::new(fresh_package_projection(&base).into_parts().1);
+    expect_preflight_projection_error(
+        &base.prepared,
+        &base.output,
+        &scope_bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_bundle_invalid",
+    );
+}
+
+#[test]
+fn projection_rejects_output_hash_offset_and_resolver_mismatches() {
     let fixture = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE],
         &[],
@@ -596,12 +1007,11 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         false,
     );
     let other_digest = sha256_hex(b"synthetic mismatched snapshot");
-    let mut resolver = fixture.resolver.clone();
 
-    // Snapshot digest drift in handoff, provenance, and version manifest.
     let mut output = fixture.output.clone();
     output.handoff.input_snapshot_sha256 = other_digest.clone();
-    expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
         &fixture.prepared,
         &output,
         &fixture.bundle,
@@ -610,20 +1020,11 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         None,
         "evaluation_handoff_inconsistent",
     );
+
     let mut output = fixture.output.clone();
     output.provenance.input_snapshot_sha256 = other_digest.clone();
-    expect_error(
-        &fixture.prepared,
-        &output,
-        &fixture.bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_handoff_inconsistent",
-    );
-    let mut output = fixture.output.clone();
-    output.handoff.manifest.versions.input_snapshot_sha256 = other_digest.clone();
-    expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
         &fixture.prepared,
         &output,
         &fixture.bundle,
@@ -633,10 +1034,23 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         "evaluation_handoff_inconsistent",
     );
 
-    // Handoff scope/coverage drift against the prepared run or artifact.
+    let mut output = fixture.output.clone();
+    output.handoff.manifest.versions.input_snapshot_sha256 = other_digest;
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
+        &fixture.prepared,
+        &output,
+        &fixture.bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_handoff_inconsistent",
+    );
+
     let mut output = fixture.output.clone();
     output.handoff.scope.assignment_id = "assignment-other".to_owned();
-    expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
         &fixture.prepared,
         &output,
         &fixture.bundle,
@@ -645,9 +1059,11 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         None,
         "evaluation_handoff_inconsistent",
     );
+
     let mut output = fixture.output.clone();
     output.artifact.coverage.eligible_pairs += 1;
-    expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
         &fixture.prepared,
         &output,
         &fixture.bundle,
@@ -657,123 +1073,6 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         "evaluation_handoff_inconsistent",
     );
 
-    // Bundle scope does not match the prepared run scope.
-    let mut bundle = fixture.bundle.clone();
-    bundle.scope.assignment_id = "assignment-other".to_owned();
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_scope_mismatch",
-    );
-    let mut bundle = fixture.bundle.clone();
-    bundle.scope.cohort_ids.push("cohort-2".to_owned());
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_scope_mismatch",
-    );
-    let mut bundle = fixture.bundle.clone();
-    bundle.scope.cross_cohort_authorized = true;
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_scope_mismatch",
-    );
-
-    // Bundle-level validation defect (missing companion metadata).
-    let mut bundle = fixture.bundle.clone();
-    bundle.metadata.remove(REVERSED_PAIR_EXAMPLE);
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_bundle_invalid",
-    );
-
-    // Bundle-only schema-valid mutation whose content hash disagrees with the
-    // prepared snapshot file.
-    let adjudication_id = fixture
-        .fixture
-        .example(REVERSED_PAIR_EXAMPLE)
-        .adjudication_id
-        .clone();
-    let fake_hash = sha256_hex(b"synthetic mismatched content");
-    let mut bundle = fixture.bundle.clone();
-    manifest_entry_mut(
-        &mut bundle,
-        REVERSED_PAIR_EXAMPLE,
-        ExchangeSide::Left,
-        "syn2-file-001",
-    )
-    .content_sha256 = fake_hash.clone();
-    gold_span_mut(
-        &mut bundle,
-        &adjudication_id,
-        ExchangeSide::Left,
-        "syn2-file-001",
-    )
-    .content_sha256 = fake_hash;
-    bundle.bundle_version = "1.0.0+case-hash-mismatch".to_owned();
-    let bundle = bundle
-        .seal()
-        .expect("hash-changed bundle remains valid under bundle-only validation");
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_content_manifest_mismatch",
-    );
-
-    // Bundle-only schema-valid mutation whose file identity disagrees with the
-    // prepared snapshot file.
-    let mut bundle = fixture.bundle.clone();
-    manifest_entry_mut(
-        &mut bundle,
-        REVERSED_PAIR_EXAMPLE,
-        ExchangeSide::Right,
-        "syn2-file-002",
-    )
-    .file_id = "syn2-file-999".to_owned();
-    gold_span_mut(
-        &mut bundle,
-        &adjudication_id,
-        ExchangeSide::Right,
-        "syn2-file-002",
-    )
-    .file_id = "syn2-file-999".to_owned();
-    bundle.bundle_version = "1.0.0+case-file-identity-mismatch".to_owned();
-    let bundle = bundle
-        .seal()
-        .expect("renamed bundle remains valid under bundle-only validation");
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_content_manifest_mismatch",
-    );
-
-    // Authorized source bytes no longer match the declared immutable digest.
     let mut tampered = build_resolver_with(
         &fixture.fixture,
         &fixture.bundle,
@@ -786,7 +1085,7 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
             }
         },
     );
-    expect_error(
+    expect_projection_error_for(
         &fixture.prepared,
         &fixture.output,
         &fixture.bundle,
@@ -796,131 +1095,98 @@ fn projection_rejects_snapshot_scope_hash_and_offset_mismatches() {
         "evaluation_resolver_rejected",
     );
 
-    // Selecting a split whose exchange rows are populated but whose prepared
-    // submissions belong to other splits is rejected by split isolation.
-    expect_error(
+    // The development adapter rejects selecting the locked test split at
+    // preflight, before any content resolution.
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_preflight_projection_error(
         &fixture.prepared,
         &fixture.output,
         &fixture.bundle,
         &mut resolver,
         Split::Test,
         None,
-        "evaluation_off_split_submission",
+        "evaluation_test_split_rejected",
     );
 
-    // Recall references must match the verified snapshot/scope and label.
-    let mut bad_reference = reference_for(&fixture.prepared, "synthetic-reference");
-    bad_reference.input_snapshot_sha256 = other_digest;
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &fixture.bundle,
-        &mut resolver,
-        Split::Train,
-        Some(&bad_reference),
-        "evaluation_reference_mismatch",
-    );
-    let wrong_label = reference_for(&fixture.prepared, "wrong-reference-label");
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &fixture.bundle,
-        &mut resolver,
-        Split::Train,
-        Some(&wrong_label),
-        "evaluation_reference_mismatch",
-    );
-    let mut unknown_pair_reference =
-        reference_for(&fixture.prepared, "exhaustive-complete-enumeration");
-    unknown_pair_reference
-        .reference_pair_ids
-        .push("pair-outside-prepared-run".to_owned());
-    expect_error(
-        &fixture.prepared,
-        &fixture.output,
-        &fixture.bundle,
-        &mut resolver,
-        Split::Train,
-        Some(&unknown_pair_reference),
-        "evaluation_reference_mismatch",
-    );
-
-    // Offset mismatch: resealed bundle whose gold span cuts through a multibyte
-    // UTF-8 scalar is rejected against the authorized original content.
-    let multibyte = evaluation_fixture(
-        &[MULTIBYTE_EXAMPLE],
-        &[],
-        &FixtureRunOptions::exhaustive(),
-        false,
-    );
-    let example = multibyte.fixture.example(MULTIBYTE_EXAMPLE);
+    let synthetic = SyntheticFixture::load();
+    let example = synthetic.example(MULTIBYTE_EXAMPLE);
     let left_file = &example.left_files[0];
     let text = std::str::from_utf8(&left_file.bytes).expect("fixture content is valid UTF-8");
-    let multibyte_adjudication_id = example.adjudication_id.clone();
-    let multibyte_span = example
+    let adjudication_id = example.adjudication_id.clone();
+    let left_file_id = left_file.file_id.clone();
+    let left_span = example
         .adjudication
         .supporting_spans
         .iter()
-        .find(|span| span.side == ExchangeSide::Left && span.file_id == left_file.file_id)
+        .find(|span| span.side == ExchangeSide::Left && span.file_id == left_file_id)
         .expect("multibyte left gold span");
-    let start = multibyte_span.start_byte as usize;
-    let end = multibyte_span.end_byte as usize;
+    let start = left_span.start_byte as usize;
+    let end = left_span.end_byte as usize;
     let interior = (start..end)
         .find(|&index| !text.is_char_boundary(index))
         .expect("fixture gold span contains a multibyte character");
-    let mut resolver = multibyte.resolver.clone();
     for mutate_end in [false, true] {
-        let mut bundle = multibyte.bundle.clone();
-        let target = gold_span_mut(
-            &mut bundle,
-            &multibyte_adjudication_id,
-            ExchangeSide::Left,
-            &left_file.file_id,
+        let annotation_id = adjudication_id.clone();
+        let file_id = left_file_id.clone();
+        let multibyte = evaluation_fixture_with(
+            &[MULTIBYTE_EXAMPLE],
+            &[],
+            &FixtureRunOptions::exhaustive(),
+            false,
+            move |parts| {
+                let annotation = parts
+                    .annotations
+                    .get_mut(&annotation_id)
+                    .expect("multibyte adjudication exists");
+                let span = annotation
+                    .supporting_spans
+                    .iter_mut()
+                    .find(|span| span.side == ExchangeSide::Left && span.file_id == file_id)
+                    .expect("multibyte left span exists");
+                if mutate_end {
+                    span.end_byte = interior as u64;
+                } else {
+                    span.start_byte = interior as u64;
+                }
+            },
         );
-        if mutate_end {
-            target.end_byte = interior as u64;
-        } else {
-            target.start_byte = interior as u64;
-        }
-        bundle.bundle_version = format!(
-            "1.0.0+case-utf8-offset-{}",
-            if mutate_end { "end" } else { "start" }
-        );
-        let bundle = bundle
-            .seal()
-            .expect("interior UTF-8 offset remains valid under bundle-only schema");
-        let error = expect_error(
+        let mut projected = fresh_package_projection(&multibyte);
+        let error = match EvaluationInput::new(
             &multibyte.prepared,
             &multibyte.output,
-            &bundle,
-            &mut resolver,
+            &multibyte.bundle,
             Split::Train,
+            projected.resolver_mut(),
             None,
-            "evaluation_span_utf8_boundary",
-        );
+        ) {
+            Ok(_) => panic!("interior UTF-8 offset must be rejected"),
+            Err(error) => error,
+        };
+        assert_typed_error(&error, "evaluation_span_utf8_boundary");
         assert!(error.message.contains("UTF-8"));
+        assert!(
+            !projected.resolver().access_log().is_empty(),
+            "UTF-8 boundary validation needs resolved content after preflight"
+        );
     }
 
-    // Offset mismatch: gold span beyond the file's raw length is rejected by
-    // bundle validation before projection.
-    let mut bundle = multibyte.bundle.clone();
-    gold_span_mut(
-        &mut bundle,
-        &multibyte_adjudication_id,
-        ExchangeSide::Left,
-        &left_file.file_id,
-    )
-    .end_byte = left_file.byte_length + 1;
-    let error = expect_error(
-        &multibyte.prepared,
-        &multibyte.output,
-        &bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_bundle_invalid",
-    );
-    assert!(error.message.contains("gold_span_out_of_bounds"));
+    let out_of_bounds_id = adjudication_id.clone();
+    let out_of_bounds_file = left_file_id.clone();
+    let left_length = left_file.byte_length;
+    let mut parts = package_build_parts(&synthetic, &[(MULTIBYTE_EXAMPLE, Split::Train)], &[]);
+    let annotation = parts
+        .annotations
+        .get_mut(&out_of_bounds_id)
+        .expect("multibyte adjudication exists");
+    let span = annotation
+        .supporting_spans
+        .iter_mut()
+        .find(|span| span.side == ExchangeSide::Left && span.file_id == out_of_bounds_file)
+        .expect("multibyte left span exists");
+    span.end_byte = left_length + 1;
+    let error = build_package_parts(&parts)
+        .expect_err("gold span beyond file length must fail canonical package validation");
+    assert_eq!(error, DatasetError::InvalidInput("gold_span_out_of_bounds"));
 }
 
 #[test]
@@ -966,8 +1232,6 @@ fn coverage_reference_ids_keep_known_unknown_empty_and_full_pair_counts() {
         input.exhaustive_reference_pair_count.unwrap()
     );
 
-    // Candidate mode without a caller reference: recall is unknown (not an
-    // empty validated reference), while post-budget coverage counts are kept.
     let unknown = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
         &[],
@@ -1038,8 +1302,6 @@ fn coverage_reference_ids_keep_known_unknown_empty_and_full_pair_counts() {
         assert!(!input.candidate_evaluated_ids.contains(*example_id));
     }
 
-    // Candidate mode with an explicit empty caller reference: known-empty
-    // reference projects Some(empty set), distinct from None/unknown.
     let empty_reference = ExhaustiveRecallReference::for_prepared(
         &unknown.prepared,
         Vec::new(),
@@ -1047,16 +1309,8 @@ fn coverage_reference_ids_keep_known_unknown_empty_and_full_pair_counts() {
     );
     let empty_output =
         run_lexical_with_reference(&unknown.prepared, &unknown.manifest, &empty_reference);
-    let mut resolver = unknown.resolver.clone();
-    let empty_input = EvaluationInput::new(
-        &unknown.prepared,
-        &empty_output,
-        &unknown.bundle,
-        Split::Train,
-        &mut resolver,
-        Some(&empty_reference),
-    )
-    .expect("explicit empty recall reference projects as an empty known set");
+    let empty_input = project_fixture_with(&unknown, &empty_output, Some(&empty_reference))
+        .expect("explicit empty recall reference projects as an empty known set");
     assert_eq!(
         empty_input.exhaustive_reference_ids,
         Some(BTreeSet::<&str>::new())
@@ -1093,9 +1347,6 @@ fn coverage_reference_ids_keep_known_unknown_empty_and_full_pair_counts() {
         CandidateRecall::Unknown { .. }
     ));
 
-    // Candidate mode with a known full reference: exchange IDs are mapped while
-    // total and unmapped reference pair counts are preserved, and recall uses
-    // post-budget evaluated pairs.
     let known = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
         &[],
@@ -1182,8 +1433,6 @@ fn coverage_reference_ids_keep_known_unknown_empty_and_full_pair_counts() {
 
 #[test]
 fn partial_and_not_evaluated_pairs_are_projected_without_fabricated_scores() {
-    // A real preparation exclusion on syn2-sub-001 yields a partial pair while
-    // the valid syn2-file-001/syn2-file-002 content still projects evidence.
     let partial = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE],
         &[],
@@ -1261,9 +1510,16 @@ fn partial_and_not_evaluated_pairs_are_projected_without_fabricated_scores() {
     assert_eq!(predicted.len(), 2 * pair.evidence.len());
     assert!(!predicted.is_empty());
 
-    // A real post-budget not_evaluated pair carries no evidence, no outcome
-    // score, and no raw score entry; the evaluator must skip it rather than
-    // fabricate a zero score.
+    let partial_view = evaluate_fixture_real(&partial, Split::Train)
+        .expect("real evaluator must preserve partial pair status");
+    assert_full_coverage_ledger(&partial_view, false);
+    assert_eq!(partial_view.coverage.ledger.get("partial_pairs"), Some(&1));
+    assert_eq!(
+        partial_view.coverage.ledger.get("not_evaluated_pairs"),
+        Some(&0)
+    );
+    assert_no_scoreless_metric_fabrication(&partial_view);
+
     let candidate = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
         &[],
@@ -1351,25 +1607,17 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
                 && reference.as_str() == "synthetic-reference-drift"
     ));
 
-    let mut resolver = fixture.resolver.clone();
-    let exact = EvaluationInput::new(
-        &fixture.prepared,
-        &output,
-        &fixture.bundle,
-        Split::Train,
-        &mut resolver,
-        Some(&first),
-    )
-    .expect("exact bound reference projects");
+    let exact = project_fixture_with(&fixture, &output, Some(&first))
+        .expect("exact bound reference projects");
     assert_eq!(exact.recall_reference_binding, Some(binding));
     assert_eq!(exact.exhaustive_reference_pair_count, Some(3));
+    assert_eq!(exact.exhaustive_reference_complete, Some(false));
     assert_eq!(
         exact.exhaustive_reference_mapped_pair_count.unwrap()
             + exact.exhaustive_reference_unmapped_pair_count.unwrap(),
         3
     );
 
-    // Caller-provided pair order may differ; canonical set identity still matches.
     let mut reversed_ids = first_ids.clone();
     reversed_ids.reverse();
     let reordered = ExhaustiveRecallReference::for_prepared(
@@ -1377,20 +1625,10 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
         reversed_ids,
         "synthetic-reference-drift",
     );
-    let mut resolver = fixture.resolver.clone();
-    let reordered_input = EvaluationInput::new(
-        &fixture.prepared,
-        &output,
-        &fixture.bundle,
-        Split::Train,
-        &mut resolver,
-        Some(&reordered),
-    )
-    .expect("same canonical reference set in different caller order projects");
+    let reordered_input = project_fixture_with(&fixture, &output, Some(&reordered))
+        .expect("same canonical reference set in different caller order projects");
     assert_eq!(reordered_input.recall_reference_binding, Some(binding));
 
-    // Same label, snapshot, scope, and count with different membership must be
-    // rejected even though exhaustive recall also reports 1.0 for the replacement.
     let replacement_ids = vec![
         eligible[0].clone(),
         eligible[1].clone(),
@@ -1401,8 +1639,8 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
         replacement_ids,
         "synthetic-reference-drift",
     );
-    let mut resolver = fixture.resolver.clone();
-    expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
         &fixture.prepared,
         &output,
         &fixture.bundle,
@@ -1412,8 +1650,28 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
         "evaluation_reference_mismatch",
     );
 
-    // Duplicate pair identifiers are rejected by pipeline binding and by
-    // projection validation even when no reference was bound to the output.
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
+        &fixture.prepared,
+        &output,
+        &fixture.bundle,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_reference_mismatch",
+    );
+
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
+        &fixture.prepared,
+        &fixture.output,
+        &fixture.bundle,
+        &mut resolver,
+        Split::Train,
+        Some(&first),
+        "evaluation_reference_mismatch",
+    );
+
     let mut duplicate_ids = eligible.clone();
     duplicate_ids.push(eligible[0].clone());
     let duplicate = ExhaustiveRecallReference::for_prepared(
@@ -1427,8 +1685,8 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
     assert_eq!(pipeline_error.code, "recall_reference_invalid");
     assert!(!pipeline_error.message.is_empty());
 
-    let mut resolver = fixture.resolver.clone();
-    expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_preflight_projection_error(
         &fixture.prepared,
         &fixture.output,
         &fixture.bundle,
@@ -1438,8 +1696,6 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
         "evaluation_reference_mismatch",
     );
 
-    // A frozen binding whose canonical membership drifted from its digest is
-    // rejected even when the caller supplies no reference.
     let mut drifted = output.clone();
     drifted
         .handoff
@@ -1448,8 +1704,8 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
         .expect("bound output has a frozen recall reference")
         .pair_ids
         .pop();
-    let mut resolver = fixture.resolver.clone();
-    expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_projection_error_for(
         &fixture.prepared,
         &drifted,
         &fixture.bundle,
@@ -1459,13 +1715,11 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
         "evaluation_reference_mismatch",
     );
 
-    // Duplicate exchange example identifiers fail bundle validation before
-    // projection rather than silently collapsing rows in the join.
     let mut duplicate_bundle = fixture.bundle.clone();
     let duplicate_row = duplicate_bundle.exchange.examples[0].clone();
     duplicate_bundle.exchange.examples.push(duplicate_row);
-    let mut resolver = fixture.resolver.clone();
-    let bundle_error = expect_error(
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_preflight_projection_error(
         &fixture.prepared,
         &fixture.output,
         &duplicate_bundle,
@@ -1474,36 +1728,37 @@ fn reference_identity_drift_and_duplicate_reference_ids_are_rejected() {
         None,
         "evaluation_bundle_invalid",
     );
-    assert!(
-        bundle_error.message.contains("duplicate_example_id"),
-        "bundle rejection must name duplicate_example_id: {}",
-        bundle_error.message
-    );
 }
 
 #[test]
-fn split_contamination_rejects_off_split_prepared_submissions() {
-    let fixture = SyntheticFixture::load();
-    let bundle = build_bundle_with_splits(
-        &fixture,
+fn split_contamination_rejects_off_split_and_test_submissions_before_resolver() {
+    let synthetic = SyntheticFixture::load();
+    let mixed_package = canonical_package_fixture(
+        &synthetic,
         &[
             (REVERSED_PAIR_EXAMPLE, Split::Train),
-            (CODE_PAIR_EXAMPLE, Split::Test),
+            (CODE_PAIR_EXAMPLE, Split::Calibration),
         ],
         &[],
     );
+    let projected = project_development_package_files(&mixed_package.subset_files)
+        .expect("train/calibration development package must project");
+    let bundle = projected.into_parts().0;
 
-    // Control: a prepared population restricted to the selected split is
-    // isolated even though the bundle also contains an off-split row.
     let (train_prepared, train_manifest) = build_prepared(
-        &fixture,
+        &synthetic,
         &[REVERSED_PAIR_EXAMPLE],
         &FixtureRunOptions::exhaustive(),
     );
-    verify_evaluation_split_isolation(&train_prepared, &bundle, Split::Train)
+    verify_evaluation_preflight(&train_prepared, &bundle, Split::Train, None)
         .expect("selected split without off-split submissions is isolated");
     let train_output = run_lexical(&train_prepared, &train_manifest);
-    let mut resolver = build_resolver(&fixture, &bundle);
+    let mut resolver = CountingResolver::new(
+        project_development_package_files(&mixed_package.subset_files)
+            .expect("fresh mixed package projection")
+            .into_parts()
+            .1,
+    );
     EvaluationInput::new(
         &train_prepared,
         &train_output,
@@ -1514,22 +1769,24 @@ fn split_contamination_rejects_off_split_prepared_submissions() {
     )
     .expect("isolated selected split projects");
 
-    // A prepared population that includes submissions assigned by the bundle
-    // to Test must be rejected before analysis and by projection preflight.
     let (contaminated_prepared, contaminated_manifest) = build_prepared(
-        &fixture,
+        &synthetic,
         &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
         &FixtureRunOptions::exhaustive(),
     );
     let preflight =
-        verify_evaluation_split_isolation(&contaminated_prepared, &bundle, Split::Train)
+        verify_evaluation_preflight(&contaminated_prepared, &bundle, Split::Train, None)
             .expect_err("prepared population with off-split submissions must be rejected");
-    assert_eq!(preflight.code, "evaluation_off_split_submission");
-    assert!(!preflight.message.is_empty());
+    assert_typed_error(&preflight, "evaluation_off_split_submission");
 
     let contaminated_output = run_lexical(&contaminated_prepared, &contaminated_manifest);
-    let mut resolver = build_resolver(&fixture, &bundle);
-    let projection_error = expect_error(
+    let mut resolver = CountingResolver::new(
+        project_development_package_files(&mixed_package.subset_files)
+            .expect("fresh mixed package projection")
+            .into_parts()
+            .1,
+    );
+    expect_preflight_projection_error(
         &contaminated_prepared,
         &contaminated_output,
         &bundle,
@@ -1538,54 +1795,109 @@ fn split_contamination_rejects_off_split_prepared_submissions() {
         None,
         "evaluation_off_split_submission",
     );
-    assert_eq!(projection_error.code, "evaluation_off_split_submission");
+
+    let test_package = canonical_package_fixture(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    let mut included = project_package_files(&test_package.full_files)
+        .expect("included-splits projection preserves test rows");
+    expect_package_preflight_error(
+        &train_prepared,
+        &train_manifest,
+        &mut included,
+        Split::Train,
+        "evaluation_test_split_rejected",
+    );
+
+    let mut development = project_development_package_files(&test_package.subset_files)
+        .expect("development subset omits test rows");
+    expect_package_preflight_error(
+        &train_prepared,
+        &train_manifest,
+        &mut development,
+        Split::Test,
+        "evaluation_test_split_rejected",
+    );
+    let mut development = project_development_package_files(&test_package.subset_files)
+        .expect("fresh development subset projection");
+    expect_package_preflight_error(
+        &train_prepared,
+        &train_manifest,
+        &mut development,
+        Split::Calibration,
+        "evaluation_off_split_submission",
+    );
+
+    let bundle_with_test = build_bundle_with_splits(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    assert!(
+        bundle_with_test
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Test)
+    );
+    let mut resolver = CountingResolver::new(
+        project_package_files(&test_package.full_files)
+            .expect("fresh included package projection")
+            .into_parts()
+            .1,
+    );
+    expect_real_preflight_error(
+        &train_prepared,
+        &train_manifest,
+        &bundle_with_test,
+        &mut resolver,
+        Split::Train,
+        None,
+        "evaluation_test_split_rejected",
+    );
 }
 
 #[test]
 fn real_evaluator_reports_asymmetric_swapped_file_evidence_counts_and_iou() {
-    let mut fixture = evaluation_fixture(
+    let synthetic = SyntheticFixture::load();
+    let example = synthetic.example(REVERSED_PAIR_EXAMPLE);
+    let adjudication_id = example.adjudication_id.clone();
+    let right_file_bytes = synthetic.submissions["syn2-sub-002"].files[0].bytes.clone();
+    let fixture = evaluation_fixture_with(
         &[REVERSED_PAIR_EXAMPLE],
         &[REVERSED_PAIR_EXAMPLE],
         &FixtureRunOptions::exhaustive(),
         true,
+        move |parts| {
+            let annotation = parts
+                .annotations
+                .get_mut(&adjudication_id)
+                .expect("reversed adjudication exists");
+            annotation
+                .supporting_spans
+                .retain(|span| span.side == ExchangeSide::Left);
+            assert_eq!(annotation.supporting_spans.len(), 1);
+            let span = &mut annotation.supporting_spans[0];
+            assert_eq!(span.side, ExchangeSide::Left);
+            assert_eq!(span.file_id, "syn2-file-002");
+            let text = std::str::from_utf8(&right_file_bytes).expect("fixture content is UTF-8");
+            let mut trimmed_end = span.end_byte - 48;
+            while trimmed_end > span.start_byte && !text.is_char_boundary(trimmed_end as usize) {
+                trimmed_end -= 1;
+            }
+            assert!(trimmed_end > span.start_byte);
+            assert!(text.is_char_boundary(trimmed_end as usize));
+            span.end_byte = trimmed_end;
+        },
     );
-    let adjudication_id = fixture
-        .fixture
-        .example(REVERSED_PAIR_EXAMPLE)
-        .adjudication_id
-        .clone();
-    let file_002_bytes = fixture.fixture.submissions["syn2-sub-002"].files[0]
-        .bytes
-        .clone();
-    {
-        let adjudication = fixture
-            .bundle
-            .adjudications
-            .get_mut(&adjudication_id)
-            .expect("reversed fixture adjudication exists");
-        adjudication
-            .supporting_spans
-            .retain(|span| span.side == ExchangeSide::Left);
-        assert_eq!(adjudication.supporting_spans.len(), 1);
-        let span = &mut adjudication.supporting_spans[0];
-        assert_eq!(span.side, ExchangeSide::Left);
-        assert_eq!(span.file_id, "syn2-file-002");
-        let text = std::str::from_utf8(&file_002_bytes).expect("fixture content is UTF-8");
-        let mut trimmed_end = span.end_byte - 48;
-        while trimmed_end > span.start_byte && !text.is_char_boundary(trimmed_end as usize) {
-            trimmed_end -= 1;
-        }
-        assert!(trimmed_end > span.start_byte);
-        assert!(text.is_char_boundary(trimmed_end as usize));
-        span.end_byte = trimmed_end;
-    }
-    fixture.bundle.bundle_version = "1.0.0+case-asymmetric-swapped-evidence".to_owned();
-    let sealed = fixture
-        .bundle
-        .clone()
-        .seal()
-        .expect("asymmetric swapped fixture bundle seals");
-    fixture.bundle = sealed;
 
     let input = project(&fixture);
     let join = input
@@ -1639,7 +1951,7 @@ fn real_evaluator_reports_asymmetric_swapped_file_evidence_counts_and_iou() {
 }
 
 #[test]
-fn real_evaluator_distinguishes_scoreless_retrieval_from_genuine_budget_omissions() {
+fn real_evaluator_distinguishes_scoreless_retrieval_from_budget_omissions() {
     let exhaustive = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
         &[REVERSED_PAIR_EXAMPLE],
@@ -1665,10 +1977,13 @@ fn real_evaluator_distinguishes_scoreless_retrieval_from_genuine_budget_omission
         exhaustive_view.exclusions_not_evaluated,
         exhaustive_examples.len()
     );
+    assert_full_coverage_ledger(&exhaustive_view, true);
     assert_eq!(
-        exhaustive_view.average_precision,
-        RealMetricView::new(None, 0, "insufficient_data")
+        evaluation_map_string(&exhaustive_view.coverage.retrieval_coverage, "status"),
+        "not_applicable"
     );
+    assert_eq!(exhaustive_view.coverage.mode, "exhaustive");
+    assert_no_scoreless_metric_fabrication(&exhaustive_view);
 
     let candidate = evaluation_fixture(
         &[EXACT_DUPLICATE_EXAMPLE, REVERSED_PAIR_EXAMPLE],
@@ -1720,9 +2035,23 @@ fn real_evaluator_distinguishes_scoreless_retrieval_from_genuine_budget_omission
     );
     assert_eq!(candidate_view.n_usable, 0);
     assert_eq!(candidate_view.exclusions_not_evaluated, all_examples.len());
+    assert_full_coverage_ledger(&candidate_view, false);
+    assert!(
+        candidate_view
+            .coverage
+            .ledger
+            .get("not_evaluated_reason_budget")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "budget omissions must preserve their reason count"
+    );
     assert_eq!(
-        candidate_view.average_precision,
-        RealMetricView::new(None, 0, "insufficient_data")
+        candidate_view.coverage.ledger.get("not_evaluated_pairs"),
+        candidate_view
+            .coverage
+            .ledger
+            .get("not_evaluated_reason_budget")
     );
     assert_eq!(candidate_view.coverage.mode, "candidate");
     assert_eq!(candidate_view.coverage.status, "incomplete_coverage");
@@ -1736,15 +2065,228 @@ fn real_evaluator_distinguishes_scoreless_retrieval_from_genuine_budget_omission
     );
     assert_coverage_recall(
         &candidate_view.coverage.copying_positive_recall,
-        Some(0.5),
+        None,
         2,
-        "ok",
+        "unknown",
     );
-    assert_eq!(candidate_view.coverage.missed_positive_count, Some(1));
+    assert_eq!(candidate_view.coverage.missed_positive_count, None);
+    assert_eq!(candidate_view.coverage.missed_positive_ids, None);
+    let retrieval = evaluation_map(&candidate_view.coverage.retrieval_coverage);
     assert_eq!(
-        candidate_view.coverage.missed_positive_ids,
-        Some(vec![REVERSED_PAIR_EXAMPLE.to_owned()])
+        evaluation_map_integer(
+            &candidate_view.coverage.retrieval_coverage,
+            "reference_pairs"
+        ),
+        6
     );
+    assert_eq!(
+        evaluation_map_integer(
+            &candidate_view.coverage.retrieval_coverage,
+            "evaluated_reference_pairs"
+        ),
+        evaluated_pairs as i64
+    );
+    assert!(retrieval.contains_key("retrieved_examples"));
+    assert_no_scoreless_metric_fabrication(&candidate_view);
+}
+
+#[test]
+fn real_evaluator_preserves_true_zero_predictions_and_reason_counts() {
+    let unrelated_example = "syn2-ex-013";
+    let fixture = evaluation_fixture(
+        &[unrelated_example],
+        &[],
+        &FixtureRunOptions::exhaustive(),
+        false,
+    );
+    let input = project(&fixture);
+    assert!(input.candidate_evaluated_ids.contains(unrelated_example));
+    assert!(
+        input
+            .predicted_spans
+            .get(unrelated_example)
+            .expect("evaluated predicted span key present")
+            .is_empty()
+    );
+    assert!(
+        !input
+            .gold_spans
+            .get(unrelated_example)
+            .expect("gold span key present")
+            .is_empty()
+    );
+    let expected = expected_evidence_metrics(&input, &input.candidate_evaluated_ids);
+    assert_eq!(expected.predicted_spans, 0);
+    assert_eq!(expected.span_recall, Some(0.0));
+    assert_eq!(expected.span_precision, None);
+
+    let view = evaluate_fixture_real(&fixture, Split::Train)
+        .expect("true-zero predictions must remain evaluable");
+    assert_eq!(view.evidence_status, "ok");
+    assert_eq!(view.evidence.predicted_spans, 0);
+    assert_eq!(view.evidence.span_recall, Some(0.0));
+    assert_eq!(
+        view.evidence_excluded_missing_prediction_examples,
+        Some(0),
+        "an explicit empty prediction is not a missing-output exclusion"
+    );
+    assert_eq!(view.evidence_excluded_skipped_gold_examples, Some(0));
+    assert!(view.evidence_exclusion_reason_counts.is_empty());
+    assert_evidence_matches(&view.evidence, &expected);
+    assert_full_coverage_ledger(&view, true);
+    for reason in CoverageReason::ALL {
+        assert_eq!(
+            view.coverage
+                .ledger
+                .get(&format!("not_evaluated_reason_{}", reason.as_str())),
+            Some(&0),
+            "zero reason count `{}` must be preserved explicitly",
+            reason.as_str()
+        );
+    }
+}
+
+#[test]
+fn real_evaluator_preserves_evidence_exclusion_counts() {
+    let fixture = evaluation_fixture(
+        &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::candidate(Some(1)),
+        false,
+    );
+    let input = project(&fixture);
+    assert_eq!(input.candidate_evaluated_ids.len(), 1);
+    let skipped = input
+        .outcomes
+        .iter()
+        .find(|(_, outcome)| outcome.status == PairStatus::NotEvaluated)
+        .map(|(example_id, _)| *example_id)
+        .expect("pair budget 1 leaves one exchange example without predictions");
+    assert!(
+        !input
+            .gold_spans
+            .get(skipped)
+            .expect("skipped gold span key present")
+            .is_empty(),
+        "skipped example must carry real gold evidence"
+    );
+    let evaluated_gold: usize = input
+        .candidate_evaluated_ids
+        .iter()
+        .map(|example_id| input.gold_spans.get(example_id).map_or(0, Vec::len))
+        .sum();
+    let evaluated_predicted: usize = input
+        .candidate_evaluated_ids
+        .iter()
+        .map(|example_id| input.predicted_spans.get(example_id).map_or(0, Vec::len))
+        .sum();
+
+    let view = evaluate_fixture_real(&fixture, Split::Train)
+        .expect("real evaluator must preserve typed evidence exclusions");
+    assert_eq!(view.evidence_status, "ok");
+    assert_eq!(view.evidence.gold_spans, evaluated_gold);
+    assert_eq!(view.evidence.predicted_spans, evaluated_predicted);
+    assert_eq!(
+        view.evidence_excluded_skipped_gold_examples,
+        Some(1),
+        "skipped gold example must be counted, not silently dropped"
+    );
+    assert_eq!(view.evidence_excluded_missing_prediction_examples, Some(0));
+    assert_eq!(
+        view.evidence_exclusion_reason_counts,
+        BTreeMap::from([("skipped_gold".to_owned(), 1u64)])
+    );
+    assert_no_scoreless_metric_fabrication(&view);
+}
+
+#[test]
+fn real_evaluator_requires_complete_references_and_determinate_labels() {
+    let fixture = evaluation_fixture(
+        &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::candidate(Some(1)),
+        false,
+    );
+    let eligible = all_eligible_pair_ids(&fixture.prepared);
+    assert_eq!(eligible.len(), 6);
+    let subset_ids: Vec<String> = eligible.iter().take(3).cloned().collect();
+    let incomplete = ExhaustiveRecallReference::for_prepared(
+        &fixture.prepared,
+        subset_ids,
+        "synthetic-incomplete-reference",
+    );
+    let output = run_lexical_with_reference(&fixture.prepared, &fixture.manifest, &incomplete);
+    let input = project_fixture_with(&fixture, &output, Some(&incomplete))
+        .expect("exact incomplete reference projection must succeed");
+    assert_eq!(input.exhaustive_reference_pair_count, Some(3));
+    assert_eq!(input.exhaustive_reference_complete, Some(false));
+    let mut projected = fresh_package_projection(&fixture);
+    let options = evaluation_options(&fixture.manifest, Some(&incomplete));
+    let report = run_package_evaluation(
+        &fixture.prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        None,
+        None,
+    )
+    .expect("real evaluator must disclose incomplete reference coverage");
+    let view = real_evaluation_view(report);
+    assert_eq!(view.coverage.recall.value, None);
+    assert_eq!(view.coverage.recall.status, "unknown");
+    assert_eq!(view.coverage.copying_positive_recall.value, None);
+    assert_eq!(view.coverage.copying_positive_recall.status, "unknown");
+    assert_eq!(view.coverage.missed_positive_count, None);
+    assert_eq!(view.coverage.missed_positive_ids, None);
+    assert_no_scoreless_metric_fabrication(&view);
+
+    let empty = ExhaustiveRecallReference::for_prepared(
+        &fixture.prepared,
+        Vec::new(),
+        "synthetic-empty-reference",
+    );
+    let empty_output = run_lexical_with_reference(&fixture.prepared, &fixture.manifest, &empty);
+    let empty_input = project_fixture_with(&fixture, &empty_output, Some(&empty))
+        .expect("exact empty reference projection must succeed");
+    assert_eq!(empty_input.exhaustive_reference_pair_count, Some(0));
+    assert_eq!(empty_input.exhaustive_reference_complete, Some(false));
+    assert_eq!(empty_input.exhaustive_reference_mapped_complete, Some(true));
+    assert_eq!(
+        empty_input.exhaustive_reference_labels_determinate,
+        Some(true)
+    );
+    assert_eq!(
+        empty_input.exhaustive_reference_indeterminate_label_pair_count,
+        Some(0)
+    );
+
+    let uncertain = evaluation_fixture(
+        &["syn2-ex-017"],
+        &[],
+        &FixtureRunOptions::candidate(Some(1)),
+        true,
+    );
+    let uncertain_input = project(&uncertain);
+    assert_eq!(
+        uncertain_input.exhaustive_reference_labels_determinate,
+        Some(false)
+    );
+    assert!(
+        uncertain_input
+            .exhaustive_reference_indeterminate_label_pair_count
+            .is_some_and(|count| count >= 1)
+    );
+    assert_eq!(uncertain_input.exhaustive_reference_positive_count, Some(0));
+    let uncertain_view = evaluate_fixture_real(&uncertain, Split::Train)
+        .expect("real evaluator must report indeterminate labels as unknown");
+    assert_eq!(uncertain_view.coverage.copying_positive_recall.value, None);
+    assert_eq!(
+        uncertain_view.coverage.copying_positive_recall.status,
+        "unknown"
+    );
+    assert_eq!(uncertain_view.coverage.missed_positive_count, None);
+    assert_eq!(uncertain_view.coverage.missed_positive_ids, None);
+    assert_no_scoreless_metric_fabrication(&uncertain_view);
 }
 
 #[test]
@@ -1763,6 +2305,19 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
         Some(4)
     );
     assert_eq!(known_input.exhaustive_reference_positive_count, Some(1));
+    assert_eq!(known_input.exhaustive_reference_complete, Some(true));
+    assert_eq!(
+        known_input.exhaustive_reference_mapped_complete,
+        Some(false)
+    );
+    assert_eq!(
+        known_input.exhaustive_reference_labels_determinate,
+        Some(false)
+    );
+    assert_eq!(
+        known_input.exhaustive_reference_indeterminate_label_pair_count,
+        Some(0)
+    );
     let evaluated_pairs = known_input.coverage.evaluated_pairs as usize;
     let evaluated_positive = if known_input
         .outcomes
@@ -1783,6 +2338,7 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
     );
     let known_view = evaluate_fixture_real(&known, Split::Train)
         .expect("real evaluator must succeed with a full reference");
+    assert_full_coverage_ledger(&known_view, false);
     assert_eq!(known_view.coverage.mode, "candidate");
     assert_eq!(known_view.coverage.status, "incomplete_coverage");
     assert_coverage_recall(
@@ -1793,23 +2349,12 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
     );
     assert_coverage_recall(
         &known_view.coverage.copying_positive_recall,
-        Some(evaluated_positive as f64),
+        None,
         1,
-        "ok",
+        "unknown",
     );
-    assert_eq!(
-        known_view.coverage.missed_positive_count,
-        Some(1 - evaluated_positive)
-    );
-    let expected_missed = if evaluated_positive == 1 {
-        Vec::new()
-    } else {
-        vec![REVERSED_PAIR_EXAMPLE.to_owned()]
-    };
-    assert_eq!(
-        known_view.coverage.missed_positive_ids,
-        Some(expected_missed)
-    );
+    assert_eq!(known_view.coverage.missed_positive_count, None);
+    assert_eq!(known_view.coverage.missed_positive_ids, None);
     assert_eq!(
         known_view
             .coverage
@@ -1838,6 +2383,25 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
             .get("candidate_evaluated_reference_positive_count"),
         Some(&(evaluated_positive as i64))
     );
+    assert_eq!(
+        known_view
+            .coverage
+            .ledger
+            .get("exhaustive_reference_mapped_pair_count"),
+        Some(&2)
+    );
+    assert_eq!(
+        known_view
+            .coverage
+            .ledger
+            .get("exhaustive_reference_unmapped_pair_count"),
+        Some(&4)
+    );
+    assert_eq!(
+        evaluation_map_string(&known_view.coverage.retrieval_coverage, "status"),
+        "ok"
+    );
+    assert_no_scoreless_metric_fabrication(&known_view);
 
     let unknown = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE, HARD_NEGATIVE_EXAMPLE],
@@ -1854,8 +2418,16 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
         unknown_input.candidate_evaluated_reference_positive_count,
         None
     );
+    assert_eq!(unknown_input.exhaustive_reference_complete, None);
+    assert_eq!(unknown_input.exhaustive_reference_mapped_complete, None);
+    assert_eq!(unknown_input.exhaustive_reference_labels_determinate, None);
+    assert_eq!(
+        unknown_input.exhaustive_reference_indeterminate_label_pair_count,
+        None
+    );
     let unknown_view = evaluate_fixture_real(&unknown, Split::Train)
         .expect("real evaluator must preserve unknown recall baseline");
+    assert_full_coverage_ledger(&unknown_view, false);
     assert_eq!(unknown_view.coverage.mode, "candidate");
     assert_eq!(unknown_view.coverage.status, "incomplete_coverage");
     assert_coverage_recall(&unknown_view.coverage.recall, None, 0, "unknown");
@@ -1872,28 +2444,38 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
         "candidate_evaluated_reference_pair_count",
         "exhaustive_reference_positive_count",
         "candidate_evaluated_reference_positive_count",
+        "exhaustive_reference_mapped_pair_count",
+        "exhaustive_reference_unmapped_pair_count",
     ] {
         assert!(
             !unknown_view.coverage.ledger.contains_key(key),
             "unknown baseline must not fabricate ledger key `{key}`"
         );
     }
+    assert_eq!(
+        evaluation_map_string(&unknown_view.coverage.retrieval_coverage, "status"),
+        "unknown"
+    );
+    assert_no_scoreless_metric_fabrication(&unknown_view);
 
     let empty_reference = ExhaustiveRecallReference::for_prepared(
         &unknown.prepared,
         Vec::new(),
         "synthetic-empty-reference",
     );
-    let mut resolver = unknown.resolver.clone();
-    let empty_view = run_real_evaluation(
+    let mut projected = fresh_package_projection(&unknown);
+    let options = evaluation_options(&unknown.manifest, Some(&empty_reference));
+    let empty_report = run_package_evaluation(
         &unknown.prepared,
-        &unknown.manifest,
-        &unknown.bundle,
+        options,
+        &mut projected,
         Split::Train,
-        &mut resolver,
-        Some(&empty_reference),
+        None,
+        None,
     )
     .expect("real evaluator must preserve an explicit empty recall baseline");
+    let empty_view = real_evaluation_view(empty_report);
+    assert_full_coverage_ledger(&empty_view, false);
     assert_eq!(empty_view.coverage.mode, "candidate");
     assert_eq!(empty_view.coverage.status, "incomplete_coverage");
     assert_coverage_recall(&empty_view.coverage.recall, None, 0, "insufficient_data");
@@ -1913,6 +2495,8 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
         "candidate_evaluated_reference_pair_count",
         "exhaustive_reference_positive_count",
         "candidate_evaluated_reference_positive_count",
+        "exhaustive_reference_mapped_pair_count",
+        "exhaustive_reference_unmapped_pair_count",
     ] {
         assert_eq!(
             empty_view.coverage.ledger.get(key),
@@ -1920,118 +2504,485 @@ fn real_evaluator_uses_full_pair_counts_and_split_positive_recall_with_baselines
             "explicit empty baseline must preserve zero ledger key `{key}`"
         );
     }
+    assert_no_scoreless_metric_fabrication(&empty_view);
 }
 
 #[test]
-fn real_evaluator_report_contains_no_raw_fixture_content() {
-    let fixture = evaluation_fixture(
-        &[REVERSED_PAIR_EXAMPLE, MULTIBYTE_EXAMPLE],
-        &[REVERSED_PAIR_EXAMPLE],
-        &FixtureRunOptions::exhaustive(),
-        true,
-    );
-    let view = evaluate_fixture_real(&fixture, Split::Train)
-        .expect("real evaluator run over real synthetic fixture must succeed");
-    assert!(!view.evaluator_version.is_empty());
-    let expected_snapshot = fixture
-        .prepared
-        .verify_input_snapshot_sha256()
-        .expect("prepared fixture snapshot verifies");
+fn real_evaluator_uses_verified_calibration_files_and_never_fabricates_quality() {
+    let synthetic = SyntheticFixture::load();
+    let package_files = calibration_package_files(&synthetic);
+    let generated = generate_calibration_files(&package_files);
+    assert!(generated.artifact_path.exists());
+    assert!(generated.quality_report_path.exists());
     assert_eq!(
-        view.content_snapshot_digest.as_str(),
-        expected_snapshot.as_str()
+        sha256_hex(&std::fs::read(&generated.artifact_path).unwrap()),
+        generated.artifact_sha256
     );
-    assert!(!view.rendered_report.is_empty());
-    assert!(!view.debug_report.is_empty());
-    for forbidden in [
-        "Synthetic long-form essay",
-        "salt marsh",
-        "café",
-        "🧭",
-        "courier left a note",
+    assert_eq!(
+        sha256_hex(&std::fs::read(&generated.quality_report_path).unwrap()),
+        generated.quality_report_sha256
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(&generated.scorer_path).unwrap()),
+        generated.scorer_sha256
+    );
+    assert!(!generated.artifact_id.is_empty());
+    assert_eq!(generated.version, "1.1.0");
+
+    let train_ids: Vec<&str> = CALIBRATION_PACKAGE_ROWS
+        .iter()
+        .filter(|(_, split)| *split == Split::Train)
+        .map(|(example_id, _)| *example_id)
+        .collect();
+    let calibration_version = generated.version.clone();
+    let (prepared, manifest) =
+        prepare_fixture_run(submissions_for(&synthetic, &train_ids), move |manifest| {
+            manifest.versions.calibration_version = Some(calibration_version);
+        });
+
+    let mut projected = project_development_package_files(&package_files)
+        .expect("calibration development package must project");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let report = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&generated.binding()),
+        None,
+    )
+    .expect("verified calibration files must load through A's validator");
+    let view = real_evaluation_view(report);
+    assert_full_coverage_ledger(&view, true);
+    let provenance = &view.provenance;
+    assert_eq!(
+        provenance
+            .get("calibration_artifact_id")
+            .map(String::as_str),
+        Some(generated.artifact_id.as_str())
+    );
+    assert_eq!(
+        provenance
+            .get("calibration_artifact_sha256")
+            .map(String::as_str),
+        Some(generated.artifact_sha256.as_str())
+    );
+    assert_eq!(
+        provenance
+            .get("calibration_quality_status")
+            .map(String::as_str),
+        Some("unavailable")
+    );
+    assert_eq!(
+        provenance.get("quality_status").map(String::as_str),
+        Some("unavailable")
+    );
+    assert_eq!(
+        provenance
+            .get("calibration_quality_report_sha256")
+            .map(String::as_str),
+        Some(generated.quality_report_sha256.as_str())
+    );
+    assert_eq!(
+        provenance
+            .get("calibration_threshold_status")
+            .map(String::as_str),
+        Some("unavailable")
+    );
+    assert_eq!(evaluation_map_string(&view.calibration, "status"), "ok");
+    assert_eq!(
+        evaluation_map_string(&view.calibration, "artifact_id"),
+        generated.artifact_id.as_str()
+    );
+    assert_eq!(
+        evaluation_map_string(&view.calibration, "artifact_sha256"),
+        generated.artifact_sha256.as_str()
+    );
+    let outcome_counts = evaluation_map(&view.calibration)
+        .get("outcome_status_counts")
+        .expect("outcome counts");
+    assert_eq!(evaluation_map_integer(outcome_counts, "calibrated"), 0);
+    assert_ne!(view.precision_target.status, "ok");
+    assert!(view.precision_target.reason.is_some());
+    assert!(view.precision_target.recall_at_target_precision.is_none());
+    assert!(view.precision_target.raw_score_threshold.is_none());
+    for key in [
+        "recall_at_fixed_precision",
+        "recall_at_target_precision",
+        "precision_at_target_precision",
     ] {
-        assert!(
-            !view.rendered_report.contains(forbidden),
-            "rendered evaluator report leaked raw content `{forbidden}`"
-        );
-        assert!(
-            !view.debug_report.contains(forbidden),
-            "Debug evaluator report leaked raw content `{forbidden}`"
-        );
+        if let Some(metric) = view.metrics.get(key) {
+            assert!(
+                metric.value.is_none(),
+                "metric `{key}` must stay unavailable"
+            );
+        }
     }
-    assert!(view.evidence.total_spans > 0);
+
+    let no_report_binding = CalibrationFileBinding {
+        artifact_path: generated.artifact_path.clone(),
+        expected_artifact_sha256: generated.artifact_sha256.clone(),
+        quality_report_path: None,
+        expected_quality_report_sha256: None,
+        scorer_path: None,
+        expected_scorer_sha256: None,
+    };
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let report = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&no_report_binding),
+        None,
+    )
+    .expect("artifact-only verified calibration must load with unavailable quality");
+    let no_report_view = real_evaluation_view(report);
+    assert_eq!(
+        no_report_view
+            .provenance
+            .get("calibration_quality_status")
+            .map(String::as_str),
+        Some("unavailable")
+    );
+    assert!(
+        !no_report_view
+            .provenance
+            .contains_key("calibration_quality_report_sha256"),
+        "missing report must not fabricate a report hash"
+    );
+    let calibration_quality_verified =
+        evaluation_map(&no_report_view.calibration).get("quality_verified");
+    assert_eq!(
+        calibration_quality_verified,
+        Some(&EvaluationValue::Bool(false))
+    );
+    assert_ne!(no_report_view.precision_target.status, "ok");
+    assert!(
+        no_report_view
+            .precision_target
+            .raw_score_threshold
+            .is_none()
+    );
+    assert!(
+        no_report_view
+            .precision_target
+            .recall_at_target_precision
+            .is_none()
+    );
+
+    let unavailable_threshold = FrozenThresholdInput {
+        raw_score_threshold: 0.5,
+        target_precision: 0.8,
+        calibration_artifact_id: generated.artifact_id.clone(),
+        calibration_artifact_sha256: generated.artifact_sha256.clone(),
+        provenance: BTreeMap::from([
+            (
+                "quality_report_sha256".to_owned(),
+                generated.quality_report_sha256.clone(),
+            ),
+            ("calibration_part".to_owned(), "check".to_owned()),
+        ]),
+    };
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let report = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&generated.binding()),
+        Some(&unavailable_threshold),
+    )
+    .expect("unverified quality must leave a requested threshold unavailable, not fabricated");
+    let threshold_view = real_evaluation_view(report);
+    assert_eq!(
+        threshold_view
+            .provenance
+            .get("calibration_threshold_status")
+            .map(String::as_str),
+        Some("unavailable")
+    );
+    assert_eq!(threshold_view.precision_target.status, "unavailable");
+    assert_eq!(
+        threshold_view.precision_target.reason.as_deref(),
+        Some("calibration_quality_unavailable")
+    );
+    assert_eq!(
+        threshold_view.precision_target.fallback_output.as_deref(),
+        Some("ordinal_uncalibrated_only")
+    );
+    assert_ne!(threshold_view.precision_target.status, "ok");
+    assert!(
+        threshold_view
+            .precision_target
+            .recall_at_target_precision
+            .is_none()
+    );
+    assert!(
+        threshold_view
+            .precision_target
+            .precision_at_target_precision
+            .is_none()
+    );
+
+    let mut wrong_binding = generated.binding();
+    wrong_binding.expected_artifact_sha256 = "0".repeat(64);
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let error = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&wrong_binding),
+        None,
+    )
+    .expect_err("mismatched trusted artifact hash must be rejected");
+    assert_typed_error(&error, "calibration_provenance_mismatch");
+    assert!(
+        projected.resolver().access_log().is_empty(),
+        "calibration binding rejection must happen before resolver use"
+    );
+
+    let wrong_threshold = FrozenThresholdInput {
+        raw_score_threshold: 0.5,
+        target_precision: 0.8,
+        calibration_artifact_id: "other-calibration".to_owned(),
+        calibration_artifact_sha256: generated.artifact_sha256.clone(),
+        provenance: BTreeMap::new(),
+    };
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let error = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&generated.binding()),
+        Some(&wrong_threshold),
+    )
+    .expect_err("threshold identity mismatch must be rejected");
+    assert_typed_error(&error, "calibration_mismatch");
+    assert!(
+        projected.resolver().access_log().is_empty(),
+        "threshold mismatch rejection must happen before resolver use"
+    );
+
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let error =
+        run_package_evaluation(&prepared, options, &mut projected, Split::Train, None, None)
+            .expect_err("supplied calibration options without file binding must be rejected");
+    assert_typed_error(&error, "calibration_identity_unverified");
+    assert!(
+        projected.resolver().access_log().is_empty(),
+        "unverified calibration rejection must happen before resolver use"
+    );
+
+    let missing_report_sha_binding = CalibrationFileBinding {
+        artifact_path: generated.artifact_path.clone(),
+        expected_artifact_sha256: generated.artifact_sha256.clone(),
+        quality_report_path: None,
+        expected_quality_report_sha256: Some(generated.quality_report_sha256.clone()),
+        scorer_path: None,
+        expected_scorer_sha256: None,
+    };
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let error = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&missing_report_sha_binding),
+        None,
+    )
+    .expect_err("unpaired quality report binding must be rejected");
+    assert_typed_error(&error, "missing_calibration_report");
+    assert!(projected.resolver().access_log().is_empty());
+}
+
+#[test]
+fn real_evaluator_rejects_frozen_threshold_identity_drift_and_unverified_provenance() {
+    let synthetic = SyntheticFixture::load();
+    let package_files = calibration_package_files(&synthetic);
+    let generated = generate_calibration_files(&package_files);
+    let train_ids: Vec<&str> = CALIBRATION_PACKAGE_ROWS
+        .iter()
+        .filter(|(_, split)| *split == Split::Train)
+        .map(|(example_id, _)| *example_id)
+        .collect();
+    let calibration_version = generated.version.clone();
+    let (prepared, manifest) =
+        prepare_fixture_run(submissions_for(&synthetic, &train_ids), move |manifest| {
+            manifest.versions.calibration_version = Some(calibration_version);
+        });
+
+    let wrong_sha_threshold = FrozenThresholdInput {
+        raw_score_threshold: 0.5,
+        target_precision: 0.9,
+        calibration_artifact_id: generated.artifact_id.clone(),
+        calibration_artifact_sha256: "f".repeat(64),
+        provenance: BTreeMap::new(),
+    };
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let error = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&generated.binding()),
+        Some(&wrong_sha_threshold),
+    )
+    .expect_err("drifted frozen threshold artifact identity must be rejected");
+    assert_typed_error(&error, "calibration_mismatch");
+    assert!(projected.resolver().access_log().is_empty());
+
+    let drifted_provenance = FrozenThresholdInput {
+        raw_score_threshold: 0.5,
+        target_precision: 0.9,
+        calibration_artifact_id: generated.artifact_id.clone(),
+        calibration_artifact_sha256: generated.artifact_sha256.clone(),
+        provenance: BTreeMap::from([
+            ("quality_report_sha256".to_owned(), "0".repeat(64)),
+            ("calibration_part".to_owned(), "fit".to_owned()),
+            ("scorer_artifact_id".to_owned(), "other-scorer".to_owned()),
+            ("achieved_check_precision".to_owned(), "0.0".to_owned()),
+        ]),
+    };
+    let mut projected = project_development_package_files(&package_files)
+        .expect("fresh calibration development package projection");
+    let options =
+        evaluation_options(&manifest, None).with_calibration(generated.calibration_input());
+    let report = run_package_evaluation(
+        &prepared,
+        options,
+        &mut projected,
+        Split::Train,
+        Some(&generated.binding()),
+        Some(&drifted_provenance),
+    )
+    .expect("unverified synthetic quality must leave a drifted threshold unavailable");
+    let view = real_evaluation_view(report);
+    assert_eq!(
+        view.provenance
+            .get("calibration_threshold_status")
+            .map(String::as_str),
+        Some("unavailable")
+    );
+    assert_eq!(view.precision_target.status, "unavailable");
+    assert_eq!(
+        view.precision_target.reason.as_deref(),
+        Some("calibration_quality_unavailable")
+    );
+    assert_eq!(
+        view.precision_target.fallback_output.as_deref(),
+        Some("ordinal_uncalibrated_only")
+    );
+    assert!(view.precision_target.recall_at_target_precision.is_none());
+    assert!(
+        view.precision_target
+            .precision_at_target_precision
+            .is_none()
+    );
+    for key in [
+        "recall_at_fixed_precision",
+        "recall_at_target_precision",
+        "precision_at_target_precision",
+    ] {
+        if let Some(metric) = view.metrics.get(key) {
+            assert!(
+                metric.value.is_none(),
+                "unavailable precision metric `{key}` must not fabricate a value"
+            );
+            assert_ne!(metric.status, "ok");
+        }
+    }
 }
 
 #[test]
 fn real_evaluator_fails_closed_on_scope_and_split_mismatch() {
     let fixture = evaluation_fixture(
         &[REVERSED_PAIR_EXAMPLE],
-        &[REVERSED_PAIR_EXAMPLE],
+        &[],
         &FixtureRunOptions::exhaustive(),
         false,
     );
-    let bad_assignment = |bundle: &mut EvaluationBundle| {
-        bundle.scope.assignment_id = "assignment-other".to_owned();
-    };
-    let bad_cohort = |bundle: &mut EvaluationBundle| {
-        bundle.scope.cohort_ids.push("cohort-2".to_owned());
-    };
-    let bad_cross_cohort =
-        |bundle: &mut EvaluationBundle| bundle.scope.cross_cohort_authorized = true;
-    for mutate in [
-        &bad_assignment as &dyn Fn(&mut EvaluationBundle),
-        &bad_cohort as &dyn Fn(&mut EvaluationBundle),
-        &bad_cross_cohort as &dyn Fn(&mut EvaluationBundle),
-    ] {
-        let mut bundle = fixture.bundle.clone();
-        mutate(&mut bundle);
-        let mut resolver = fixture.resolver.clone();
-        expect_real_error(
-            &fixture.prepared,
-            &fixture.manifest,
-            &bundle,
-            &mut resolver,
-            Split::Train,
-            None,
-            "evaluation_scope_mismatch",
-        );
-    }
-
-    let synthetic = SyntheticFixture::load();
-    let bundle = build_bundle_with_splits(
-        &synthetic,
-        &[
-            (REVERSED_PAIR_EXAMPLE, Split::Train),
-            (CODE_PAIR_EXAMPLE, Split::Test),
-        ],
+    let assignment_mismatch = evaluation_fixture_with(
+        &[REVERSED_PAIR_EXAMPLE],
         &[],
-    );
-    let (prepared, manifest) = build_prepared(
-        &synthetic,
-        &[REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE],
         &FixtureRunOptions::exhaustive(),
+        false,
+        |parts| {
+            parts.manifest.scope.assignment_id = "assignment-other".to_owned();
+            for submission in &mut parts.manifest.submissions {
+                submission.assignment_id = "assignment-other".to_owned();
+            }
+        },
     );
-    let mut resolver = build_resolver(&synthetic, &bundle);
-    expect_real_error(
-        &prepared,
-        &manifest,
-        &bundle,
+    let error = evaluate_fixture_real(&assignment_mismatch, Split::Train)
+        .expect_err("assignment mismatch must fail closed in the real evaluator");
+    assert_typed_error(&error, "evaluation_scope_mismatch");
+
+    let cohort_mismatch = evaluation_fixture_with(
+        &[REVERSED_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::exhaustive(),
+        false,
+        |parts| {
+            parts.manifest.scope.cohort_ids = vec!["cohort-2".to_owned()];
+            for submission in &mut parts.manifest.submissions {
+                submission.cohort_id = "cohort-2".to_owned();
+            }
+            for entry in &mut parts.content_manifest.entries {
+                entry.cohort_id = "cohort-2".to_owned();
+            }
+        },
+    );
+    let error = evaluate_fixture_real(&cohort_mismatch, Split::Train)
+        .expect_err("cohort mismatch must fail closed in the real evaluator");
+    assert_typed_error(&error, "evaluation_scope_mismatch");
+
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_real_preflight_error(
+        &fixture.prepared,
+        &fixture.manifest,
+        &fixture.bundle,
         &mut resolver,
-        Split::Train,
+        Split::Test,
         None,
-        "evaluation_off_split_submission",
+        "evaluation_test_split_rejected",
     );
-    let mut resolver = build_resolver(&synthetic, &bundle);
-    // The sealed full bundle carries a real calibration row, but the prepared
-    // population's submissions are assigned to Train and Test, so selecting
-    // Calibration rejects those off-split prepared submissions.
-    expect_real_error(
-        &prepared,
-        &manifest,
-        &bundle,
+
+    let mut resolver = CountingResolver::new(fresh_package_projection(&fixture).into_parts().1);
+    expect_real_preflight_error(
+        &fixture.prepared,
+        &fixture.manifest,
+        &fixture.bundle,
         &mut resolver,
         Split::Calibration,
         None,
         "evaluation_off_split_submission",
     );
+
+    assert_eq!(RUN_ASSIGNMENT, "assignment-1");
+    assert_eq!(RUN_COHORT, "cohort-1");
 }

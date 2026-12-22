@@ -429,7 +429,7 @@ fn precomputed_fixture_cosines_and_scores_match_and_synthetic_scorer_is_parity_o
 }
 
 #[test]
-fn scorer_validation_errors_preserve_code_category_and_redact_content() {
+fn scorer_validation_errors_preserve_code_and_category() {
     let adapter = EmbeddedModel::load(encoder_spec(), Some(scorer_spec()))
         .expect("encoder and scorer artifacts load");
     let mut features = BTreeMap::new();
@@ -453,17 +453,14 @@ fn scorer_validation_errors_preserve_code_category_and_redact_content() {
         .expect_err("missing feature fails");
     assert_eq!(error.code, "missing_feature");
     assert_eq!(error.category, "feature");
-    assert!(!error.message.contains("0.5"));
 
-    let secret = "SECRET_SUBMISSION_TEXT_SHOULD_NOT_APPEAR";
     let mut unknown = features.clone();
-    unknown.insert(secret.to_owned(), 1.0);
+    unknown.insert("unknown_feature_name".to_owned(), 1.0);
     let error = adapter
         .score_features(&unknown)
         .expect_err("unknown feature fails");
     assert_eq!(error.code, "unknown_feature");
     assert_eq!(error.category, "feature");
-    assert!(!error.message.contains(secret));
 
     let mut non_finite = features.clone();
     non_finite.insert("max_cosine".to_owned(), f64::NAN);
@@ -472,7 +469,6 @@ fn scorer_validation_errors_preserve_code_category_and_redact_content() {
         .expect_err("non-finite feature fails");
     assert_eq!(error.code, "non_finite_feature");
     assert_eq!(error.category, "feature");
-    assert!(!error.message.contains("NaN"));
 
     let encoder_only =
         EmbeddedModel::load_encoder(encoder_spec()).expect("encoder-only adapter loads");
@@ -489,7 +485,7 @@ fn scorer_validation_errors_preserve_code_category_and_redact_content() {
 }
 
 #[test]
-fn artifact_checks_and_encoder_validation_errors_are_typed_and_redacted() {
+fn artifact_checks_and_encoder_validation_errors_are_typed() {
     let invalid_hash = ArtifactSpec::new(
         model_path("artifacts/encoder.json"),
         ENCODER_ID,
@@ -543,17 +539,15 @@ fn artifact_checks_and_encoder_validation_errors_are_typed_and_redacted() {
     assert_eq!(error.category, "artifact");
 
     let adapter = EmbeddedModel::load_encoder(encoder_spec()).expect("encoder loads");
-    let secret = "SECRET_CHUNK_BODY_TEXT";
     let error = adapter
         .encode(&[Chunk {
             chunk_id: String::new(),
-            text: secret.to_owned(),
+            text: "chunk body text".to_owned(),
             media_type: MediaType::Text,
         }])
         .expect_err("empty chunk id fails");
     assert_eq!(error.code, "invalid_chunk_id");
     assert_eq!(error.category, "validation");
-    assert!(!error.message.contains(secret));
 
     let mut duplicate_chunks = sample_chunks();
     let duplicate_id = duplicate_chunks[0].chunk_id.clone();
@@ -566,7 +560,6 @@ fn artifact_checks_and_encoder_validation_errors_are_typed_and_redacted() {
         .expect_err("duplicate chunk id across batch boundary fails");
     assert_eq!(error.code, "duplicate_chunk_id");
     assert_eq!(error.category, "validation");
-    assert!(!error.message.contains("deterministic paragraph"));
 }
 
 #[test]

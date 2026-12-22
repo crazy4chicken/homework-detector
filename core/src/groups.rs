@@ -47,7 +47,7 @@ use crate::risk::{AlternativeExplanation, ExplanationKind, ExplanationStatus};
 use crate::views::{NormalizedView, VIEW_ID, VIEW_VERSION};
 use crate::{Id, SnapshotFile};
 
-/// Version recorded in deterministic, content-free group explanation summaries.
+/// Version recorded in deterministic group explanation summaries.
 pub const GROUP_SUMMARY_TEMPLATE_VERSION: &str = "group-summary-v1";
 
 /// Fixed, versioned domain-separation label for navigational group identity.

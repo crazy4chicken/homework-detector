@@ -95,7 +95,7 @@ pub struct TrustedRunContext {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Submission {
     pub submission_id: Id,
-    /// Pseudonymous author key, never a real identity.
+    /// Optional author grouping key.
     pub author_key: Option<String>,
     pub language: Option<String>,
     pub files: Vec<RawFile>,
@@ -144,7 +144,7 @@ pub struct Exclusion {
     pub owner: ExclusionOwner,
     pub file_id: Option<Id>,
     pub reason: ExclusionReason,
-    /// Redacted diagnostic; must not contain submission content.
+    /// Diagnostic; must not expose secrets or credentials.
     pub message: String,
 }
 

@@ -638,7 +638,7 @@ fn uncalibrated(
 ///
 /// A stratum with supported parameters, met support thresholds, and a raw
 /// score within the applicability interval yields `Calibrated`; every other
-/// condition yields `Uncalibrated` with a deterministic content-free caveat.
+/// condition yields `Uncalibrated` with a deterministic caveat.
 pub fn apply_calibration(
     artifact: &CalibrationArtifact,
     raw_score: f64,

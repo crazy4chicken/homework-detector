@@ -26,8 +26,7 @@ pub struct PreparedRun {
 }
 
 /// One submission retained in the prepared run, including submissions whose
-/// files were all excluded. Author, language, and trusted cohort metadata are
-/// retained without raw content.
+/// files were all excluded, with author, language, and trusted cohort metadata.
 pub struct SnapshotSubmission {
     pub(crate) submission_id: String,
     pub(crate) cohort_id: String,

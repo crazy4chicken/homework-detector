@@ -105,7 +105,7 @@ fn aggregate_limit_error() -> DetectionError {
 
 /// Validate and snapshot the raw files of one owner (a submission or shared source).
 ///
-/// Defective files are recorded as redacted exclusions and omitted. Duplicate
+/// Defective files are recorded as exclusions and omitted. Duplicate
 /// `file_id` values within the owner are all excluded as ambiguous.
 pub(crate) fn snapshot_files(
     files: &[RawFile],

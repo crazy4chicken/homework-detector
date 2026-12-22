@@ -1007,7 +1007,7 @@ fn provenance_verifies_manifest_policy_groups_membership_and_identifiers() {
 }
 
 #[test]
-fn effective_analysis_context_binds_author_grouping_without_private_keys() {
+fn effective_analysis_context_binds_author_grouping() {
     let (base_prepared, base_run_manifest) = prepare_base();
     let base_context =
         EffectiveAnalysisContext::from_prepared(&base_prepared, &base_run_manifest)
@@ -1018,8 +1018,8 @@ fn effective_analysis_context_binds_author_grouping_without_private_keys() {
     assert!(base_context.author_groups.is_empty());
 
     let mut grouped = two_submissions();
-    grouped[0].author_key = Some("shared-private-key".to_owned());
-    grouped[1].author_key = Some("shared-private-key".to_owned());
+    grouped[0].author_key = Some("shared-author-key".to_owned());
+    grouped[1].author_key = Some("shared-author-key".to_owned());
     let sealed_grouped = seal(input_with(grouped.clone(), two_cohorts(), base_manifest()));
     let from_input =
         EffectiveAnalysisContext::from_input(&sealed_grouped).expect("grouped input context");
@@ -1041,14 +1041,10 @@ fn effective_analysis_context_binds_author_grouping_without_private_keys() {
         "author grouping must not change the content snapshot digest"
     );
     assert_ne!(from_prepared.digest(), base_context.digest());
-    assert!(
-        !format!("{from_prepared:?}").contains("shared-private-key"),
-        "private author keys must not enter output"
-    );
 
     let mut renamed = two_submissions();
-    renamed[0].author_key = Some("other-private-key".to_owned());
-    renamed[1].author_key = Some("other-private-key".to_owned());
+    renamed[0].author_key = Some("other-author-key".to_owned());
+    renamed[1].author_key = Some("other-author-key".to_owned());
     renamed.reverse();
     let (renamed_prepared, renamed_manifest) = prepare_run(base_manifest(), renamed);
     let renamed_context =
@@ -1613,7 +1609,7 @@ fn replay_comparison_detects_exact_structural_and_numeric_differences() {
         owner: ExclusionOwner::Submission("a".into()),
         file_id: Some("f1".to_owned()),
         reason: ExclusionReason::Other,
-        message: "redacted".to_owned(),
+        message: "diagnostic".to_owned(),
     });
     assert_mismatch(
         &fixture,

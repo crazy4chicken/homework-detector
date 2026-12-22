@@ -2,35 +2,44 @@
 //! synthetic development fixture (`datasets/fixtures/m1-synthetic-v2`) and the
 //! real prepared Core pipeline.
 //!
-//! These fixtures are structural development material only. They never embed a
-//! mock scorer, substitute evaluator, or fabricated score: the Core pipeline is
-//! run lexical-only (`PipelineOptions::lexical_only`), so every `PairHandoff`
-//! keeps `raw_score == None` unless a real compatible scorer is supplied later.
-//! Raw fixture bytes are held only in-memory for authorized resolution and are
-//! never placed in the six-field exchange or companion metadata.
+//! These fixtures are structural development material only: the Core pipeline
+//! is run lexical-only (`PipelineOptions::lexical_only`), so every
+//! `PairHandoff` keeps `raw_score == None` unless a real compatible scorer is
+//! supplied later. Authorized fixture bytes are exposed only through the
+//! authorized content resolver.
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyModule};
+use pyo3::types::{PyAny, PyDict, PyList, PyModule};
 
 use homework_core::coverage::{ExhaustiveRecallReference, eligible_pair_ids};
-use homework_core::evaluation::{EvaluationInput, EvaluationSpan, run_evaluation};
+use homework_core::evaluation::bridge::{CalibrationFileBinding, run_package_evaluation};
+use homework_core::evaluation::{EvaluationInput, EvaluationSpan, EvaluationValue, run_evaluation};
 use homework_core::pipeline::{PipelineOptions, PipelineOutput, run_pipeline};
+use homework_core::policy::{
+    ApplicabilityRange, ArtifactProvenance, CalibrationArtifact, CalibrationInput,
+    CalibrationSupportRecord, PlattParameters,
+};
 use homework_core::{
     CandidatePolicy, CandidateSignal, ComparisonMode, DetectionError, MediaType, PreparedRun,
     RawFile, RunManifest, Submission,
 };
 use homework_datasets::{
-    Adjudication, CalibrationPart, ContentManifest, ContentManifestEntry, DatasetScope,
-    DatasetSplitExchange, EvaluationBundle, ExampleMetadata, ExampleStratum, ForcedConstraints,
-    HardNegativeClass, InMemoryAuthorizedContentResolver, Label, LeakageUnit, LeakageUnitKind,
-    NEAR_DUPLICATE_VERSION, PackageKind, Side, Split, SplitExample, SplitProof, StoredContentFile,
-    StoredExampleContent, SupportingSpan,
+    Adjudication, AuthorizedContentResolver, CalibrationPart, ContentAccessLogEntry,
+    ContentManifest, ContentManifestEntry, ContentRequest, DatasetError, DatasetScope,
+    DatasetSplitExchange, DecodedPackage, EvaluationBundle, ExampleStratum, ForcedConstraints,
+    GenerationProvenance, HardNegativeClass, InMemoryAuthorizedContentResolver, Label, LeakageUnit,
+    LeakageUnitKind, NEAR_DUPLICATE_VERSION, PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord,
+    PackageCompanionRecord, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
+    ProjectedPackage, ResolvedContent, Side, Split, SplitExample, SplitProof, StoredContentFile,
+    StoredExampleContent, SupportingSpan, build_development_subset_files, build_full_package_files,
+    decode_package_files, project_development_package_files, project_package_files,
 };
 
 use super::{
@@ -44,6 +53,10 @@ pub const BUNDLE_ID: &str = "m1-synthetic-evaluation-bundle";
 pub const BUNDLE_SCOPE_ID: &str = "m1-synthetic-evaluation-scope-v1";
 pub const SPLIT_POLICY_VERSION: &str = "grouped-split/1";
 pub const SPLIT_SEED: &str = "m1-synthetic-development-seed-v1";
+pub const PACKAGE_ID: &str = "m1-synthetic-development-package";
+pub const PACKAGE_VERSION: &str = "1.0.0";
+pub const DEVELOPMENT_SUBSET_ID: &str = "m1-synthetic-development-subset";
+pub const DEVELOPMENT_SUBSET_VERSION: &str = "1.0.1";
 
 /// Convenience example ids exercised by boundary tests.
 pub const REVERSED_PAIR_EXAMPLE: &str = "syn2-ex-001";
@@ -405,9 +418,635 @@ pub fn component_id_for(member_example_ids: &[&str]) -> String {
     format!("component-{}", sha256_hex(&bytes))
 }
 
+/// Deterministic component priority used by the canonical package split-proof
+/// allocation-order validation.
+fn fnv1a_component_priority(policy_version: &str, seed: &str, canonical_key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for bytes in [
+        b"homework-datasets/split/components/v1".as_slice(),
+        &[0],
+        policy_version.as_bytes(),
+        &[0xff],
+        seed.as_bytes(),
+        &[0xfe],
+        canonical_key.as_bytes(),
+    ] {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn single_example_component_priority(example: &SyntheticExample) -> u64 {
+    let canonical_key = format!("{}:{}|", example.example_id.len(), example.example_id);
+    fnv1a_component_priority(SPLIT_POLICY_VERSION, SPLIT_SEED, &canonical_key)
+}
+
+fn assigned_split_priorities(
+    fixture: &SyntheticFixture,
+    split_by_id: &BTreeMap<String, Split>,
+    split: Split,
+) -> Vec<u64> {
+    split_by_id
+        .iter()
+        .filter(|(_, assigned)| **assigned == split)
+        .map(|(example_id, _)| {
+            single_example_component_priority(fixture.example(example_id.as_str()))
+        })
+        .collect()
+}
+
+/// Split target counts produced by the package split-proof apportionment:
+/// largest remainder with weights train/calibration/test = 70/15/15 and ties
+/// resolved by lower split index.
+fn apportioned_split_counts(total: u64) -> BTreeMap<Split, u64> {
+    let weights = [
+        (Split::Train, 70u64),
+        (Split::Calibration, 15u64),
+        (Split::Test, 15u64),
+    ];
+    let mut counts = BTreeMap::new();
+    let mut remainders = Vec::with_capacity(weights.len());
+    let mut used = 0u64;
+    for (index, (split, weight)) in weights.iter().enumerate() {
+        let numerator = total * weight;
+        let floor = numerator / 100;
+        used += floor;
+        counts.insert(*split, floor);
+        remainders.push((numerator % 100, index, *split));
+    }
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    for (_, _, split) in remainders.into_iter().take((total - used) as usize) {
+        *counts.get_mut(&split).expect("all splits initialized") += 1;
+    }
+    counts
+}
+
 // ---------------------------------------------------------------------------
 // Real datasets EvaluationBundle construction
 // ---------------------------------------------------------------------------
+
+/// Deterministic, valid synthetic generation provenance for public fixture
+/// examples used when building canonical package files.
+pub fn synthetic_generation_provenance() -> GenerationProvenance {
+    GenerationProvenance {
+        generator_name: "m1-synthetic-v2-fixture".to_owned(),
+        generator_source: "datasets/fixtures/m1-synthetic-v2".to_owned(),
+        generator_source_sha256: sha256_hex(b"datasets/fixtures/m1-synthetic-v2"),
+        command: "fixture-builder".to_owned(),
+        deterministic: true,
+        seed: Some(SPLIT_SEED.to_owned()),
+        generated_on: "2026-12-22".to_owned(),
+        method: "committed synthetic development fixture".to_owned(),
+    }
+}
+
+fn media_type_name(media_type: MediaType) -> &'static str {
+    match media_type {
+        MediaType::Text => "text",
+        MediaType::Code => "code",
+        MediaType::Mixed => "mixed",
+    }
+}
+
+/// Mutable typed inputs for one canonical full package build.
+pub struct PackageBuildParts {
+    pub manifest: PackageManifest,
+    pub annotations: BTreeMap<String, PackageAnnotationRecord>,
+    pub companion: BTreeMap<String, PackageCompanionRecord>,
+    pub content_manifest: ContentManifest,
+    pub exchange: DatasetSplitExchange,
+    pub split_proof: SplitProof,
+    pub original_files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Build canonical full-package file bytes over selected public synthetic
+/// examples using the real package writer. `rows` assigns each selected
+/// example to a split; all three split names are represented in the full proof.
+pub fn build_full_package_files_for(
+    fixture: &SyntheticFixture,
+    rows: &[(&str, Split)],
+    reversed: &[&str],
+) -> BTreeMap<String, Vec<u8>> {
+    build_full_package_files_with(fixture, rows, reversed, |_| {})
+}
+
+/// Build canonical full-package file bytes after a test configures the typed
+/// package inputs (for example to alter a gold span before the real writer
+/// validates and seals the package).
+pub fn build_full_package_files_with(
+    fixture: &SyntheticFixture,
+    rows: &[(&str, Split)],
+    reversed: &[&str],
+    configure: impl FnOnce(&mut PackageBuildParts),
+) -> BTreeMap<String, Vec<u8>> {
+    let mut parts = package_build_parts(fixture, rows, reversed);
+    configure(&mut parts);
+    build_package_parts(&parts).expect("canonical synthetic package must build and validate")
+}
+
+/// Seal typed package inputs through the real canonical package writer.
+pub fn build_package_parts(
+    parts: &PackageBuildParts,
+) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
+    build_full_package_files(
+        &parts.manifest,
+        &parts.annotations,
+        &parts.companion,
+        &parts.content_manifest,
+        &parts.exchange,
+        &parts.split_proof,
+        &[],
+        &parts.original_files,
+    )
+}
+
+/// Assemble typed canonical package inputs over selected public synthetic
+/// examples without writing or sealing them.
+pub fn package_build_parts(
+    fixture: &SyntheticFixture,
+    rows: &[(&str, Split)],
+    reversed: &[&str],
+) -> PackageBuildParts {
+    assert!(
+        !rows.is_empty(),
+        "package fixture requires at least one example"
+    );
+    let mut split_by_id: BTreeMap<String, Split> = BTreeMap::new();
+    for (example_id, split) in rows {
+        assert!(
+            fixture.examples.contains_key(*example_id),
+            "unknown synthetic fixture example `{example_id}`"
+        );
+        assert!(
+            split_by_id.insert((*example_id).to_owned(), *split).is_none(),
+            "split selection must be unique"
+        );
+    }
+
+    // Strict package proof validation requires a full package to carry
+    // non-empty train, calibration, and test splits. Fill omitted splits with
+    // unused committed fixture examples in the deterministic component
+    // allocation order while preserving any explicitly assigned rows.
+    let mut unused: Vec<(&SyntheticExample, u64)> = fixture
+        .examples
+        .values()
+        .filter(|example| !split_by_id.contains_key(example.example_id.as_str()))
+        .map(|example| (example, single_example_component_priority(example)))
+        .collect();
+    unused.sort_by(|left, right| {
+        left.1
+            .cmp(&right.1)
+            .then_with(|| left.0.source_group_id.cmp(&right.0.source_group_id))
+            .then_with(|| left.0.example_id.cmp(&right.0.example_id))
+    });
+    if !assigned_split_priorities(fixture, &split_by_id, Split::Calibration).is_empty()
+        && !assigned_split_priorities(fixture, &split_by_id, Split::Test).is_empty()
+    {
+        assert!(
+            assigned_split_priorities(fixture, &split_by_id, Split::Calibration)
+                .iter()
+                .max()
+                .expect("calibration priorities non-empty")
+                < assigned_split_priorities(fixture, &split_by_id, Split::Test)
+                    .iter()
+                    .min()
+                    .expect("test priorities non-empty"),
+            "explicit fixture split assignment violates allocation order"
+        );
+    }
+    if !split_by_id.values().any(|split| *split == Split::Calibration) {
+        let (filler, _) = unused
+            .first()
+            .copied()
+            .expect("fixture has an unused example for calibration");
+        let filler_id = filler.example_id.clone();
+        assert!(
+            assigned_split_priorities(fixture, &split_by_id, Split::Test)
+                .into_iter()
+                .min()
+                .is_none_or(|test_priority| {
+                    single_example_component_priority(filler) < test_priority
+                }),
+            "committed fixture has no calibration filler ordered before test rows"
+        );
+        split_by_id.insert(filler_id.clone(), Split::Calibration);
+        unused.retain(|(example, _)| example.example_id.as_str() != filler_id.as_str());
+    }
+    if !split_by_id.values().any(|split| *split == Split::Test) {
+        let (filler, _) = unused
+            .last()
+            .copied()
+            .expect("fixture has an unused example for test");
+        let filler_priority = single_example_component_priority(filler);
+        let max_calibration = split_by_id
+            .iter()
+            .filter(|(_, assigned)| **assigned == Split::Calibration)
+            .map(|(example_id, _)| {
+                single_example_component_priority(fixture.example(example_id.as_str()))
+            })
+            .max();
+        assert!(
+            max_calibration.is_none_or(|calibration| calibration < filler_priority),
+            "committed fixture has no test filler ordered after calibration rows"
+        );
+        let filler_id = filler.example_id.clone();
+        split_by_id.insert(filler_id.clone(), Split::Test);
+        unused.retain(|(example, _)| example.example_id.as_str() != filler_id.as_str());
+    }
+    if !split_by_id.values().any(|split| *split == Split::Train) {
+        let (filler, _) = unused
+            .pop()
+            .expect("fixture has an unused example for train");
+        let filler_id = filler.example_id.clone();
+        split_by_id.insert(filler_id.clone(), Split::Train);
+    }
+    let example_ids: Vec<&str> = split_by_id.keys().map(String::as_str).collect();
+    let selected = fixture.selected(&example_ids);
+    assert_eq!(
+        split_by_id.len(),
+        selected.len(),
+        "split selection must be unique and complete"
+    );
+    let reversed_set: BTreeSet<&str> = reversed.iter().copied().collect();
+
+    let mut submission_ids: BTreeSet<String> = BTreeSet::new();
+    for example in &selected {
+        submission_ids.insert(example.left_id.clone());
+        submission_ids.insert(example.right_id.clone());
+    }
+    let mut original_files = BTreeMap::new();
+    let mut submissions = Vec::with_capacity(submission_ids.len());
+    for submission_id in &submission_ids {
+        let submission = fixture
+            .submissions
+            .get(submission_id)
+            .unwrap_or_else(|| panic!("missing fixture submission `{submission_id}`"));
+        let mut files = Vec::with_capacity(submission.files.len());
+        for file in &submission.files {
+            original_files.insert(file.package_path.clone(), file.bytes.clone());
+            files.push(PackageFileReference {
+                file_id: file.file_id.clone(),
+                path: file.package_path.clone(),
+                media_type: media_type_name(file.media_type).to_owned(),
+                encoding: "utf-8".to_owned(),
+                byte_length: file.byte_length,
+                content_sha256: file.content_sha256.clone(),
+            });
+        }
+        submissions.push(PackageSubmission {
+            submission_id: submission.submission_id.clone(),
+            author_key: None,
+            cohort_id: RUN_COHORT.to_owned(),
+            assignment_id: RUN_ASSIGNMENT.to_owned(),
+            files,
+        });
+    }
+    submissions.sort_by(|left, right| left.submission_id.cmp(&right.submission_id));
+
+    let mut exchange_rows = Vec::with_capacity(selected.len());
+    let mut companion = BTreeMap::new();
+    let mut annotations = BTreeMap::new();
+    let mut entries = Vec::new();
+    let mut unsupported_tags = BTreeSet::new();
+    let mut component_ids_by_split: BTreeMap<Split, BTreeSet<String>> = BTreeMap::from([
+        (Split::Train, BTreeSet::new()),
+        (Split::Calibration, BTreeSet::new()),
+        (Split::Test, BTreeSet::new()),
+    ]);
+    let mut synthetic_components: BTreeSet<String> = BTreeSet::new();
+    let mut hard_negative_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
+        HardNegativeClass::ALL
+            .into_iter()
+            .map(|class| {
+                (
+                    class,
+                    BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]),
+                )
+            })
+            .collect();
+    let mut calibration_fit_components = Vec::new();
+    let mut calibration_check_components = Vec::new();
+    let mut calibration_fit_examples = 0u64;
+    let mut calibration_check_examples = 0u64;
+    let mut calibration_index = 0usize;
+
+    for example in &selected {
+        let row_split = *split_by_id
+            .get(example.example_id.as_str())
+            .expect("every selected example has a split assignment");
+        let reversed_row = reversed_set.contains(example.example_id.as_str());
+        let (left_id, right_id) = if reversed_row {
+            (example.right_id.clone(), example.left_id.clone())
+        } else {
+            (example.left_id.clone(), example.right_id.clone())
+        };
+        exchange_rows.push(SplitExample {
+            example_id: example.example_id.clone(),
+            left_id: left_id.clone(),
+            right_id: right_id.clone(),
+            label: example.label,
+            split: row_split,
+            source_group_id: example.source_group_id.clone(),
+        });
+
+        let synthetic = example.synthetic && row_split == Split::Train;
+        if synthetic {
+            synthetic_components.insert(example.component_id.clone());
+        }
+        let calibration_part = if row_split == Split::Calibration {
+            let part = if calibration_index % 2 == 0 {
+                CalibrationPart::Fit
+            } else {
+                CalibrationPart::Check
+            };
+            calibration_index += 1;
+            Some(part)
+        } else {
+            None
+        };
+        match calibration_part {
+            Some(CalibrationPart::Fit) => {
+                calibration_fit_components.push(example.component_id.clone());
+                calibration_fit_examples += 1;
+            }
+            Some(CalibrationPart::Check) => {
+                calibration_check_components.push(example.component_id.clone());
+                calibration_check_examples += 1;
+            }
+            None => {}
+        }
+        companion.insert(
+            example.example_id.clone(),
+            PackageCompanionRecord {
+                hard_negative_class: example.hard_negative_class,
+                synthetic,
+                adjudication_id: example.adjudication_id.clone(),
+                component_id: example.component_id.clone(),
+                stratum: example.stratum.clone(),
+                calibration_part,
+                generation_provenance: synthetic.then(synthetic_generation_provenance),
+            },
+        );
+        if let Some(class) = example.hard_negative_class {
+            *hard_negative_counts
+                .get_mut(&class)
+                .expect("all classes initialized")
+                .get_mut(&row_split)
+                .expect("all splits initialized") += 1;
+        }
+
+        let mut supporting_spans = example.adjudication.supporting_spans.clone();
+        if reversed_row {
+            for span in &mut supporting_spans {
+                span.side = swapped_side(span.side);
+            }
+        }
+        supporting_spans.sort_by(|left, right| {
+            (
+                left.side,
+                left.file_id.as_str(),
+                left.start_byte,
+                left.end_byte,
+            )
+                .cmp(&(
+                    right.side,
+                    right.file_id.as_str(),
+                    right.start_byte,
+                    right.end_byte,
+                ))
+        });
+        annotations.insert(
+            example.adjudication_id.clone(),
+            PackageAnnotationRecord {
+                adjudication_id: example.adjudication_id.clone(),
+                left_id: left_id.clone(),
+                right_id: right_id.clone(),
+                group_id: example.adjudication.group_id.clone(),
+                label: example.label,
+                hard_negative_class: example.hard_negative_class,
+                adjudicator: example.adjudication.adjudicator.clone(),
+                adjudicated_on: example.adjudication.adjudicated_on.clone(),
+                definition_version: example.adjudication.definition_version.clone(),
+                rationale: example.adjudication.rationale.clone(),
+                supporting_spans,
+            },
+        );
+
+        for tag in example.stratum.unsupported_tags() {
+            unsupported_tags.insert(tag.to_owned());
+        }
+        component_ids_by_split
+            .get_mut(&row_split)
+            .expect("all splits initialized")
+            .insert(example.component_id.clone());
+        for side in [Side::Left, Side::Right] {
+            for file in exchange_side_files(example, reversed_row, side) {
+                entries.push(ContentManifestEntry {
+                    example_id: example.example_id.clone(),
+                    side,
+                    file_id: file.file_id.clone(),
+                    cohort_id: RUN_COHORT.to_owned(),
+                    content_sha256: file.content_sha256.clone(),
+                    byte_length: file.byte_length,
+                });
+            }
+        }
+    }
+    entries.sort_by(|left, right| {
+        (left.example_id.as_str(), left.side, left.file_id.as_str()).cmp(&(
+            right.example_id.as_str(),
+            right.side,
+            right.file_id.as_str(),
+        ))
+    });
+
+    let counts_by_split = BTreeMap::from([
+        (
+            Split::Train,
+            exchange_rows
+                .iter()
+                .filter(|row| row.split == Split::Train)
+                .count() as u64,
+        ),
+        (
+            Split::Calibration,
+            exchange_rows
+                .iter()
+                .filter(|row| row.split == Split::Calibration)
+                .count() as u64,
+        ),
+        (
+            Split::Test,
+            exchange_rows
+                .iter()
+                .filter(|row| row.split == Split::Test)
+                .count() as u64,
+        ),
+    ]);
+    let group_counts: BTreeMap<Split, u64> = component_ids_by_split
+        .iter()
+        .map(|(split, ids)| (*split, ids.len() as u64))
+        .collect();
+    let total_components: u64 = group_counts.values().sum();
+    let total_examples: u64 = counts_by_split.values().sum();
+    let target_group_counts = apportioned_split_counts(total_components);
+    let target_example_counts = apportioned_split_counts(total_examples);
+    let deviations: BTreeMap<Split, i64> = [Split::Train, Split::Calibration, Split::Test]
+        .into_iter()
+        .map(|split| {
+            (
+                split,
+                group_counts[&split] as i64 - target_group_counts[&split] as i64,
+            )
+        })
+        .collect();
+    let unit_assignments: BTreeMap<Split, Vec<LeakageUnit>> = component_ids_by_split
+        .iter()
+        .map(|(split, ids)| {
+            (
+                *split,
+                ids.iter()
+                    .map(|id| LeakageUnit {
+                        kind: LeakageUnitKind::NearDuplicateCluster,
+                        id: id.clone(),
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    calibration_fit_components.sort();
+    calibration_fit_components.dedup();
+    calibration_check_components.sort();
+    calibration_check_components.dedup();
+    let calibration_fit_groups = calibration_fit_components.len() as u64;
+    let calibration_check_groups = calibration_check_components.len() as u64;
+    let split_proof = SplitProof {
+        policy_version: SPLIT_POLICY_VERSION.to_owned(),
+        seed: SPLIT_SEED.to_owned(),
+        ontology_version: fixture.ontology_version.clone(),
+        near_duplicate_version: NEAR_DUPLICATE_VERSION.to_owned(),
+        counts_by_split,
+        unit_assignments,
+        target_group_counts,
+        actual_group_counts: group_counts,
+        target_example_counts,
+        group_count_deviations: deviations,
+        forced_constraints: ForcedConstraints {
+            synthetic_components_to_train: synthetic_components.len() as u64,
+            held_out_components_to_test: 0,
+        },
+        hard_negative_class_counts: hard_negative_counts,
+        calibration_fit_component_ids: calibration_fit_components,
+        calibration_check_component_ids: calibration_check_components,
+        calibration_fit_group_count: calibration_fit_groups,
+        calibration_check_group_count: calibration_check_groups,
+        calibration_fit_example_count: calibration_fit_examples,
+        calibration_check_example_count: calibration_check_examples,
+        blocked_or_unsupported_strata: unsupported_tags.into_iter().collect(),
+        zero_crossing_verified: true,
+        near_duplicate_edges_crossing_splits: 0,
+        synthetic_train_only_verified: true,
+        held_out_unit_kind: None,
+        exchange_sha256: "0".repeat(64),
+        metadata_sha256: "0".repeat(64),
+        adjudication_sha256: "0".repeat(64),
+        content_manifest_sha256: "0".repeat(64),
+        immutable_version: format!("split-proof/{PACKAGE_VERSION}"),
+        package_kind: PackageKind::Full,
+        source_package_sha256: None,
+        source_split_proof_sha256: None,
+    };
+
+    PackageBuildParts {
+        manifest: PackageManifest {
+            package_id: PACKAGE_ID.to_owned(),
+            package_version: PACKAGE_VERSION.to_owned(),
+            schema_version: PACKAGE_SCHEMA_VERSION.to_owned(),
+            package_kind: PackageKind::Full,
+            ontology_version: fixture.ontology_version.clone(),
+            scope: DatasetScope {
+                scope_id: BUNDLE_SCOPE_ID.to_owned(),
+                assignment_id: RUN_ASSIGNMENT.to_owned(),
+                cohort_ids: vec![RUN_COHORT.to_owned()],
+                cross_cohort_authorized: false,
+            },
+            submissions,
+        },
+        annotations,
+        companion,
+        content_manifest: ContentManifest { entries },
+        exchange: DatasetSplitExchange {
+            examples: exchange_rows,
+        },
+        split_proof,
+        original_files,
+    }
+}
+
+/// Canonical full package files, a development subset built through the real
+/// package builder, and both independently decoded representations.
+pub struct CanonicalPackageFixture {
+    pub full_files: BTreeMap<String, Vec<u8>>,
+    pub subset_files: BTreeMap<String, Vec<u8>>,
+    pub decoded_full: DecodedPackage,
+    pub decoded_subset: DecodedPackage,
+}
+
+/// Build the real full package and its development subset over selected
+/// public synthetic examples, then decode and validate both via the reader.
+pub fn canonical_package_fixture(
+    fixture: &SyntheticFixture,
+    rows: &[(&str, Split)],
+    reversed: &[&str],
+) -> CanonicalPackageFixture {
+    canonical_package_fixture_with(fixture, rows, reversed, |_| {})
+}
+
+/// Same as `canonical_package_fixture` after configuring typed package inputs
+/// before the real writer seals the full package.
+pub fn canonical_package_fixture_with(
+    fixture: &SyntheticFixture,
+    rows: &[(&str, Split)],
+    reversed: &[&str],
+    configure: impl FnOnce(&mut PackageBuildParts),
+) -> CanonicalPackageFixture {
+    let full_files = build_full_package_files_with(fixture, rows, reversed, configure);
+    let subset_files = build_development_subset_files(
+        &full_files,
+        DEVELOPMENT_SUBSET_ID,
+        DEVELOPMENT_SUBSET_VERSION,
+    )
+    .expect("full synthetic package must yield a development subset");
+    let decoded_full =
+        decode_package_files(&full_files).expect("canonical full package must decode and verify");
+    let decoded_subset = decode_package_files(&subset_files)
+        .expect("canonical development subset package must decode and verify");
+    assert_eq!(decoded_full.manifest.package_kind, PackageKind::Full);
+    assert_eq!(
+        decoded_subset.manifest.package_kind,
+        PackageKind::DevelopmentSubset
+    );
+    assert_eq!(
+        decoded_subset.split_proof.source_package_sha256.as_deref(),
+        Some(decoded_full.digests.package_sha256.as_str())
+    );
+    assert!(
+        decoded_subset
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.split != Split::Test)
+    );
+    CanonicalPackageFixture {
+        full_files,
+        subset_files,
+        decoded_full,
+        decoded_subset,
+    }
+}
 
 fn swapped_side(side: Side) -> Side {
     match side {
@@ -439,299 +1078,26 @@ pub fn build_bundle(
     build_bundle_with_splits(fixture, &rows, reversed)
 }
 
-/// Build a real, sealed bundle with explicit per-example split assignment.
+/// Build a real package-projected `EvaluationBundle` with explicit
+/// per-example split assignment. The original package proof and linked
+/// projection provenance are preserved unchanged.
 ///
 /// Off-train rows in this development fixture are marked non-synthetic in
-/// companion metadata so the sealed bundle validates; this exists only to
-/// construct split-isolation rejection cases over committed fixture bytes.
-/// Omitted splits are populated with unused committed fixture examples so the
-/// sealed full package carries non-empty train, calibration, and test splits.
+/// companion metadata so the full package validates under the synthetic
+/// train-only rule; this exists only to construct split-isolation rejection
+/// cases over committed fixture bytes. Omitted splits are populated with
+/// unused committed fixture examples so the full package carries non-empty
+/// train, calibration, and test splits.
 pub fn build_bundle_with_splits(
     fixture: &SyntheticFixture,
     rows: &[(&str, Split)],
     reversed: &[&str],
 ) -> EvaluationBundle {
-    assert!(
-        !rows.is_empty(),
-        "bundle fixture requires at least one example"
-    );
-    let mut split_by_id: BTreeMap<String, Split> = rows
-        .iter()
-        .map(|(id, split)| ((*id).to_owned(), *split))
-        .collect();
-    assert_eq!(
-        split_by_id.len(),
-        rows.len(),
-        "split selection must be unique"
-    );
-    for example_id in split_by_id.keys() {
-        assert!(
-            fixture.examples.contains_key(example_id.as_str()),
-            "unknown synthetic fixture example `{example_id}`"
-        );
-    }
-    for missing_split in [Split::Train, Split::Calibration, Split::Test] {
-        if split_by_id.values().any(|split| *split == missing_split) {
-            continue;
-        }
-        let filler = fixture
-            .examples
-            .keys()
-            .find(|example_id| !split_by_id.contains_key(example_id.as_str()))
-            .unwrap_or_else(|| {
-                panic!("fixture has no unused example to populate the {missing_split:?} split")
-            });
-        split_by_id.insert(filler.clone(), missing_split);
-    }
-    let example_ids: Vec<&str> = split_by_id.keys().map(String::as_str).collect();
-    let selected = fixture.selected(&example_ids);
-    let reversed_set: BTreeSet<&str> = reversed.iter().copied().collect();
-    let mut exchange_rows = Vec::with_capacity(selected.len());
-    let mut metadata = BTreeMap::new();
-    let mut adjudications = BTreeMap::new();
-    let mut strata = BTreeMap::new();
-    let mut entries = Vec::new();
-    let mut component_ids_by_split: BTreeMap<Split, BTreeSet<String>> = BTreeMap::from([
-        (Split::Train, BTreeSet::new()),
-        (Split::Calibration, BTreeSet::new()),
-        (Split::Test, BTreeSet::new()),
-    ]);
-    let mut unsupported_tags = BTreeSet::new();
-    let mut hard_negative_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
-        HardNegativeClass::ALL
-            .into_iter()
-            .map(|class| {
-                (
-                    class,
-                    BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]),
-                )
-            })
-            .collect();
-    let mut selection_hasher = String::from("bundle-selection-v1\n");
-
-    for example in &selected {
-        let row_split = *split_by_id
-            .get(example.example_id.as_str())
-            .expect("every selected example has a split assignment");
-        let reversed_row = reversed_set.contains(example.example_id.as_str());
-        let (left_id, right_id) = if reversed_row {
-            (example.right_id.clone(), example.left_id.clone())
-        } else {
-            (example.left_id.clone(), example.right_id.clone())
-        };
-        selection_hasher.push_str(&format!(
-            "{}:{}:{}:{}:{:?}\n",
-            example.example_id, left_id, right_id, reversed_row, row_split
-        ));
-        exchange_rows.push(SplitExample {
-            example_id: example.example_id.clone(),
-            left_id,
-            right_id,
-            label: example.label,
-            split: row_split,
-            source_group_id: example.source_group_id.clone(),
-        });
-        metadata.insert(
-            example.example_id.clone(),
-            ExampleMetadata {
-                hard_negative_class: example.hard_negative_class,
-                synthetic: example.synthetic && row_split == Split::Train,
-                adjudication_id: example.adjudication_id.clone(),
-                component_id: example.component_id.clone(),
-            },
-        );
-        if let Some(class) = example.hard_negative_class {
-            *hard_negative_counts
-                .get_mut(&class)
-                .expect("all classes initialized")
-                .get_mut(&row_split)
-                .expect("all splits initialized") += 1;
-        }
-
-        let mut adjudication = example.adjudication.clone();
-        if reversed_row {
-            for span in &mut adjudication.supporting_spans {
-                span.side = swapped_side(span.side);
-            }
-        }
-        adjudication.supporting_spans.sort_by(|left, right| {
-            (
-                left.side,
-                left.file_id.as_str(),
-                left.start_byte,
-                left.end_byte,
-            )
-                .cmp(&(
-                    right.side,
-                    right.file_id.as_str(),
-                    right.start_byte,
-                    right.end_byte,
-                ))
-        });
-        adjudications.insert(adjudication.adjudication_id.clone(), adjudication);
-        strata.insert(example.example_id.clone(), example.stratum.clone());
-        for tag in example.stratum.unsupported_tags() {
-            unsupported_tags.insert(tag.to_owned());
-        }
-        for side in [Side::Left, Side::Right] {
-            for file in exchange_side_files(example, reversed_row, side) {
-                entries.push(ContentManifestEntry {
-                    example_id: example.example_id.clone(),
-                    side,
-                    file_id: file.file_id.clone(),
-                    cohort_id: RUN_COHORT.to_owned(),
-                    content_sha256: file.content_sha256.clone(),
-                    byte_length: file.byte_length,
-                });
-            }
-        }
-        component_ids_by_split
-            .get_mut(&row_split)
-            .expect("all splits initialized")
-            .insert(example.component_id.clone());
-    }
-    entries.sort_by(|left, right| {
-        (left.example_id.as_str(), left.side, left.file_id.as_str()).cmp(&(
-            right.example_id.as_str(),
-            right.side,
-            right.file_id.as_str(),
-        ))
-    });
-
-    let selection_hash = sha256_hex(selection_hasher.as_bytes());
-    let bundle_version = format!("1.0.0+{}", &selection_hash[..16]);
-    let mut counts_by_split = BTreeMap::from([
-        (Split::Train, 0u64),
-        (Split::Calibration, 0u64),
-        (Split::Test, 0u64),
-    ]);
-    for row in &exchange_rows {
-        *counts_by_split
-            .get_mut(&row.split)
-            .expect("all splits initialized") += 1;
-    }
-    let group_counts: BTreeMap<Split, u64> = component_ids_by_split
-        .iter()
-        .map(|(split, ids)| (*split, ids.len() as u64))
-        .collect();
-    let example_counts = counts_by_split.clone();
-    let deviations = BTreeMap::from([
-        (Split::Train, 0i64),
-        (Split::Calibration, 0i64),
-        (Split::Test, 0i64),
-    ]);
-    let unit_assignments: BTreeMap<Split, Vec<LeakageUnit>> = component_ids_by_split
-        .iter()
-        .map(|(split, ids)| {
-            (
-                *split,
-                ids.iter()
-                    .map(|id| LeakageUnit {
-                        kind: LeakageUnitKind::NearDuplicateCluster,
-                        id: id.clone(),
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-
-    let calibration_components: Vec<String> = component_ids_by_split
-        .get(&Split::Calibration)
-        .expect("all splits initialized")
-        .iter()
-        .cloned()
-        .collect();
-    let fit_component_count = (calibration_components.len() + 1) / 2;
-    let calibration_fit_component_ids = calibration_components[..fit_component_count].to_vec();
-    let calibration_check_component_ids = calibration_components[fit_component_count..].to_vec();
-    let calibration_fit_group_count = calibration_fit_component_ids.len() as u64;
-    let calibration_check_group_count = calibration_check_component_ids.len() as u64;
-    let fit_components: BTreeSet<&str> = calibration_fit_component_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let mut calibration_partition = BTreeMap::new();
-    let mut calibration_fit_example_count = 0u64;
-    let mut calibration_check_example_count = 0u64;
-    for row in &exchange_rows {
-        if row.split != Split::Calibration {
-            continue;
-        }
-        let component_id = metadata
-            .get(&row.example_id)
-            .expect("calibration row carries companion metadata")
-            .component_id
-            .as_str();
-        if fit_components.contains(component_id) {
-            calibration_partition.insert(row.example_id.clone(), CalibrationPart::Fit);
-            calibration_fit_example_count += 1;
-        } else {
-            calibration_partition.insert(row.example_id.clone(), CalibrationPart::Check);
-            calibration_check_example_count += 1;
-        }
-    }
-
-    let split_proof = SplitProof {
-        policy_version: SPLIT_POLICY_VERSION.to_owned(),
-        seed: SPLIT_SEED.to_owned(),
-        ontology_version: fixture.ontology_version.clone(),
-        near_duplicate_version: NEAR_DUPLICATE_VERSION.to_owned(),
-        counts_by_split,
-        unit_assignments,
-        target_group_counts: group_counts.clone(),
-        actual_group_counts: group_counts,
-        target_example_counts: example_counts.clone(),
-        group_count_deviations: deviations,
-        forced_constraints: ForcedConstraints::default(),
-        hard_negative_class_counts: hard_negative_counts,
-        calibration_fit_component_ids,
-        calibration_check_component_ids,
-        calibration_fit_group_count,
-        calibration_check_group_count,
-        calibration_fit_example_count,
-        calibration_check_example_count,
-        blocked_or_unsupported_strata: unsupported_tags.into_iter().collect(),
-        zero_crossing_verified: true,
-        near_duplicate_edges_crossing_splits: 0,
-        synthetic_train_only_verified: true,
-        held_out_unit_kind: None,
-        exchange_sha256: "0".repeat(64),
-        metadata_sha256: "0".repeat(64),
-        adjudication_sha256: "0".repeat(64),
-        content_manifest_sha256: "0".repeat(64),
-        immutable_version: format!("{BUNDLE_ID}/{bundle_version}"),
-        package_kind: PackageKind::Full,
-        source_package_sha256: None,
-        source_split_proof_sha256: None,
-    };
-
-    let bundle = EvaluationBundle {
-        bundle_id: BUNDLE_ID.to_owned(),
-        bundle_version: bundle_version.clone(),
-        scope: DatasetScope {
-            scope_id: BUNDLE_SCOPE_ID.to_owned(),
-            assignment_id: RUN_ASSIGNMENT.to_owned(),
-            cohort_ids: vec![RUN_COHORT.to_owned()],
-            cross_cohort_authorized: false,
-        },
-        ontology_version: fixture.ontology_version.clone(),
-        policy_version: SPLIT_POLICY_VERSION.to_owned(),
-        seed: SPLIT_SEED.to_owned(),
-        exchange: DatasetSplitExchange {
-            examples: exchange_rows,
-        },
-        metadata,
-        adjudications,
-        strata,
-        calibration_partition,
-        split_proof,
-        content_manifest: ContentManifest { entries },
-    };
-    let sealed = bundle
-        .seal()
-        .expect("synthetic evaluation bundle fixture must seal and validate");
-    assert_eq!(sealed.bundle_version, bundle_version);
-    sealed
+    let full_files = build_full_package_files_for(fixture, rows, reversed);
+    project_package_files(&full_files)
+        .expect("canonical package must project")
+        .into_parts()
+        .0
 }
 
 /// Build a real `InMemoryAuthorizedContentResolver` whose example/side/file
@@ -791,6 +1157,43 @@ pub fn build_resolver_with(
     }
     InMemoryAuthorizedContentResolver::new(examples)
         .expect("synthetic authorized content resolver fixture must construct")
+}
+
+/// Wrapper around a real authorized content resolver that records every actual
+/// `resolve` invocation, including denials, so tests can assert preflight
+/// rejection occurred before any content resolution.
+pub struct CountingResolver<R> {
+    inner: R,
+    calls: usize,
+}
+
+impl<R: AuthorizedContentResolver> CountingResolver<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner, calls: 0 }
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls
+    }
+
+    pub fn access_log(&self) -> &[ContentAccessLogEntry] {
+        self.inner.access_log()
+    }
+}
+
+impl<R: AuthorizedContentResolver> AuthorizedContentResolver for CountingResolver<R> {
+    fn resolve(
+        &mut self,
+        authorization: &DatasetScope,
+        request: &ContentRequest,
+    ) -> Result<ResolvedContent, DatasetError> {
+        self.calls += 1;
+        self.inner.resolve(authorization, request)
+    }
+
+    fn access_log(&self) -> &[ContentAccessLogEntry] {
+        self.inner.access_log()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -998,19 +1401,29 @@ pub fn reference_for(prepared: &PreparedRun, label: &str) -> ExhaustiveRecallRef
     )
 }
 
-/// Complete real fixture binding one bundle, one prepared run, and one lexical
+/// Complete real fixture binding canonical package files, the decoded package,
+/// the linked development projection, one prepared run, and one lexical
 /// pipeline output. Tests may clone the bundle/output to exercise rejection of
-/// inconsistent snapshots, scopes, hashes, and offsets.
+/// inconsistent snapshots, scopes, hashes, offsets, and references.
 pub struct EvaluationFixture {
     pub fixture: SyntheticFixture,
     pub example_ids: Vec<String>,
     pub reversed: BTreeSet<String>,
+    pub package_files: BTreeMap<String, Vec<u8>>,
+    pub full_package_files: BTreeMap<String, Vec<u8>>,
+    pub decoded_package: DecodedPackage,
     pub bundle: EvaluationBundle,
-    pub resolver: InMemoryAuthorizedContentResolver,
     pub prepared: PreparedRun,
     pub manifest: RunManifest,
     pub output: PipelineOutput,
     pub recall_reference: Option<ExhaustiveRecallReference>,
+}
+
+/// Produce a fresh verified package projection and its authorized resolver over
+/// the fixture's canonical development-subset package files.
+pub fn fresh_package_projection(fixture: &EvaluationFixture) -> ProjectedPackage {
+    project_development_package_files(&fixture.package_files)
+        .expect("canonical development package must project")
 }
 
 /// Build a complete fixture from selected public synthetic examples.
@@ -1020,9 +1433,45 @@ pub fn evaluation_fixture(
     options: &FixtureRunOptions,
     with_exhaustive_reference: bool,
 ) -> EvaluationFixture {
+    evaluation_fixture_with(
+        example_ids,
+        reversed,
+        options,
+        with_exhaustive_reference,
+        |_| {},
+    )
+}
+
+/// Build a complete package-based fixture after configuring the typed package
+/// inputs before the real package writer seals them.
+pub fn evaluation_fixture_with(
+    example_ids: &[&str],
+    reversed: &[&str],
+    options: &FixtureRunOptions,
+    with_exhaustive_reference: bool,
+    configure: impl FnOnce(&mut PackageBuildParts),
+) -> EvaluationFixture {
     let fixture = SyntheticFixture::load();
-    let bundle = build_bundle(&fixture, example_ids, reversed);
-    let resolver = build_resolver(&fixture, &bundle);
+    let rows: Vec<(&str, Split)> = example_ids.iter().map(|id| (*id, Split::Train)).collect();
+    let package = canonical_package_fixture_with(&fixture, &rows, reversed, configure);
+    let projected = project_development_package_files(&package.subset_files)
+        .expect("canonical development_subset package must project");
+    let bundle = projected.into_parts().0;
+    assert!(
+        bundle.package_projection.is_some(),
+        "development package projection must carry linked provenance"
+    );
+    bundle
+        .verify_linked_projection()
+        .expect("linked package projection must verify");
+    assert_eq!(
+        bundle.split_proof, package.decoded_subset.split_proof,
+        "original package proof must be preserved unchanged"
+    );
+    assert_eq!(
+        bundle.exchange, package.decoded_subset.exchange,
+        "six-field exchange rows must be preserved unchanged"
+    );
     let (prepared, manifest) = build_prepared(&fixture, example_ids, options);
     let recall_reference = with_exhaustive_reference
         .then(|| reference_for(&prepared, "synthetic-exhaustive-development-reference"));
@@ -1045,8 +1494,10 @@ pub fn evaluation_fixture(
             .into_iter()
             .collect(),
         reversed: reversed.iter().map(|id| (*id).to_owned()).collect(),
+        package_files: package.subset_files,
+        full_package_files: package.full_files,
+        decoded_package: package.decoded_subset,
         bundle,
-        resolver,
         prepared,
         manifest,
         output,
@@ -1216,27 +1667,58 @@ pub struct RealCoverageView {
     pub missed_positive_count: Option<usize>,
     pub missed_positive_ids: Option<Vec<String>>,
     pub ledger: BTreeMap<String, i64>,
+    pub scoring_coverage: EvaluationValue,
+    pub retrieval_coverage: EvaluationValue,
 }
 
-/// Redacted view of one real `ModelEvaluator.evaluate` report for integration
-/// assertions; it never retains raw submission content.
+/// Precision-target status projected from the real evaluator report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RealPrecisionTargetView {
+    pub target_precision: f64,
+    pub recall_at_target_precision: Option<f64>,
+    pub status: String,
+    pub reason: Option<String>,
+    pub fallback_to: Vec<String>,
+    pub fallback_output: Option<String>,
+    pub raw_score_threshold: Option<f64>,
+    pub precision_at_target_precision: Option<f64>,
+    pub calibration_artifact_id: Option<String>,
+    pub calibration_artifact_sha256: Option<String>,
+}
+
+/// Aggregate view of one real `ModelEvaluator.evaluate` report for integration
+/// assertions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RealEvaluationView {
     pub evidence: ExpectedEvidenceMetrics,
     pub evidence_status: String,
+    pub evidence_excluded_missing_prediction_examples: Option<u64>,
+    pub evidence_excluded_skipped_gold_examples: Option<u64>,
+    pub evidence_exclusion_reason_counts: BTreeMap<String, u64>,
     pub coverage: RealCoverageView,
     pub average_precision: RealMetricView,
+    pub metrics: BTreeMap<String, RealMetricView>,
+    pub precision_target: RealPrecisionTargetView,
+    pub calibration: EvaluationValue,
+    pub provenance: BTreeMap<String, String>,
     pub n_usable: usize,
     pub exclusions_not_evaluated: usize,
     pub evaluator_version: String,
     /// Verified input snapshot digest exposed through evaluator provenance.
     pub content_snapshot_digest: String,
-    /// Complete serialized report text (or equivalent rendered aggregate) used
-    /// to assert that no raw fixture content leaks into the report.
-    pub rendered_report: String,
-    /// Rust `Debug` rendering of the returned report wrapper at the adapter
-    /// boundary, likewise checked for raw content.
-    pub debug_report: String,
+}
+
+/// Build lexical-only pipeline options with an optional explicit recall
+/// reference.
+pub fn evaluation_options<'a>(
+    manifest: &'a RunManifest,
+    recall_reference: Option<&'a ExhaustiveRecallReference>,
+) -> PipelineOptions<'a> {
+    let mut options = PipelineOptions::lexical_only(manifest);
+    if let Some(reference) = recall_reference {
+        options = options.with_recall_reference(reference);
+    }
+    options
 }
 
 /// Invoke the real in-process evaluator through the public Bridge runner using
@@ -1244,44 +1726,44 @@ pub struct RealEvaluationView {
 ///
 /// The runner preflights split isolation, runs the real pipeline, projects the
 /// validated evaluation input internally, and calls the real Python
-/// `ModelEvaluator.evaluate`; this helper only maps the redacted report into
-/// test-facing aggregate fields.
+/// `ModelEvaluator.evaluate`; this helper only maps the report into test-facing
+/// aggregate fields.
 pub fn run_real_evaluation(
     prepared: &PreparedRun,
     manifest: &RunManifest,
     bundle: &EvaluationBundle,
     split: Split,
-    resolver: &mut InMemoryAuthorizedContentResolver,
+    resolver: &mut dyn AuthorizedContentResolver,
     recall_reference: Option<&ExhaustiveRecallReference>,
 ) -> Result<RealEvaluationView, DetectionError> {
-    let mut options = PipelineOptions::lexical_only(manifest);
-    if let Some(reference) = recall_reference {
-        options = options.with_recall_reference(reference);
-    }
+    let options = evaluation_options(manifest, recall_reference);
     let report = run_evaluation(prepared, options, bundle, split, resolver)?;
     Ok(real_evaluation_view(report))
 }
 
-/// Invoke the real evaluator over the complete stored fixture (bundle,
-/// prepared run, manifest, resolver, and optional fixture recall reference).
+/// Invoke the real evaluator through the verified package-based runner over
+/// the fixture's canonical development-subset package and its authorized
+/// package resolver.
 pub fn evaluate_fixture_real(
     fixture: &EvaluationFixture,
     split: Split,
 ) -> Result<RealEvaluationView, DetectionError> {
-    let mut resolver = fixture.resolver.clone();
-    run_real_evaluation(
+    let mut projected = fresh_package_projection(fixture);
+    let options = evaluation_options(&fixture.manifest, fixture.recall_reference.as_ref());
+    let report = run_package_evaluation(
         &fixture.prepared,
-        &fixture.manifest,
-        &fixture.bundle,
+        options,
+        &mut projected,
         split,
-        &mut resolver,
-        fixture.recall_reference.as_ref(),
-    )
+        None,
+        None,
+    )?;
+    Ok(real_evaluation_view(report))
 }
 
-fn real_evaluation_view(report: homework_core::evaluation::EvaluationReport) -> RealEvaluationView {
-    let debug_report = format!("{:?}", report);
-    let rendered_report = format!("{:#?}", report);
+pub fn real_evaluation_view(
+    report: homework_core::evaluation::EvaluationReport,
+) -> RealEvaluationView {
     let evidence = &report.evidence;
     let (copying_value, copying_n, copying_status) = match &report.coverage.copying_positive_recall
     {
@@ -1317,6 +1799,11 @@ fn real_evaluation_view(report: homework_core::evaluation::EvaluationReport) -> 
     RealEvaluationView {
         evidence,
         evidence_status: report.evidence.status.clone(),
+        evidence_excluded_missing_prediction_examples: report
+            .evidence
+            .excluded_missing_prediction_examples,
+        evidence_excluded_skipped_gold_examples: report.evidence.excluded_skipped_gold_examples,
+        evidence_exclusion_reason_counts: report.evidence.exclusion_reason_counts.clone(),
         coverage: RealCoverageView {
             mode: report.coverage.mode.clone(),
             status: report.coverage.status.clone(),
@@ -1341,8 +1828,41 @@ fn real_evaluation_view(report: homework_core::evaluation::EvaluationReport) -> 
                 .iter()
                 .map(|(key, value)| (key.clone(), *value as i64))
                 .collect(),
+            scoring_coverage: report.coverage.scoring_coverage.clone(),
+            retrieval_coverage: report.coverage.retrieval_coverage.clone(),
         },
         average_precision,
+        metrics: report
+            .metrics
+            .iter()
+            .map(|(key, metric)| {
+                (
+                    key.clone(),
+                    RealMetricView {
+                        value: metric.value,
+                        n: metric.n as usize,
+                        status: metric.status.clone(),
+                    },
+                )
+            })
+            .collect(),
+        precision_target: RealPrecisionTargetView {
+            target_precision: report.precision_target.target_precision,
+            recall_at_target_precision: report.precision_target.recall_at_target_precision,
+            status: report.precision_target.status.clone(),
+            reason: report.precision_target.reason.clone(),
+            fallback_to: report.precision_target.fallback_to.clone(),
+            fallback_output: report.precision_target.fallback_output.clone(),
+            raw_score_threshold: report.precision_target.raw_score_threshold,
+            precision_at_target_precision: report.precision_target.precision_at_target_precision,
+            calibration_artifact_id: report.precision_target.calibration_artifact_id.clone(),
+            calibration_artifact_sha256: report
+                .precision_target
+                .calibration_artifact_sha256
+                .clone(),
+        },
+        calibration: report.calibration.clone(),
+        provenance: report.provenance.clone(),
         n_usable: report.dataset.n_usable as usize,
         exclusions_not_evaluated: report.exclusions.get("not_evaluated").copied().unwrap_or(0)
             as usize,
@@ -1352,7 +1872,287 @@ fn real_evaluation_view(report: homework_core::evaluation::EvaluationReport) -> 
             .get("content_snapshot_digest")
             .cloned()
             .unwrap_or_default(),
-        rendered_report,
-        debug_report,
     }
+}
+
+static NEXT_CALIBRATION_DIR: AtomicU64 = AtomicU64::new(0);
+
+/// Verified calibration files generated by A's real development-package
+/// artifact builder. The directory is removed on drop.
+pub struct GeneratedCalibration {
+    directory: PathBuf,
+    pub artifact_path: PathBuf,
+    pub quality_report_path: PathBuf,
+    pub artifact_id: String,
+    pub version: String,
+    pub schema: String,
+    pub target: String,
+    pub reference_population: String,
+    pub base_rate: f64,
+    pub artifact_sha256: String,
+    pub quality_report_sha256: String,
+    pub scorer_path: PathBuf,
+    pub scorer_sha256: String,
+    pub artifact: CalibrationArtifact,
+    pub provenance: ArtifactProvenance,
+}
+
+impl Drop for GeneratedCalibration {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+impl GeneratedCalibration {
+    pub fn binding(&self) -> CalibrationFileBinding {
+        CalibrationFileBinding {
+            artifact_path: self.artifact_path.clone(),
+            expected_artifact_sha256: self.artifact_sha256.clone(),
+            quality_report_path: Some(self.quality_report_path.clone()),
+            expected_quality_report_sha256: Some(self.quality_report_sha256.clone()),
+            scorer_path: Some(self.scorer_path.clone()),
+            expected_scorer_sha256: Some(self.scorer_sha256.clone()),
+        }
+    }
+
+    pub fn calibration_input(&self) -> CalibrationInput<'_> {
+        CalibrationInput::Supplied {
+            artifact: &self.artifact,
+            provenance: &self.provenance,
+        }
+    }
+}
+
+fn write_package_files_to_directory(
+    root: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    for (relative, bytes) in files {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn extract_platt_parameters(value: &Bound<'_, PyAny>) -> PyResult<PlattParameters> {
+    Ok(PlattParameters {
+        slope: value.get_item("slope")?.extract()?,
+        intercept: value.get_item("intercept")?.extract()?,
+    })
+}
+
+fn extract_calibration_artifact(artifact: &Bound<'_, PyAny>) -> PyResult<CalibrationArtifact> {
+    let global_value = artifact.get_item("global_params")?;
+    let global_params = if global_value.is_none() {
+        None
+    } else {
+        Some(extract_platt_parameters(&global_value)?)
+    };
+    let strata_value = artifact.get_item("strata_params")?;
+    let strata_dict = strata_value.cast::<PyDict>()?;
+    let mut strata_params = BTreeMap::new();
+    for (key, value) in strata_dict.iter() {
+        strata_params.insert(key.extract::<String>()?, extract_platt_parameters(&value)?);
+    }
+    let mut support_records = Vec::new();
+    for item in artifact.get_item("support_records")?.try_iter()? {
+        let record = item?;
+        let reason_value = record.get_item("reason")?;
+        let reason = if reason_value.is_none() {
+            None
+        } else {
+            Some(reason_value.extract::<String>()?)
+        };
+        support_records.push(CalibrationSupportRecord {
+            key: record.get_item("key")?.extract()?,
+            fit_positives: record.get_item("fit_positives")?.extract()?,
+            fit_negatives: record.get_item("fit_negatives")?.extract()?,
+            fit_groups: record.get_item("fit_groups")?.extract()?,
+            check_positives: record.get_item("check_positives")?.extract()?,
+            check_negatives: record.get_item("check_negatives")?.extract()?,
+            check_groups: record.get_item("check_groups")?.extract()?,
+            supported: record.get_item("supported")?.extract()?,
+            reason,
+        });
+    }
+    let mut stratum_names = Vec::new();
+    for item in artifact.get_item("stratum_names")?.try_iter()? {
+        stratum_names.push(item?.extract::<String>()?);
+    }
+    let applicability_value = artifact.get_item("applicability")?;
+    let applicability_dict = applicability_value.cast::<PyDict>()?;
+    let mut applicability = BTreeMap::new();
+    for (key, value) in applicability_dict.iter() {
+        let bounds = value.cast::<PyList>()?;
+        applicability.insert(
+            key.extract::<String>()?,
+            ApplicabilityRange {
+                lower: bounds.get_item(0)?.extract()?,
+                upper: bounds.get_item(1)?.extract()?,
+            },
+        );
+    }
+    Ok(CalibrationArtifact {
+        schema: artifact.get_item("schema")?.extract()?,
+        artifact_id: artifact.get_item("artifact_id")?.extract()?,
+        version: artifact.get_item("version")?.extract()?,
+        target: artifact.get_item("target")?.extract()?,
+        reference_population: artifact.get_item("reference_population")?.extract()?,
+        base_rate: artifact.get_item("base_rate")?.extract()?,
+        global_params,
+        strata_params,
+        support_records,
+        stratum_names,
+        applicability,
+        min_positives: artifact.get_item("min_positives")?.extract()?,
+        min_negatives: artifact.get_item("min_negatives")?.extract()?,
+        min_groups: artifact.get_item("min_groups")?.extract()?,
+        uncertainty_z: artifact.get_item("uncertainty_z")?.extract()?,
+    })
+}
+
+/// Generate a real calibration artifact and separate quality report from a
+/// canonical `development_subset` package directory using A's Python builder.
+/// The returned Rust artifact is decoded from the exact verified file fields so
+/// the bridge can compare loaded and supplied artifacts field-for-field.
+pub fn generate_calibration_files(
+    package_files: &BTreeMap<String, Vec<u8>>,
+) -> GeneratedCalibration {
+    let sequence = NEXT_CALIBRATION_DIR.fetch_add(1, Ordering::Relaxed);
+    let directory = std::env::temp_dir().join(format!(
+        "homework-evaluation-calibration-{}-{sequence}",
+        std::process::id()
+    ));
+    let package_dir = directory.join("package");
+    let artifact_dir = directory.join("artifacts");
+    fs::create_dir_all(&package_dir).expect("calibration package directory must be creatable");
+    fs::create_dir_all(&artifact_dir).expect("calibration artifact directory must be creatable");
+    write_package_files_to_directory(&package_dir, package_files)
+        .expect("canonical package files must be writable to the calibration directory");
+
+    let model_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/src");
+    let (artifact, report_sha256, artifact_sha256, scorer_sha256) = Python::attach(
+        |py| -> PyResult<(CalibrationArtifact, String, String, String)> {
+            let sys = PyModule::import(py, "sys")?;
+            sys.getattr("path")?
+                .call_method1("insert", (0, model_src.to_string_lossy().to_string()))?;
+            let development = PyModule::import(py, "homework_model.development_package")?;
+            let debug = PyModule::import(py, "homework_model.debug")?;
+            let built = development.call_method1(
+                "build_development_artifacts",
+                (package_dir.to_string_lossy().to_string(),),
+            )?;
+            debug.call_method1(
+                "write_artifacts",
+                (built, artifact_dir.to_string_lossy().to_string()),
+            )?;
+            let json = PyModule::import(py, "json")?;
+            let path_class = PyModule::import(py, "pathlib")?.getattr("Path")?;
+            let artifact_text: String = path_class
+                .call1((artifact_dir
+                    .join("calibrator.json")
+                    .to_string_lossy()
+                    .to_string(),))?
+                .call_method0("read_text")?
+                .extract()?;
+            let manifest_text: String = path_class
+                .call1((artifact_dir
+                    .join("manifest.json")
+                    .to_string_lossy()
+                    .to_string(),))?
+                .call_method0("read_text")?
+                .extract()?;
+            let artifact = json.call_method1("loads", (artifact_text,))?;
+            let manifest = json.call_method1("loads", (manifest_text,))?;
+            let artifacts = manifest.get_item("artifacts")?;
+            let calibration_entry = artifacts.get_item("calibration_report")?;
+            let scorer_entry = artifacts.get_item("scorer")?;
+            let report_sha256: String = calibration_entry.get_item("sha256")?.extract()?;
+            let artifact_sha256: String =
+                calibration_entry.get_item("artifact_sha256")?.extract()?;
+            let scorer_sha256: String = scorer_entry.get_item("sha256")?.extract()?;
+            Ok((
+                extract_calibration_artifact(&artifact)?,
+                report_sha256,
+                artifact_sha256,
+                scorer_sha256,
+            ))
+        },
+    )
+    .expect("real calibration artifact generation must succeed");
+
+    let artifact_path = artifact_dir.join("calibrator.json");
+    let quality_report_path = artifact_dir.join("calibration_report.json");
+    let scorer_path = artifact_dir.join("scorer.json");
+    assert_eq!(
+        sha256_hex(&fs::read(&artifact_path).expect("calibrator file must exist")),
+        artifact_sha256
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&quality_report_path).expect("calibration report file must exist")),
+        report_sha256
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&scorer_path).expect("scorer file must exist")),
+        scorer_sha256
+    );
+    let schema = artifact.schema.clone();
+    let artifact_id = artifact.artifact_id.clone();
+    let version = artifact.version.clone();
+    let target = artifact.target.clone();
+    let reference_population = artifact.reference_population.clone();
+    let base_rate = artifact.base_rate;
+    artifact
+        .validate()
+        .expect("decoded Rust calibration artifact must validate");
+    let provenance = ArtifactProvenance {
+        artifact_id: artifact_id.clone(),
+        version: version.clone(),
+        artifact_sha256: artifact_sha256.clone(),
+    };
+    GeneratedCalibration {
+        directory,
+        artifact_path,
+        quality_report_path,
+        artifact_id,
+        version,
+        schema,
+        target,
+        reference_population,
+        base_rate,
+        artifact_sha256,
+        quality_report_sha256: report_sha256,
+        scorer_path,
+        scorer_sha256,
+        artifact,
+        provenance,
+    }
+}
+
+/// Calibration package rows: enough positive/negative train rows for the real
+/// trainer plus calibration fit/check rows with both classes. All are public
+/// synthetic development examples, none are test rows.
+pub const CALIBRATION_PACKAGE_ROWS: &[(&str, Split)] = &[
+    ("syn2-ex-001", Split::Train),
+    ("syn2-ex-002", Split::Train),
+    ("syn2-ex-003", Split::Train),
+    ("syn2-ex-004", Split::Train),
+    ("syn2-ex-005", Split::Train),
+    ("syn2-ex-006", Split::Train),
+    ("syn2-ex-007", Split::Train),
+    ("syn2-ex-008", Split::Train),
+    ("syn2-ex-020", Split::Calibration),
+    ("syn2-ex-021", Split::Calibration),
+    ("syn2-ex-022", Split::Calibration),
+    ("syn2-ex-015", Split::Calibration),
+];
+
+/// Build the canonical development-subset package files used to generate real
+/// calibration files through A.
+pub fn calibration_package_files(fixture: &SyntheticFixture) -> BTreeMap<String, Vec<u8>> {
+    let package = canonical_package_fixture(fixture, CALIBRATION_PACKAGE_ROWS, &[]);
+    package.subset_files
 }

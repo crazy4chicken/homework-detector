@@ -12,8 +12,7 @@ const CANDIDATE_NOMINATION_POLICY_VERSION: &str = "candidate-nomination-v1";
 /// Validate manifest, trusted authorization, versions, and declared references
 /// before any file processing or scoring.
 ///
-/// All returned diagnostics are static and contain no submission content or
-/// caller-supplied identifiers.
+/// All returned diagnostics are static.
 pub(crate) fn validate(
     input: &RunInput,
     require_declared_snapshot_hash: bool,

@@ -26,7 +26,7 @@ pub struct EncodingResult {
     pub embeddings: Vec<Embedding>,
 }
 
-/// Model-boundary failure with stable code, category, and redacted diagnostic.
+/// Model-boundary failure with stable code, category, and diagnostic.
 ///
 /// Categories mirror the Python model boundary: `validation`, `artifact`,
 /// `feature`, `split_leakage`, `training`, `calibration`, `evaluation`,
@@ -36,14 +36,14 @@ pub struct EncodingResult {
 pub struct ModelError {
     pub code: String,
     /// Stable error category; preserves the Python model error class category
-    /// for mapped model errors and never carries content.
+    /// for mapped model errors.
     pub category: String,
-    /// Redacted diagnostic; must not contain submission content.
+    /// Diagnostic; must not expose secrets or credentials.
     pub message: String,
 }
 
 impl ModelError {
-    /// Construct a typed model error with a stable code, category, and redacted message.
+    /// Construct a typed model error with a stable code, category, and diagnostic.
     pub fn new(
         code: impl Into<String>,
         category: impl Into<String>,

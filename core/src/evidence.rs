@@ -22,7 +22,7 @@ use crate::{Id, Sha256, SnapshotFile, SnapshotSubmission};
 /// Fixed, versioned domain-separation label for evidence identity.
 const EVIDENCE_ID_DOMAIN: &[u8] = b"homework-detector/evidence-id/v1";
 
-/// Redacted reason recorded when raw offsets split a UTF-8 scalar.
+/// Reason recorded when raw offsets split a UTF-8 scalar.
 const NOT_SCALAR_BOUNDARY_REASON: &str = "offsets are not valid UTF-8 scalar boundaries";
 
 /// Side label of a submission in a pair; swapping sides preserves identity and score.
@@ -133,7 +133,7 @@ pub struct EvidenceRejection {
 }
 
 /// Result of source-bound batch validation: accepted pairs, per-candidate
-/// validation records, and redacted rejection records for audit.
+/// validation records, and rejection records for audit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvidenceBatch {
     pub accepted: Vec<EvidenceSpanPair>,
@@ -148,8 +148,8 @@ pub struct EvidenceBatch {
 /// carry the matched run's normalized view range and are constructed only
 /// through [`SpanFactory`], never from a raw range alone.
 ///
-/// Invalid bounds or provenance return a static redacted error. Offsets that
-/// split a UTF-8 scalar produce `LineColumn::Unavailable` with a redacted reason.
+/// Invalid bounds or provenance return a static error. Offsets that
+/// split a UTF-8 scalar produce `LineColumn::Unavailable` with a static reason.
 pub fn verified_span(
     side: Side,
     file: &SnapshotFile,
@@ -343,7 +343,7 @@ pub fn evidence_pair(
 ///
 /// A failing side rejects the entire pair. Rejected pairs never appear in
 /// `accepted`; each gets an `EvidenceValidation` with `valid: false` and a
-/// static redacted reason, plus a redacted `EvidenceRejection` for audit.
+/// static reason, plus an `EvidenceRejection` for audit.
 pub fn validate_evidence_batch(
     pair_id: &str,
     left: &SnapshotSubmission,

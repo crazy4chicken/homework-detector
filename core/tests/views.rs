@@ -174,7 +174,7 @@ fn multilingual_full_casefold_and_compatibility_forms() {
 }
 
 #[test]
-fn debug_redacts_raw_and_normalized_content() {
+fn debug_bounds_raw_and_normalized_content() {
     let view = NormalizedView::new("TopSecret Passage");
     let debug = format!("{view:?}");
 

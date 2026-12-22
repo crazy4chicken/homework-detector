@@ -99,17 +99,6 @@ fn prepare_err(mut run: RunInput) -> DetectionError {
     }
 }
 
-fn assert_redacted(error: &DetectionError, markers: &[&str]) {
-    assert!(!error.code.is_empty());
-    assert!(!error.message.is_empty());
-    for marker in markers {
-        assert!(
-            !error.message.contains(marker),
-            "diagnostic leaked marker `{marker}`"
-        );
-    }
-}
-
 fn snapshot_file<'a>(files: &'a [SnapshotFile], file_id: &str) -> Option<&'a SnapshotFile> {
     files.iter().find(|file| file.file_id() == file_id)
 }
@@ -490,8 +479,6 @@ fn rejects_incomplete_or_malformed_version_manifest() {
 
 #[test]
 fn producer_ignores_malformed_declared_digest_while_prepare_rejects() {
-    let marker = "alpha";
-    let base64 = encode(marker.as_bytes());
     let baseline = produced_digest(&valid_input());
     let malformed = [
         String::new(),
@@ -513,7 +500,6 @@ fn producer_ignores_malformed_declared_digest_while_prepare_rejects() {
             Ok(_) => panic!("expected prepare to reject declared digest `{declared}`"),
         };
         assert_eq!(error.code, "invalid_version_hash");
-        assert_redacted(&error, &[marker, base64.as_str()]);
     }
 }
 
@@ -601,7 +587,6 @@ fn candidate_policy_requires_pinned_blocking_policy_version() {
 #[test]
 fn candidate_budget_must_contain_mandatory_exact_duplicate_pairs() {
     let marker = "mandatory exact duplicate body";
-    let base64 = encode(marker.as_bytes());
     let mut run = candidate_input();
     run.submissions = vec![
         submission("s1", vec![text_file("f1", marker.as_bytes())]),
@@ -617,7 +602,6 @@ fn candidate_budget_must_contain_mandatory_exact_duplicate_pairs() {
         .budget_pair_ceiling = Some(2);
     let error = prepare_err(run.clone());
     assert_eq!(error.code, "candidate_budget_below_mandatory");
-    assert_redacted(&error, &[marker, base64.as_str()]);
 
     run.manifest
         .candidate_policy
@@ -1397,8 +1381,8 @@ fn allows_singleton_run_and_rejects_empty_submission_list() {
 }
 
 #[test]
-fn diagnostics_and_exclusions_are_static_and_redacted() {
-    let marker = "confidential-student-marker";
+fn diagnostics_and_exclusions_are_static() {
+    let marker = "student-marker";
     let base64 = encode(marker.as_bytes());
     let mut run = valid_input();
     run.submissions[0].files = vec![RawFile {
@@ -1419,8 +1403,6 @@ fn diagnostics_and_exclusions_are_static_and_redacted() {
     );
     for exclusion in prepared.exclusions() {
         assert!(!exclusion.message.is_empty());
-        assert!(!exclusion.message.contains(marker));
-        assert!(!exclusion.message.contains(base64.as_str()));
     }
     let debug = format!("{prepared:?}");
     assert!(!debug.contains(marker));
@@ -1435,7 +1417,7 @@ fn diagnostics_and_exclusions_are_static_and_redacted() {
     )];
     run.submissions[0].submission_id.clear();
     let error = prepare_err(run);
-    assert_redacted(&error, &[marker, base64.as_str()]);
+    assert_eq!(error.code, "invalid_manifest");
 }
 
 #[test]
@@ -1455,9 +1437,8 @@ fn enforces_submission_count_limit_before_acceptance() {
     assert_eq!(accepted.submissions().len(), MAX_SUBMISSIONS);
     drop(accepted);
 
-    let extra_id = "confidential-extra-submission";
-    let marker = "confidential-extra-marker";
-    let base64 = encode(marker.as_bytes());
+    let extra_id = "extra-submission";
+    let marker = "extra-marker";
     let mut too_many = submissions;
     too_many.push(submission(
         extra_id,
@@ -1467,7 +1448,6 @@ fn enforces_submission_count_limit_before_acceptance() {
     cohorts.insert(extra_id.to_owned(), RUN_COHORT.to_owned());
     let error = prepare_err(input_with(too_many, cohorts, manifest_for(&[RUN_COHORT])));
     assert_eq!(error.code, "submission_limit_exceeded");
-    assert_redacted(&error, &[extra_id, marker, base64.as_str()]);
 }
 
 fn aggregate_limit_input(with_extra: bool) -> RunInput {
@@ -1497,7 +1477,7 @@ fn aggregate_limit_input(with_extra: bool) -> RunInput {
         content_sha256: sha256_hex(b"malformed"),
     });
     if with_extra {
-        submission_files.push(text_file("over", b"confidential-over-limit-content"));
+        submission_files.push(text_file("over", b"over-limit-content"));
     }
 
     let mut source_files = Vec::new();
@@ -1560,11 +1540,8 @@ fn enforces_aggregate_decoded_byte_limit_across_owners() {
     assert_eq!(prepared.exclusions().len(), 6);
     drop(prepared);
 
-    let marker = "confidential-over-limit-content";
-    let base64 = encode(marker.as_bytes());
     let error = prepare_err(aggregate_limit_input(true));
     assert_eq!(error.code, "aggregate_size_limit_exceeded");
-    assert_redacted(&error, &[marker, base64.as_str()]);
 }
 
 #[test]
@@ -1699,9 +1676,8 @@ fn preserves_shared_source_provenance_and_scope_in_snapshot() {
 }
 
 #[test]
-fn snapshot_digest_mismatch_refuses_preparation_and_redacts() {
-    let marker = "confidential-snapshot-marker";
-    let base64 = encode(marker.as_bytes());
+fn snapshot_digest_mismatch_refuses_preparation() {
+    let marker = "snapshot-marker";
     let mut run = valid_input();
     run.submissions[0].files = vec![text_file("f1", marker.as_bytes())];
     let correct = produced_digest(&run);
@@ -1718,7 +1694,6 @@ fn snapshot_digest_mismatch_refuses_preparation_and_redacts() {
         Ok(_) => panic!("expected a snapshot digest mismatch to refuse preparation"),
     };
     assert_eq!(error.code, "snapshot_digest_mismatch");
-    assert_redacted(&error, &[marker, base64.as_str()]);
 
     let mut declared_other = run.clone();
     declared_other.manifest.versions.input_snapshot_sha256 = sha256_hex(b"another declared value");

@@ -1,22 +1,28 @@
-//! In-process evaluator runner bridging the validated Core projection into the
-//! real `homework_model.ModelEvaluator` via PyO3 (REQ-041–REQ-045, REQ-065,
-//! REQ-066, REQ-067).
+//! In-process development evaluation runner bridging the validated Core
+//! projection into the real `homework_model.ModelEvaluator` via PyO3
+//! (REQ-041–REQ-045, REQ-065, REQ-066, REQ-067).
 //!
 //! The runner accepts only raw inputs (prepared snapshot, pipeline options,
-//! sealed evaluation bundle, declared split, authorized resolver), preflights
-//! split isolation before running the pipeline, constructs the trusted
-//! projection internally, and converts the validated records into real Python
-//! dataclasses. Authorized content is resolved once by the projection for
-//! verified span file references and handed to Python through a callable that
-//! only answers those exact verified references; bytes are dropped after the
-//! call and never enter the projection or report. Python errors preserve
-//! stable typed codes with redacted messages.
+//! sealed or package-projected evaluation bundle, declared train/calibration
+//! split, authorized resolver, verified calibration file bindings). It runs
+//! full preflight before the pipeline and before any content resolution,
+//! constructs the trusted projection internally, and converts the validated
+//! records into real Python dataclasses. Calibration identity and held-out
+//! quality are loaded only through A's verified Python file loaders; the
+//! bridge never reconstructs a calibration artifact or calibrator. Authorized
+//! content is resolved once by the projection for verified span file
+//! references and handed to Python through a callable that only answers those
+//! exact verified references; bytes are dropped after the call and never enter
+//! the projection or report. Public diagnostic identifiers are preserved;
+//! Python errors preserve stable typed codes with redacted messages, and
+//! unexpected Python exceptions map to one static redacted error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use homework_datasets::{
     AuthorizedContentResolver, EvaluationBundle, HeldOutUnitKind, LeakageUnitKind, PackageKind,
-    Side as ExchangeSide, Split, SplitProof,
+    ProjectedPackage, Side as ExchangeSide, Split, SplitProof,
 };
 use pyo3::exceptions::{PyKeyboardInterrupt, PySystemExit};
 use pyo3::prelude::*;
@@ -27,12 +33,22 @@ use pyo3::types::{
 use crate::ComparisonMode;
 use crate::detection::DetectionError;
 use crate::evaluation::{
-    EvaluationInput, EvaluationSpan, VerifiedContentKey, verify_evaluation_split_isolation,
+    EvaluationInput, EvaluationSpan, VerifiedContentKey, verify_evaluation_preflight,
 };
 use crate::input::ExclusionReason;
 use crate::pipeline::{PipelineOptions, run_pipeline};
-use crate::policy::{CalibrationInput, PlattParameters, ThresholdPolicyInput};
+use crate::policy::{CalibrationInput, ThresholdPolicyInput, validate_calibration_binding};
 use crate::prepare::PreparedRun;
+use crate::replay::LoadedArtifactRole;
+
+macro_rules! py_try {
+    ($py:expr, $base:expr, $expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(error) => return Err(map_python_error($py, error, $base)),
+        }
+    };
+}
 
 /// One metric value with its cluster-bootstrap interval and status.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +99,9 @@ pub struct EvaluationEvidence {
     pub gold_spans: Option<u64>,
     pub top_evidence_contains_copied_passage_rate: Option<f64>,
     pub top_evidence_examples: Option<u64>,
+    pub excluded_missing_prediction_examples: Option<u64>,
+    pub excluded_skipped_gold_examples: Option<u64>,
+    pub exclusion_reason_counts: BTreeMap<String, u64>,
 }
 
 /// Group overmerge summary from the evaluator report.
@@ -122,6 +141,8 @@ pub struct EvaluationCoverageReport {
     pub mode: String,
     pub status: String,
     pub ledger: BTreeMap<String, u64>,
+    pub scoring_coverage: EvaluationValue,
+    pub retrieval_coverage: EvaluationValue,
     pub recall: EvaluationRecall,
     pub copying_positive_recall: Option<EvaluationCopyingPositiveRecall>,
     pub missed_positive_count: Option<u64>,
@@ -154,6 +175,7 @@ pub struct EvaluationPrecisionTarget {
     pub target_precision: f64,
     pub recall_at_target_precision: Option<f64>,
     pub status: String,
+    pub reason: Option<String>,
     pub fallback_to: Vec<String>,
     pub fallback_output: Option<String>,
     pub raw_score_threshold: Option<f64>,
@@ -201,16 +223,38 @@ pub struct EvaluationReport {
     pub precision_target: EvaluationPrecisionTarget,
 }
 
-/// Run the real in-process evaluator over one declared split of a sealed
-/// evaluation bundle.
+/// Verified on-disk calibration artifact binding and separate held-out quality
+/// report binding. Paths and trusted SHA-256 values are handed to A's verified
+/// Python loader; the bridge never reconstructs calibration artifacts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalibrationFileBinding {
+    pub artifact_path: PathBuf,
+    pub expected_artifact_sha256: String,
+    pub quality_report_path: Option<PathBuf>,
+    pub expected_quality_report_sha256: Option<String>,
+    pub scorer_path: Option<PathBuf>,
+    pub expected_scorer_sha256: Option<String>,
+}
+
+/// Optional explicit frozen raw-score threshold chosen on held-out
+/// calibration/check data. It is accepted only when bound to independently
+/// verified calibration/check provenance, support, and quality.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrozenThresholdInput {
+    pub raw_score_threshold: f64,
+    pub target_precision: f64,
+    pub calibration_artifact_id: String,
+    pub calibration_artifact_sha256: String,
+    pub provenance: BTreeMap<String, String>,
+}
+
+/// Run the real in-process evaluator over one declared train/calibration split
+/// of a sealed evaluation bundle without calibration files.
 ///
-/// Split isolation is verified before the pipeline runs. The trusted
-/// projection is constructed internally; callers cannot pass a prebuilt or
-/// mutable projection. `options.recall_reference` is bound by the pipeline and
-/// projection identically. The Python evaluator receives frozen scores,
-/// exclusions, coverage counts, scoped joins, file-aware gold/predicted spans,
-/// split proof, provenance, and a strict resolver backed only by verified
-/// evidence file references.
+/// This is the safe uncalibrated development entry: full preflight runs before
+/// the pipeline and before any content resolution, supplied calibration options
+/// without verified file bindings are refused, and the evaluator reports
+/// calibration quality and precision-target availability as unavailable.
 pub fn run_evaluation(
     prepared: &PreparedRun,
     options: PipelineOptions<'_>,
@@ -218,7 +262,95 @@ pub fn run_evaluation(
     split: Split,
     resolver: &mut dyn AuthorizedContentResolver,
 ) -> Result<EvaluationReport, DetectionError> {
-    verify_evaluation_split_isolation(prepared, bundle, split)?;
+    run_evaluation_internal(prepared, options, bundle, split, resolver, None, None)
+}
+
+/// Run the real in-process evaluator using verified calibration file bindings
+/// loaded and hash-checked by A's Python loader.
+///
+/// The calibration artifact path and trusted SHA-256 must match
+/// `options.calibration` provenance and the declared manifest version before
+/// the pipeline runs. A verified quality report is required for quality to be
+/// claimed; a missing or unverified report leaves quality and any held-out
+/// threshold unavailable and never passes.
+pub fn run_evaluation_with_calibration(
+    prepared: &PreparedRun,
+    options: PipelineOptions<'_>,
+    bundle: &EvaluationBundle,
+    split: Split,
+    resolver: &mut dyn AuthorizedContentResolver,
+    calibration_files: Option<&CalibrationFileBinding>,
+    frozen_threshold: Option<&FrozenThresholdInput>,
+) -> Result<EvaluationReport, DetectionError> {
+    run_evaluation_internal(
+        prepared,
+        options,
+        bundle,
+        split,
+        resolver,
+        calibration_files,
+        frozen_threshold,
+    )
+}
+
+/// Run the real in-process evaluator from a verified package projection,
+/// carrying its linked projection provenance into the evaluator provenance.
+///
+/// Preflight verifies the original package/proof binding and linked projection
+/// identity before the pipeline or any content resolution.
+pub fn run_package_evaluation(
+    prepared: &PreparedRun,
+    options: PipelineOptions<'_>,
+    projected: &mut ProjectedPackage,
+    split: Split,
+    calibration_files: Option<&CalibrationFileBinding>,
+    frozen_threshold: Option<&FrozenThresholdInput>,
+) -> Result<EvaluationReport, DetectionError> {
+    if projected.bundle().package_projection.is_none() {
+        return Err(bridge_error(
+            "evaluation_package_projection_missing",
+            "package evaluation requires a linked package projection",
+        ));
+    }
+    projected
+        .verify_linked_projection()
+        .map_err(bundle_validation_error)?;
+    let (bundle, resolver) = projected.as_mut_parts();
+    run_evaluation_internal(
+        prepared,
+        options,
+        bundle,
+        split,
+        resolver,
+        calibration_files,
+        frozen_threshold,
+    )
+}
+
+fn bundle_validation_error(error: homework_datasets::DatasetError) -> DetectionError {
+    let reason = match error {
+        homework_datasets::DatasetError::Unauthorized => "unauthorized",
+        homework_datasets::DatasetError::SplitLeakage => "split_leakage",
+        homework_datasets::DatasetError::InvalidInput(reason) => reason,
+    };
+    DetectionError {
+        code: "evaluation_bundle_invalid".to_owned(),
+        message: format!("evaluation bundle validation failed: {reason}"),
+    }
+}
+
+fn run_evaluation_internal(
+    prepared: &PreparedRun,
+    options: PipelineOptions<'_>,
+    bundle: &EvaluationBundle,
+    split: Split,
+    resolver: &mut dyn AuthorizedContentResolver,
+    calibration_files: Option<&CalibrationFileBinding>,
+    frozen_threshold: Option<&FrozenThresholdInput>,
+) -> Result<EvaluationReport, DetectionError> {
+    verify_evaluation_preflight(prepared, bundle, split, options.recall_reference)?;
+    verify_calibration_options_binding(&options, calibration_files)?;
+    let loaded_calibration = preflight_calibration(&options, calibration_files, frozen_threshold)?;
 
     let calibration = options.calibration;
     let threshold_policy = options.threshold_policy;
@@ -236,16 +368,811 @@ pub fn run_evaluation(
         &mut verified_content,
     )?;
 
-    evaluate_with_python(&input, verified_content, calibration, threshold_policy)
+    let mut provenance = evaluator_provenance_strings(&input, calibration, threshold_policy);
+    provenance.insert("evaluation_scope".to_owned(), "development_only".to_owned());
+    provenance.insert("locked_test".to_owned(), "false".to_owned());
+    if let Some(loaded) = &loaded_calibration {
+        for (key, value) in &loaded.provenance {
+            provenance.insert(key.clone(), value.clone());
+        }
+    }
+    add_coverage_provenance(&mut provenance, &input);
+
+    evaluate_with_python(&input, verified_content, loaded_calibration, provenance)
 }
 
-macro_rules! py_try {
-    ($py:expr, $base:expr, $expr:expr) => {
-        match $expr {
-            Ok(value) => value,
-            Err(error) => return Err(map_python_error($py, error, $base)),
+/// Verified Python calibration object loaded by A's loader before the pipeline.
+struct LoadedCalibration {
+    calibrator: Py<PyAny>,
+    frozen_threshold: Option<Py<PyAny>>,
+    provenance: BTreeMap<String, String>,
+}
+
+fn verify_calibration_options_binding(
+    options: &PipelineOptions<'_>,
+    calibration_files: Option<&CalibrationFileBinding>,
+) -> Result<(), DetectionError> {
+    match (options.calibration, calibration_files) {
+        (CalibrationInput::Absent, None) => Ok(()),
+        (CalibrationInput::Supplied { .. }, None) => Err(bridge_error(
+            "calibration_identity_unverified",
+            "supplied calibration requires a verified calibration file binding and separate quality report",
+        )),
+        (CalibrationInput::Absent, Some(_)) => Err(bridge_error(
+            "calibration_provenance_mismatch",
+            "calibration files were supplied without calibration options and a declared calibration version",
+        )),
+        (CalibrationInput::Supplied { provenance, .. }, Some(binding)) => {
+            validate_calibration_binding(
+                options.manifest.versions.calibration_version.as_deref(),
+                options.calibration,
+            )?;
+            if binding.expected_artifact_sha256 != provenance.artifact_sha256 {
+                return Err(bridge_error(
+                    "calibration_provenance_mismatch",
+                    "trusted calibration artifact hash does not match calibration provenance",
+                ));
+            }
+            match (
+                &binding.quality_report_path,
+                &binding.expected_quality_report_sha256,
+            ) {
+                (Some(_), None) => {
+                    return Err(bridge_error(
+                        "missing_expected_report_sha256",
+                        "quality report path requires a trusted SHA-256",
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(bridge_error(
+                        "missing_calibration_report",
+                        "trusted quality report SHA-256 requires a report path",
+                    ));
+                }
+                _ => {}
+            }
+            for loaded in options.loaded_artifacts {
+                if loaded.role == LoadedArtifactRole::Calibration
+                    && (loaded.artifact_id != provenance.artifact_id
+                        || loaded.artifact_sha256 != provenance.artifact_sha256
+                        || loaded.version != provenance.version)
+                {
+                    return Err(bridge_error(
+                        "replay_artifact_mismatch",
+                        "declared loaded calibration artifact does not match calibration provenance",
+                    ));
+                }
+            }
+            Ok(())
         }
+    }
+}
+
+fn preflight_calibration(
+    options: &PipelineOptions<'_>,
+    calibration_files: Option<&CalibrationFileBinding>,
+    frozen_threshold: Option<&FrozenThresholdInput>,
+) -> Result<Option<LoadedCalibration>, DetectionError> {
+    let Some(binding) = calibration_files else {
+        if frozen_threshold.is_some() {
+            return Err(bridge_error(
+                "invalid_frozen_threshold",
+                "frozen threshold requires a verified calibration artifact and quality report",
+            ));
+        }
+        return Ok(None);
     };
+    let CalibrationInput::Supplied {
+        artifact,
+        provenance,
+    } = options.calibration
+    else {
+        return Err(bridge_error(
+            "calibration_provenance_mismatch",
+            "calibration files were supplied without calibration options",
+        ));
+    };
+    let artifact_path = binding.artifact_path.to_str().ok_or_else(|| {
+        bridge_error(
+            "calibration_binding_invalid",
+            "calibration artifact path is not valid UTF-8",
+        )
+    })?;
+    let report_path = match &binding.quality_report_path {
+        Some(path) => Some(path.to_str().ok_or_else(|| {
+            bridge_error(
+                "calibration_binding_invalid",
+                "calibration quality report path is not valid UTF-8",
+            )
+        })?),
+        None => None,
+    };
+    if let Some(threshold) = frozen_threshold {
+        if !threshold.raw_score_threshold.is_finite()
+            || !threshold.target_precision.is_finite()
+            || threshold.target_precision <= 0.0
+            || threshold.target_precision > 1.0
+            || threshold.calibration_artifact_id.is_empty()
+            || threshold.calibration_artifact_sha256.is_empty()
+        {
+            return Err(bridge_error(
+                "invalid_frozen_threshold",
+                "frozen threshold fields are invalid",
+            ));
+        }
+        if threshold.calibration_artifact_id != provenance.artifact_id
+            || threshold.calibration_artifact_sha256 != provenance.artifact_sha256
+        {
+            return Err(bridge_error(
+                "calibration_mismatch",
+                "frozen threshold calibration identity does not match the supplied calibration artifact",
+            ));
+        }
+    }
+
+    if binding.scorer_path.is_some() && binding.expected_scorer_sha256.is_none() {
+        return Err(bridge_error(
+            "missing_expected_scorer_sha256",
+            "scorer file binding requires its expected scorer SHA-256",
+        ));
+    }
+    let expected_artifact_sha256 = binding.expected_artifact_sha256.as_str();
+    let expected_report_sha256 = binding.expected_quality_report_sha256.as_deref();
+    let pipeline_scorer = options
+        .model
+        .map(|model| crate::model::ModelBoundary::verified_identity(model))
+        .and_then(|identity| identity.scorer);
+    let (expected_scorer_artifact_id, expected_scorer_sha256, scorer_path) = match &pipeline_scorer
+    {
+        Some((artifact_id, artifact_sha256, _)) => {
+            if let Some(binding_sha256) = &binding.expected_scorer_sha256 {
+                if binding_sha256 != artifact_sha256 {
+                    return Err(bridge_error(
+                        "calibration_provenance_mismatch",
+                        "trusted scorer hash does not match the loaded pipeline scorer identity",
+                    ));
+                }
+            }
+            let scorer_path = match &binding.scorer_path {
+                Some(path) => Some(path.to_str().ok_or_else(|| {
+                    bridge_error(
+                        "calibration_binding_invalid",
+                        "calibration scorer path is not valid UTF-8",
+                    )
+                })?),
+                None => None,
+            };
+            (
+                Some(artifact_id.as_str()),
+                Some(artifact_sha256.as_str()),
+                scorer_path,
+            )
+        }
+        None => (None, None, None),
+    };
+    Python::initialize();
+    Python::attach(|py| -> Result<Option<LoadedCalibration>, DetectionError> {
+        let module = import_model(py).map_err(|_| unexpected_python_error())?;
+        let base_error = module
+            .getattr("ModelError")
+            .map_err(|_| unexpected_python_error())?;
+        let base = &base_error;
+        let loader = module
+            .getattr("load_verified_calibration")
+            .map_err(|_| unexpected_python_error())?;
+        let threshold_object = match frozen_threshold {
+            Some(threshold) => Some(build_frozen_threshold_mapping(py, base, threshold)?),
+            None => None,
+        };
+
+        let kwargs = PyDict::new(py);
+        set_optional_string_kwarg(
+            py,
+            base,
+            &kwargs,
+            "expected_artifact_sha256",
+            Some(expected_artifact_sha256),
+        )?;
+        set_optional_string_kwarg(py, base, &kwargs, "report_path", report_path)?;
+        set_optional_string_kwarg(
+            py,
+            base,
+            &kwargs,
+            "expected_report_sha256",
+            expected_report_sha256,
+        )?;
+        set_optional_string_kwarg(py, base, &kwargs, "scorer_path", scorer_path)?;
+        set_optional_string_kwarg(
+            py,
+            base,
+            &kwargs,
+            "expected_scorer_sha256",
+            expected_scorer_sha256,
+        )?;
+        set_optional_string_kwarg(
+            py,
+            base,
+            &kwargs,
+            "expected_scorer_artifact_id",
+            expected_scorer_artifact_id,
+        )?;
+        if let Some(threshold) = &threshold_object {
+            py_try!(py, base, kwargs.set_item("threshold", threshold));
+        }
+        let verified = match loader.call((artifact_path,), Some(&kwargs)) {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(code) = python_model_error_code(py, &error, base) {
+                    if is_report_verification_error(&code) {
+                        let fallback = PyDict::new(py);
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_artifact_sha256",
+                            Some(expected_artifact_sha256),
+                        )?;
+                        set_optional_string_kwarg(py, base, &fallback, "report_path", None)?;
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_report_sha256",
+                            None,
+                        )?;
+                        set_optional_string_kwarg(py, base, &fallback, "scorer_path", scorer_path)?;
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_scorer_sha256",
+                            expected_scorer_sha256,
+                        )?;
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_scorer_artifact_id",
+                            expected_scorer_artifact_id,
+                        )?;
+                        loader
+                            .call((artifact_path,), Some(&fallback))
+                            .map_err(|error| map_python_error(py, error, base))?
+                    } else if code == "calibration_quality_unavailable"
+                        && threshold_object.is_some()
+                    {
+                        let fallback = PyDict::new(py);
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_artifact_sha256",
+                            Some(expected_artifact_sha256),
+                        )?;
+                        set_optional_string_kwarg(py, base, &fallback, "report_path", report_path)?;
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_report_sha256",
+                            expected_report_sha256,
+                        )?;
+                        set_optional_string_kwarg(py, base, &fallback, "scorer_path", scorer_path)?;
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_scorer_sha256",
+                            expected_scorer_sha256,
+                        )?;
+                        set_optional_string_kwarg(
+                            py,
+                            base,
+                            &fallback,
+                            "expected_scorer_artifact_id",
+                            expected_scorer_artifact_id,
+                        )?;
+                        loader
+                            .call((artifact_path,), Some(&fallback))
+                            .map_err(|error| map_python_error(py, error, base))?
+                    } else {
+                        return Err(map_python_error(py, error, base));
+                    }
+                } else {
+                    return Err(map_python_error(py, error, base));
+                }
+            }
+        };
+
+        let calibrator_object = verified
+            .getattr("calibrator")
+            .map_err(|error| map_python_error(py, error, base))?;
+        let verified_artifact_id: String = verified
+            .getattr("artifact_id")
+            .and_then(|value| value.extract())
+            .map_err(|error| map_python_error(py, error, base))?;
+        let verified_artifact_sha256: String = verified
+            .getattr("artifact_sha256")
+            .and_then(|value| value.extract())
+            .map_err(|error| map_python_error(py, error, base))?;
+        if verified_artifact_id != provenance.artifact_id
+            || verified_artifact_sha256 != provenance.artifact_sha256
+        {
+            return Err(bridge_error(
+                "calibration_provenance_mismatch",
+                "verified calibration file identity does not match calibration provenance",
+            ));
+        }
+        let py_artifact = calibrator_object
+            .getattr("artifact")
+            .map_err(|error| map_python_error(py, error, base))?;
+        compare_loaded_calibration_artifact(py, &py_artifact, base, artifact)?;
+
+        let quality_status: String = verified
+            .getattr("quality_status")
+            .and_then(|value| value.extract())
+            .map_err(|error| map_python_error(py, error, base))?;
+        let scorer_status: String = verified
+            .getattr("scorer_status")
+            .and_then(|value| value.extract())
+            .map_err(|error| map_python_error(py, error, base))?;
+        if scorer_status != "verified"
+            && scorer_status != "unavailable"
+            && scorer_status != "mismatch"
+        {
+            return Err(bridge_error(
+                "invalid_calibration_report",
+                "verified calibration loader returned an unexpected scorer status",
+            ));
+        }
+        if quality_status == "verified" && scorer_status != "verified" {
+            return Err(bridge_error(
+                "invalid_calibration_report",
+                "verified calibration quality requires a verified scorer binding",
+            ));
+        }
+        let loaded_scorer_id =
+            optional_python_attr_string(py, &verified, base, "scorer_artifact_id")?;
+        let loaded_scorer_sha256 =
+            optional_python_attr_string(py, &verified, base, "scorer_artifact_sha256")?;
+        let loaded_scorer_schema =
+            optional_python_attr_string(py, &verified, base, "scorer_schema")?;
+        if scorer_status == "verified" {
+            let Some((model_scorer_id, model_scorer_sha256, _)) = &pipeline_scorer else {
+                return Err(bridge_error(
+                    "calibration_provenance_mismatch",
+                    "verified scorer binding has no loaded pipeline scorer identity",
+                ));
+            };
+            if loaded_scorer_id.as_deref() != Some(model_scorer_id.as_str())
+                || loaded_scorer_sha256.as_deref() != Some(model_scorer_sha256.as_str())
+            {
+                return Err(bridge_error(
+                    "calibration_provenance_mismatch",
+                    "verified scorer identity does not match the loaded pipeline scorer identity",
+                ));
+            }
+            if loaded_scorer_schema
+                .as_deref()
+                .map_or(true, |schema| schema.is_empty())
+            {
+                return Err(bridge_error(
+                    "invalid_calibration_report",
+                    "verified scorer binding is missing its schema",
+                ));
+            }
+        }
+        let raw_threshold_status: String = verified
+            .getattr("threshold_status")
+            .and_then(|value| value.extract())
+            .map_err(|error| map_python_error(py, error, base))?;
+        if quality_status != "verified" && quality_status != "unavailable" {
+            return Err(bridge_error(
+                "invalid_calibration_report",
+                "verified calibration loader returned an unexpected quality status",
+            ));
+        }
+        if raw_threshold_status != "not_provided"
+            && raw_threshold_status != "verified"
+            && raw_threshold_status != "unavailable"
+        {
+            return Err(bridge_error(
+                "invalid_frozen_threshold",
+                "verified calibration loader returned an unexpected threshold status",
+            ));
+        }
+        let threshold_status = if raw_threshold_status == "not_provided" {
+            "unavailable".to_owned()
+        } else {
+            raw_threshold_status
+        };
+        if threshold_status == "verified" && quality_status != "verified" {
+            return Err(bridge_error(
+                "invalid_frozen_threshold",
+                "verified threshold status requires verified calibration quality",
+            ));
+        }
+        let report_sha256 = match verified
+            .getattr("report_sha256")
+            .map_err(|error| map_python_error(py, error, base))?
+        {
+            value if value.is_none() => None,
+            value => Some(
+                value
+                    .extract::<String>()
+                    .map_err(|error| map_python_error(py, error, base))?,
+            ),
+        };
+        let report = verified
+            .getattr("report")
+            .map_err(|error| map_python_error(py, error, base))?;
+        if !report.is_none() {
+            let report_artifact_id: String = report
+                .getattr("artifact_id")
+                .and_then(|value| value.extract())
+                .map_err(|error| map_python_error(py, error, base))?;
+            let report_artifact_sha256: String = report
+                .getattr("artifact_sha256")
+                .and_then(|value| value.extract())
+                .map_err(|error| map_python_error(py, error, base))?;
+            if report_artifact_id != verified_artifact_id
+                || report_artifact_sha256 != verified_artifact_sha256
+            {
+                return Err(bridge_error(
+                    "calibration_report_artifact_mismatch",
+                    "verified quality report does not match the verified calibration artifact",
+                ));
+            }
+        }
+        let frozen_object = verified
+            .getattr("frozen_threshold")
+            .map_err(|error| map_python_error(py, error, base))?;
+        let frozen_threshold_object = if threshold_status == "verified" {
+            if frozen_object.is_none() {
+                return Err(bridge_error(
+                    "invalid_frozen_threshold",
+                    "verified threshold status is missing its threshold object",
+                ));
+            }
+            Some(frozen_object.unbind())
+        } else {
+            if !frozen_object.is_none() {
+                return Err(bridge_error(
+                    "invalid_frozen_threshold",
+                    "unexpected unverified frozen threshold object",
+                ));
+            }
+            if let Some(threshold) = frozen_threshold {
+                let object = build_frozen_threshold_object(py, base, &module, threshold)?;
+                Some(object.unbind())
+            } else {
+                None
+            }
+        };
+        let mut loaded_provenance = extract_string_map(
+            &verified
+                .getattr("provenance")
+                .map_err(|error| map_python_error(py, error, base))?,
+        )?;
+        loaded_provenance.insert("calibration_quality_status".to_owned(), quality_status);
+        loaded_provenance.insert(
+            "calibration_scorer_status".to_owned(),
+            scorer_status.clone(),
+        );
+        loaded_provenance.insert("calibration_threshold_status".to_owned(), threshold_status);
+        if let Some(id) = loaded_scorer_id {
+            loaded_provenance.insert("scorer_artifact_id".to_owned(), id);
+        }
+        if let Some(sha) = loaded_scorer_sha256 {
+            loaded_provenance.insert("scorer_artifact_sha256".to_owned(), sha);
+        }
+        if let Some(schema) = loaded_scorer_schema {
+            loaded_provenance.insert("scorer_schema".to_owned(), schema);
+        }
+        if let Some(sha) = report_sha256 {
+            loaded_provenance.insert("calibration_quality_report_sha256".to_owned(), sha);
+        }
+        Ok(Some(LoadedCalibration {
+            calibrator: calibrator_object.unbind(),
+            frozen_threshold: frozen_threshold_object,
+            provenance: loaded_provenance,
+        }))
+    })
+}
+
+fn compare_loaded_calibration_artifact(
+    py: Python<'_>,
+    py_artifact: &Bound<'_, PyAny>,
+    base: &Bound<'_, PyAny>,
+    expected: &crate::policy::CalibrationArtifact,
+) -> Result<(), DetectionError> {
+    let mismatch = || {
+        bridge_error(
+            "calibration_provenance_mismatch",
+            "verified calibration artifact does not match supplied calibration options",
+        )
+    };
+    let to_dict = py_artifact
+        .call_method0("to_dict")
+        .map_err(|error| map_python_error(py, error, base))?;
+    let dict = cast_dict(&to_dict)?;
+    for (name, expected_value) in [
+        ("schema", expected.schema.as_str()),
+        ("artifact_id", expected.artifact_id.as_str()),
+        ("version", expected.version.as_str()),
+        ("target", expected.target.as_str()),
+        (
+            "reference_population",
+            expected.reference_population.as_str(),
+        ),
+    ] {
+        if required_string(&required_item(dict, name)?)? != expected_value {
+            return Err(mismatch());
+        }
+    }
+    if !close_enough(
+        required_f64(&required_item(dict, "base_rate")?)?,
+        expected.base_rate,
+    ) {
+        return Err(mismatch());
+    }
+    for (name, expected_value) in [
+        ("min_positives", expected.min_positives),
+        ("min_negatives", expected.min_negatives),
+        ("min_groups", expected.min_groups),
+    ] {
+        if required_u64(&required_item(dict, name)?)? != expected_value {
+            return Err(mismatch());
+        }
+    }
+    if !close_enough(
+        required_f64(&required_item(dict, "uncertainty_z")?)?,
+        expected.uncertainty_z,
+    ) {
+        return Err(mismatch());
+    }
+    match optional_item(dict, "global_params")? {
+        Some(value) if !value.is_none() => {
+            let Some(expected_params) = &expected.global_params else {
+                return Err(mismatch());
+            };
+            let params = cast_dict(&value)?;
+            if !close_enough(
+                required_f64(&required_item(params, "slope")?)?,
+                expected_params.slope,
+            ) || !close_enough(
+                required_f64(&required_item(params, "intercept")?)?,
+                expected_params.intercept,
+            ) {
+                return Err(mismatch());
+            }
+        }
+        _ => {
+            if expected.global_params.is_some() {
+                return Err(mismatch());
+            }
+        }
+    }
+    let strata_params_object = required_item(dict, "strata_params")?;
+    let strata_params = cast_dict(&strata_params_object)?;
+    let mut seen_strata = BTreeSet::new();
+    for (key, value) in strata_params.iter() {
+        let key = required_string(&key)?;
+        let Some(expected_params) = expected.strata_params.get(&key) else {
+            return Err(mismatch());
+        };
+        if !seen_strata.insert(key) {
+            return Err(mismatch());
+        }
+        let params = cast_dict(&value)?;
+        if !close_enough(
+            required_f64(&required_item(params, "slope")?)?,
+            expected_params.slope,
+        ) || !close_enough(
+            required_f64(&required_item(params, "intercept")?)?,
+            expected_params.intercept,
+        ) {
+            return Err(mismatch());
+        }
+    }
+    if seen_strata.len() != expected.strata_params.len() {
+        return Err(mismatch());
+    }
+    let records = required_item(dict, "support_records")?;
+    let mut seen_records = BTreeSet::new();
+    for item in records.try_iter().map_err(|_| report_invalid())? {
+        let item = item.map_err(|_| report_invalid())?;
+        let record = cast_dict(&item)?;
+        let key = required_string(&required_item(record, "key")?)?;
+        let Some(expected_record) = expected
+            .support_records
+            .iter()
+            .find(|record| record.key == key)
+        else {
+            return Err(mismatch());
+        };
+        if !seen_records.insert(key) {
+            return Err(mismatch());
+        }
+        for (name, expected_value) in [
+            ("fit_positives", expected_record.fit_positives),
+            ("fit_negatives", expected_record.fit_negatives),
+            ("fit_groups", expected_record.fit_groups),
+            ("check_positives", expected_record.check_positives),
+            ("check_negatives", expected_record.check_negatives),
+            ("check_groups", expected_record.check_groups),
+        ] {
+            if required_u64(&required_item(record, name)?)? != expected_value {
+                return Err(mismatch());
+            }
+        }
+        if required_bool(&required_item(record, "supported")?)? != expected_record.supported {
+            return Err(mismatch());
+        }
+        let actual_reason = match optional_item(record, "reason")? {
+            Some(value) if !value.is_none() => Some(required_string(&value)?),
+            _ => None,
+        };
+        if actual_reason != expected_record.reason {
+            return Err(mismatch());
+        }
+    }
+    if seen_records.len() != expected.support_records.len() {
+        return Err(mismatch());
+    }
+    if extract_string_sequence(&required_item(dict, "stratum_names")?)? != expected.stratum_names {
+        return Err(mismatch());
+    }
+    let applicability_object = required_item(dict, "applicability")?;
+    let applicability = cast_dict(&applicability_object)?;
+    let mut seen_applicability = BTreeSet::new();
+    for (key, value) in applicability.iter() {
+        let key = required_string(&key)?;
+        let Some(expected_range) = expected.applicability.get(&key) else {
+            return Err(mismatch());
+        };
+        if !seen_applicability.insert(key) {
+            return Err(mismatch());
+        }
+        let mut bounds = Vec::new();
+        for item in value.try_iter().map_err(|_| report_invalid())? {
+            let item = item.map_err(|_| report_invalid())?;
+            bounds.push(required_f64(&item)?);
+        }
+        if bounds.len() != 2
+            || !close_enough(bounds[0], expected_range.lower)
+            || !close_enough(bounds[1], expected_range.upper)
+        {
+            return Err(mismatch());
+        }
+    }
+    if seen_applicability.len() != expected.applicability.len() {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn close_enough(left: f64, right: f64) -> bool {
+    left.is_finite() && right.is_finite() && (left - right).abs() <= 1e-12
+}
+
+fn build_frozen_threshold_mapping<'py>(
+    py: Python<'py>,
+    base: &Bound<'py, PyAny>,
+    threshold: &FrozenThresholdInput,
+) -> Result<Bound<'py, PyDict>, DetectionError> {
+    let dict = PyDict::new(py);
+    py_try!(
+        py,
+        base,
+        dict.set_item("raw_score_threshold", threshold.raw_score_threshold)
+    );
+    py_try!(
+        py,
+        base,
+        dict.set_item("target_precision", threshold.target_precision)
+    );
+    py_try!(
+        py,
+        base,
+        dict.set_item(
+            "calibration_artifact_id",
+            threshold.calibration_artifact_id.as_str()
+        )
+    );
+    py_try!(
+        py,
+        base,
+        dict.set_item(
+            "calibration_artifact_sha256",
+            threshold.calibration_artifact_sha256.as_str()
+        )
+    );
+    let provenance = build_string_map(py, base, &threshold.provenance)?;
+    py_try!(py, base, dict.set_item("provenance", &provenance));
+    Ok(dict)
+}
+
+fn set_optional_string_kwarg<'py>(
+    py: Python<'py>,
+    base: &Bound<'py, PyAny>,
+    kwargs: &Bound<'py, PyDict>,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), DetectionError> {
+    match value {
+        Some(value) => {
+            py_try!(py, base, kwargs.set_item(key, value));
+        }
+        None => {
+            py_try!(py, base, kwargs.set_item(key, py.None()));
+        }
+    }
+    Ok(())
+}
+
+fn optional_python_attr_string(
+    py: Python<'_>,
+    object: &Bound<'_, PyAny>,
+    base: &Bound<'_, PyAny>,
+    name: &str,
+) -> Result<Option<String>, DetectionError> {
+    let value = object
+        .getattr(name)
+        .map_err(|error| map_python_error(py, error, base))?;
+    if value.is_none() {
+        Ok(None)
+    } else {
+        value
+            .extract::<String>()
+            .map(Some)
+            .map_err(|error| map_python_error(py, error, base))
+    }
+}
+
+fn build_frozen_threshold_object<'py>(
+    py: Python<'py>,
+    base: &Bound<'py, PyAny>,
+    module: &Bound<'py, PyModule>,
+    threshold: &FrozenThresholdInput,
+) -> Result<Bound<'py, PyAny>, DetectionError> {
+    let threshold_class = py_try!(py, base, module.getattr("FrozenThreshold"));
+    let kwargs = build_frozen_threshold_mapping(py, base, threshold)?;
+    call_with_kwargs(py, base, &threshold_class, &kwargs)
+}
+
+fn python_model_error_code(
+    py: Python<'_>,
+    error: &PyErr,
+    model_error_base: &Bound<'_, PyAny>,
+) -> Option<String> {
+    let value = error.value(py);
+    let any = value.as_any();
+    if !any.is_instance(model_error_base).unwrap_or(false) {
+        return None;
+    }
+    any.getattr("code")
+        .ok()
+        .and_then(|value| value.extract::<String>().ok())
+}
+
+fn is_report_verification_error(code: &str) -> bool {
+    matches!(
+        code,
+        "missing_calibration_report"
+            | "missing_expected_report_sha256"
+            | "calibration_report_hash_mismatch"
+            | "invalid_calibration_report"
+            | "calibration_report_artifact_mismatch"
+            | "calibration_report_provenance_mismatch"
+    )
+}
+
+fn bridge_error(code: &'static str, message: &'static str) -> DetectionError {
+    DetectionError {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
 }
 
 /// Callable handed to Python as `file_content_resolver`. It answers only the
@@ -275,8 +1202,8 @@ impl VerifiedFileResolver {
 fn evaluate_with_python(
     input: &EvaluationInput<'_>,
     verified_content: BTreeMap<VerifiedContentKey, Vec<u8>>,
-    calibration: CalibrationInput<'_>,
-    threshold_policy: ThresholdPolicyInput<'_>,
+    calibration: Option<LoadedCalibration>,
+    provenance: BTreeMap<String, String>,
 ) -> Result<EvaluationReport, DetectionError> {
     let files: BTreeMap<(String, String, String, String), Vec<u8>> = verified_content
         .into_iter()
@@ -308,9 +1235,16 @@ fn evaluate_with_python(
         let examples_list = build_examples(py, base, &module, input)?;
         let metadata_dict = build_companion_metadata(py, base, &module, input)?;
         let strata_dict = build_strata(py, base, input)?;
+        let calibration_strata_dict = build_calibration_strata(py, base, input)?;
         let pair_joins_dict = build_pair_joins(py, base, &module, input)?;
-        let gold_spans_dict = build_spans(py, base, &module, &input.gold_spans)?;
-        let predicted_spans_dict = build_spans(py, base, &module, &input.predicted_spans)?;
+        let gold_spans_dict = build_spans(py, base, &module, &input.gold_spans, None)?;
+        let predicted_spans_dict = build_spans(
+            py,
+            base,
+            &module,
+            &input.predicted_spans,
+            Some(&input.candidate_evaluated_ids),
+        )?;
         let raw_scores_dict = build_raw_scores(py, base, input)?;
         let input_exclusions_dict = build_input_exclusions(py, base, input)?;
         let coverage_ledger_dict = build_coverage_ledger(py, base, input)?;
@@ -318,10 +1252,15 @@ fn evaluate_with_python(
 
         let replay_provenance = replay_provenance_strings(input);
         let replay_dict = build_string_map(py, base, &replay_provenance)?;
-        let evaluator_provenance =
-            evaluator_provenance_strings(input, calibration, threshold_policy);
-        let provenance_dict = build_string_map(py, base, &evaluator_provenance)?;
-        let calibrator = build_calibrator(py, base, &module, calibration)?;
+        let provenance_dict = build_string_map(py, base, &provenance)?;
+
+        let (calibrator_object, frozen_threshold_object) = match &calibration {
+            Some(loaded) => (
+                Some(loaded.calibrator.bind(py)),
+                loaded.frozen_threshold.as_ref().map(|value| value.bind(py)),
+            ),
+            None => (None, None),
+        };
 
         let resolver_object = match Py::new(py, VerifiedFileResolver { files }) {
             Ok(object) => object.into_any(),
@@ -335,6 +1274,18 @@ fn evaluate_with_python(
             context_kwargs.set_item("raw_scores", &raw_scores_dict)
         );
         py_try!(py, base, context_kwargs.set_item("strata", &strata_dict));
+        py_try!(
+            py,
+            base,
+            context_kwargs.set_item("calibration_strata", &calibration_strata_dict)
+        );
+        if let Some(frozen_threshold) = frozen_threshold_object {
+            py_try!(
+                py,
+                base,
+                context_kwargs.set_item("frozen_threshold", frozen_threshold)
+            );
+        }
         py_try!(
             py,
             base,
@@ -444,7 +1395,7 @@ fn evaluate_with_python(
             base,
             evaluator_kwargs.set_item("provenance", &provenance_dict)
         );
-        if let Some(calibrator) = &calibrator {
+        if let Some(calibrator) = calibrator_object {
             py_try!(
                 py,
                 base,
@@ -718,6 +1669,56 @@ fn set_stratum_tag(
     Ok(())
 }
 
+/// Canonical calibration stratum keys (`modality`, `language`, `length`,
+/// `cohort_size`, `group_size`, `assignment_family`) kept separate from
+/// reporting slice keys.
+fn build_calibration_strata<'py>(
+    py: Python<'py>,
+    base: &Bound<'py, PyAny>,
+    input: &EvaluationInput<'_>,
+) -> Result<Bound<'py, PyDict>, DetectionError> {
+    let strata_dict = PyDict::new(py);
+    for example in &input.examples {
+        let stratum = input
+            .strata
+            .get(example.example_id)
+            .copied()
+            .ok_or_else(|| {
+                internal_projection_error(
+                    "evaluation_metadata_invalid",
+                    "selected exchange example is missing strata tags",
+                )
+            })?;
+        let entry = PyDict::new(py);
+        set_stratum_tag(py, base, &entry, "modality", stratum.modality.as_deref())?;
+        set_stratum_tag(py, base, &entry, "language", stratum.language.as_deref())?;
+        set_stratum_tag(py, base, &entry, "length", stratum.length_regime.as_deref())?;
+        set_stratum_tag(
+            py,
+            base,
+            &entry,
+            "cohort_size",
+            stratum.cohort_size_regime.as_deref(),
+        )?;
+        set_stratum_tag(
+            py,
+            base,
+            &entry,
+            "group_size",
+            stratum.group_size_regime.as_deref(),
+        )?;
+        set_stratum_tag(
+            py,
+            base,
+            &entry,
+            "assignment_family",
+            stratum.assignment_family.as_deref(),
+        )?;
+        py_try!(py, base, strata_dict.set_item(example.example_id, &entry));
+    }
+    Ok(strata_dict)
+}
+
 fn build_pair_joins<'py>(
     py: Python<'py>,
     base: &Bound<'py, PyAny>,
@@ -756,34 +1757,52 @@ fn build_spans<'py, 'a>(
     base: &Bound<'py, PyAny>,
     module: &Bound<'py, PyModule>,
     spans_map: &BTreeMap<&'a str, Vec<EvaluationSpan<'a>>>,
+    evaluated_ids: Option<&BTreeSet<&'a str>>,
 ) -> Result<Bound<'py, PyDict>, DetectionError> {
     let evidence_span_class = py_try!(py, base, module.getattr("EvidenceSpan"));
     let spans_dict = PyDict::new(py);
-    for (&example_id, spans) in spans_map {
-        if spans.is_empty() {
-            continue;
+    let insert_span =
+        |example_id: &'a str, spans: &[EvaluationSpan<'a>]| -> Result<(), DetectionError> {
+            let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(spans.len());
+            for span in spans {
+                let kwargs = PyDict::new(py);
+                py_try!(
+                    py,
+                    base,
+                    kwargs.set_item("side", exchange_side_name(span.side))
+                );
+                py_try!(py, base, kwargs.set_item("start", span.start_byte));
+                py_try!(py, base, kwargs.set_item("end", span.end_byte));
+                py_try!(
+                    py,
+                    base,
+                    kwargs.set_item("content_hash", span.content_sha256)
+                );
+                py_try!(py, base, kwargs.set_item("file_id", span.file_id));
+                let instance = call_with_kwargs(py, base, &evidence_span_class, &kwargs)?;
+                items.push(instance);
+            }
+            let tuple = py_try!(py, base, PyTuple::new(py, items));
+            py_try!(py, base, spans_dict.set_item(example_id, &tuple));
+            Ok(())
+        };
+    match evaluated_ids {
+        Some(ids) => {
+            for &example_id in ids {
+                let Some(spans) = spans_map.get(example_id) else {
+                    continue;
+                };
+                insert_span(example_id, spans)?;
+            }
         }
-        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(spans.len());
-        for span in spans {
-            let kwargs = PyDict::new(py);
-            py_try!(
-                py,
-                base,
-                kwargs.set_item("side", exchange_side_name(span.side))
-            );
-            py_try!(py, base, kwargs.set_item("start", span.start_byte));
-            py_try!(py, base, kwargs.set_item("end", span.end_byte));
-            py_try!(
-                py,
-                base,
-                kwargs.set_item("content_hash", span.content_sha256)
-            );
-            py_try!(py, base, kwargs.set_item("file_id", span.file_id));
-            let instance = call_with_kwargs(py, base, &evidence_span_class, &kwargs)?;
-            items.push(instance);
+        None => {
+            for (&example_id, spans) in spans_map {
+                if spans.is_empty() {
+                    continue;
+                }
+                insert_span(example_id, spans)?;
+            }
         }
-        let tuple = py_try!(py, base, PyTuple::new(py, items));
-        py_try!(py, base, spans_dict.set_item(example_id, &tuple));
     }
     Ok(spans_dict)
 }
@@ -824,6 +1843,27 @@ fn build_coverage_ledger<'py>(
     input: &EvaluationInput<'_>,
 ) -> Result<Bound<'py, PyDict>, DetectionError> {
     let ledger = PyDict::new(py);
+    let coverage = &input.coverage;
+    for (key, count) in [
+        ("eligible_pairs", coverage.eligible_pairs),
+        ("candidate_pairs", coverage.candidate_pairs),
+        ("evaluated_pairs", coverage.evaluated_pairs),
+        ("partial_pairs", coverage.partial_pairs),
+        ("not_evaluated_pairs", coverage.not_evaluated_pairs),
+        ("complete", if coverage.complete { 1u64 } else { 0u64 }),
+    ] {
+        py_try!(py, base, ledger.set_item(key, count));
+    }
+    for reason in crate::coverage::CoverageReason::ALL {
+        let count = coverage
+            .not_evaluated_by_reason
+            .iter()
+            .filter(|entry| entry.reason == reason)
+            .map(|entry| entry.count)
+            .sum::<u64>();
+        let key = format!("not_evaluated_reason_{}", reason.as_str());
+        py_try!(py, base, ledger.set_item(key.as_str(), count));
+    }
     if let Some(count) = input.exhaustive_reference_pair_count {
         py_try!(
             py,
@@ -852,7 +1892,122 @@ fn build_coverage_ledger<'py>(
             ledger.set_item("candidate_evaluated_reference_positive_count", count as u64)
         );
     }
+    if let Some(count) = input.exhaustive_reference_mapped_pair_count {
+        py_try!(
+            py,
+            base,
+            ledger.set_item("exhaustive_reference_mapped_pair_count", count as u64)
+        );
+    }
+    if let Some(count) = input.exhaustive_reference_unmapped_pair_count {
+        py_try!(
+            py,
+            base,
+            ledger.set_item("exhaustive_reference_unmapped_pair_count", count as u64)
+        );
+    }
+    if let Some(flag) = input.exhaustive_reference_complete {
+        py_try!(
+            py,
+            base,
+            ledger.set_item(
+                "exhaustive_reference_complete",
+                if flag { 1u64 } else { 0u64 }
+            )
+        );
+    }
+    if let Some(flag) = input.exhaustive_reference_mapped_complete {
+        py_try!(
+            py,
+            base,
+            ledger.set_item(
+                "exhaustive_reference_mapped_complete",
+                if flag { 1u64 } else { 0u64 }
+            )
+        );
+    }
+    if let Some(flag) = input.exhaustive_reference_labels_determinate {
+        py_try!(
+            py,
+            base,
+            ledger.set_item(
+                "exhaustive_reference_labels_determinate",
+                if flag { 1u64 } else { 0u64 }
+            )
+        );
+    }
+    if let Some(count) = input.exhaustive_reference_indeterminate_label_pair_count {
+        py_try!(
+            py,
+            base,
+            ledger.set_item(
+                "exhaustive_reference_indeterminate_label_pair_count",
+                count as u64
+            )
+        );
+    }
     Ok(ledger)
+}
+
+fn add_coverage_provenance(provenance: &mut BTreeMap<String, String>, input: &EvaluationInput<'_>) {
+    let coverage = &input.coverage;
+    provenance.insert(
+        "coverage_complete".to_owned(),
+        coverage.complete.to_string(),
+    );
+    provenance.insert(
+        "coverage_inclusion_rules".to_owned(),
+        coverage.inclusion_rules.to_owned(),
+    );
+    if let Some(rule) = coverage.enumeration_rule {
+        provenance.insert("coverage_enumeration_rule".to_owned(), rule.to_owned());
+    }
+    match coverage.recall {
+        crate::coverage::CandidateRecall::Validated {
+            estimate,
+            lower,
+            upper,
+            confidence_level,
+            reference,
+        } => {
+            provenance.insert("coverage_recall_status".to_owned(), "validated".to_owned());
+            provenance.insert("coverage_recall_estimate".to_owned(), estimate.to_string());
+            provenance.insert("coverage_recall_lower".to_owned(), lower.to_string());
+            provenance.insert("coverage_recall_upper".to_owned(), upper.to_string());
+            provenance.insert(
+                "coverage_recall_confidence_level".to_owned(),
+                confidence_level.to_string(),
+            );
+            provenance.insert("coverage_recall_reference".to_owned(), reference.to_owned());
+        }
+        crate::coverage::CandidateRecall::Unknown {
+            method_version,
+            blind_spots,
+        } => {
+            provenance.insert("coverage_recall_status".to_owned(), "unknown".to_owned());
+            provenance.insert(
+                "coverage_recall_method_version".to_owned(),
+                method_version.to_owned(),
+            );
+            provenance.insert(
+                "coverage_recall_blind_spots".to_owned(),
+                blind_spots.join("\n"),
+            );
+        }
+    }
+    if let Some(approximation) = coverage.approximation {
+        provenance.insert(
+            "coverage_approximation_index_version".to_owned(),
+            approximation.index_version.to_owned(),
+        );
+        let parameters = approximation
+            .parameters
+            .iter()
+            .map(|parameter| format!("{}={}", parameter.name, parameter.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        provenance.insert("coverage_approximation_parameters".to_owned(), parameters);
+    }
 }
 
 fn build_string_map<'py>(
@@ -989,213 +2144,54 @@ fn evaluator_provenance_strings(
             artifact_provenance.artifact_sha256.clone(),
         );
     }
+    if let Some(projection) = input.package_projection {
+        provenance.insert(
+            "package_projection_version".to_owned(),
+            projection.projection_version.clone(),
+        );
+        provenance.insert(
+            "package_projection_sha256".to_owned(),
+            projection.projection_sha256.clone(),
+        );
+        let binding = &projection.package_binding;
+        provenance.insert("package_id".to_owned(), binding.package_id.clone());
+        provenance.insert(
+            "package_version".to_owned(),
+            binding.package_version.clone(),
+        );
+        provenance.insert(
+            "package_kind".to_owned(),
+            binding.package_kind.as_str().to_owned(),
+        );
+        provenance.insert("package_sha256".to_owned(), binding.package_sha256.clone());
+        provenance.insert(
+            "split_proof_sha256".to_owned(),
+            binding.split_proof_sha256.clone(),
+        );
+        if let Some(value) = &binding.source_package_sha256 {
+            provenance.insert("source_package_sha256".to_owned(), value.clone());
+        }
+        if let Some(value) = &binding.source_split_proof_sha256 {
+            provenance.insert("source_split_proof_sha256".to_owned(), value.clone());
+        }
+        provenance.insert(
+            "preserved_exchange_sha256".to_owned(),
+            binding.artifact_digests.exchange_sha256.clone(),
+        );
+        provenance.insert(
+            "preserved_metadata_sha256".to_owned(),
+            binding.artifact_digests.metadata_sha256.clone(),
+        );
+        provenance.insert(
+            "preserved_adjudication_sha256".to_owned(),
+            binding.artifact_digests.adjudication_sha256.clone(),
+        );
+        provenance.insert(
+            "preserved_content_manifest_sha256".to_owned(),
+            binding.artifact_digests.content_manifest_sha256.clone(),
+        );
+    }
     provenance
-}
-
-fn build_calibrator<'py>(
-    py: Python<'py>,
-    base: &Bound<'py, PyAny>,
-    module: &Bound<'py, PyModule>,
-    calibration: CalibrationInput<'_>,
-) -> Result<Option<Bound<'py, PyAny>>, DetectionError> {
-    let CalibrationInput::Supplied {
-        artifact,
-        provenance,
-    } = calibration
-    else {
-        return Ok(None);
-    };
-    let platt_class = py_try!(py, base, module.getattr("PlattParameters"));
-    let support_class = py_try!(py, base, module.getattr("SupportRecord"));
-    let artifact_class = py_try!(py, base, module.getattr("CalibrationArtifact"));
-    let calibrator_class = py_try!(py, base, module.getattr("Calibrator"));
-
-    let artifact_kwargs = PyDict::new(py);
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("schema", artifact.schema.as_str())
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("artifact_id", artifact.artifact_id.as_str())
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("version", artifact.version.as_str())
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("target", artifact.target.as_str())
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item(
-            "reference_population",
-            artifact.reference_population.as_str()
-        )
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("base_rate", artifact.base_rate)
-    );
-    match &artifact.global_params {
-        Some(params) => {
-            let global = build_platt_parameters(py, base, &platt_class, params)?;
-            py_try!(py, base, artifact_kwargs.set_item("global_params", &global));
-        }
-        None => {
-            py_try!(
-                py,
-                base,
-                artifact_kwargs.set_item("global_params", py.None())
-            );
-        }
-    }
-    let mut strata_params: Vec<Bound<'py, PyAny>> =
-        Vec::with_capacity(artifact.strata_params.len());
-    for (key, params) in &artifact.strata_params {
-        let key_obj = PyString::new(py, key.as_str()).into_any();
-        let params_obj = build_platt_parameters(py, base, &platt_class, params)?;
-        let pair = py_try!(py, base, PyTuple::new(py, [key_obj, params_obj]));
-        strata_params.push(pair.into_any());
-    }
-    let strata_params = py_try!(py, base, PyTuple::new(py, strata_params));
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("strata_params", &strata_params)
-    );
-
-    let mut support_records: Vec<Bound<'py, PyAny>> =
-        Vec::with_capacity(artifact.support_records.len());
-    for record in &artifact.support_records {
-        let kwargs = PyDict::new(py);
-        py_try!(py, base, kwargs.set_item("key", record.key.as_str()));
-        py_try!(
-            py,
-            base,
-            kwargs.set_item("fit_positives", record.fit_positives)
-        );
-        py_try!(
-            py,
-            base,
-            kwargs.set_item("fit_negatives", record.fit_negatives)
-        );
-        py_try!(py, base, kwargs.set_item("fit_groups", record.fit_groups));
-        py_try!(
-            py,
-            base,
-            kwargs.set_item("check_positives", record.check_positives)
-        );
-        py_try!(
-            py,
-            base,
-            kwargs.set_item("check_negatives", record.check_negatives)
-        );
-        py_try!(
-            py,
-            base,
-            kwargs.set_item("check_groups", record.check_groups)
-        );
-        py_try!(py, base, kwargs.set_item("supported", record.supported));
-        match &record.reason {
-            Some(reason) => {
-                py_try!(py, base, kwargs.set_item("reason", reason.as_str()));
-            }
-            None => {
-                py_try!(py, base, kwargs.set_item("reason", py.None()));
-            }
-        }
-        let instance = call_with_kwargs(py, base, &support_class, &kwargs)?;
-        support_records.push(instance);
-    }
-    let support_records = py_try!(py, base, PyTuple::new(py, support_records));
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("support_records", &support_records)
-    );
-
-    let mut stratum_names: Vec<Bound<'py, PyAny>> =
-        Vec::with_capacity(artifact.stratum_names.len());
-    for name in &artifact.stratum_names {
-        stratum_names.push(PyString::new(py, name.as_str()).into_any());
-    }
-    let stratum_names = py_try!(py, base, PyTuple::new(py, stratum_names));
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("stratum_names", &stratum_names)
-    );
-
-    let mut applicability: Vec<Bound<'py, PyAny>> =
-        Vec::with_capacity(artifact.applicability.len());
-    for (key, range) in &artifact.applicability {
-        let key_obj = PyString::new(py, key.as_str()).into_any();
-        let low_obj = PyFloat::new(py, range.lower).into_any();
-        let high_obj = PyFloat::new(py, range.upper).into_any();
-        let bounds = py_try!(py, base, PyTuple::new(py, [key_obj, low_obj, high_obj]));
-        applicability.push(bounds.into_any());
-    }
-    let applicability = py_try!(py, base, PyTuple::new(py, applicability));
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("applicability", &applicability)
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("min_positives", artifact.min_positives)
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("min_negatives", artifact.min_negatives)
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("min_groups", artifact.min_groups)
-    );
-    py_try!(
-        py,
-        base,
-        artifact_kwargs.set_item("uncertainty_z", artifact.uncertainty_z)
-    );
-    let artifact_instance = call_with_kwargs(py, base, &artifact_class, &artifact_kwargs)?;
-
-    let calibrator_kwargs = PyDict::new(py);
-    py_try!(
-        py,
-        base,
-        calibrator_kwargs.set_item("artifact", &artifact_instance)
-    );
-    py_try!(
-        py,
-        base,
-        calibrator_kwargs.set_item("artifact_sha256", provenance.artifact_sha256.as_str())
-    );
-    let calibrator = call_with_kwargs(py, base, &calibrator_class, &calibrator_kwargs)?;
-    Ok(Some(calibrator))
-}
-
-fn build_platt_parameters<'py>(
-    py: Python<'py>,
-    base: &Bound<'py, PyAny>,
-    platt_class: &Bound<'py, PyAny>,
-    params: &PlattParameters,
-) -> Result<Bound<'py, PyAny>, DetectionError> {
-    let kwargs = PyDict::new(py);
-    py_try!(py, base, kwargs.set_item("slope", params.slope));
-    py_try!(py, base, kwargs.set_item("intercept", params.intercept));
-    call_with_kwargs(py, base, platt_class, &kwargs)
 }
 
 fn build_split_proof<'py>(
@@ -1838,6 +2834,10 @@ fn extract_slices(
 
 fn extract_evidence(value: &Bound<'_, PyAny>) -> Result<EvaluationEvidence, DetectionError> {
     let dict = cast_dict(value)?;
+    let exclusion_reason_counts = match optional_item(dict, "exclusion_reason_counts")? {
+        Some(item) if !item.is_none() => extract_u64_map(&item)?,
+        _ => BTreeMap::new(),
+    };
     Ok(EvaluationEvidence {
         status: required_string(&required_item(dict, "status")?)?,
         reason: optional_dict_string(dict, "reason")?,
@@ -1856,6 +2856,12 @@ fn extract_evidence(value: &Bound<'_, PyAny>) -> Result<EvaluationEvidence, Dete
             "top_evidence_contains_copied_passage_rate",
         )?,
         top_evidence_examples: optional_dict_u64(dict, "top_evidence_examples")?,
+        excluded_missing_prediction_examples: optional_dict_u64(
+            dict,
+            "excluded_missing_prediction_examples",
+        )?,
+        excluded_skipped_gold_examples: optional_dict_u64(dict, "excluded_skipped_gold_examples")?,
+        exclusion_reason_counts,
     })
 }
 
@@ -1887,10 +2893,22 @@ fn extract_coverage(value: &Bound<'_, PyAny>) -> Result<EvaluationCoverageReport
         Some(item) if item.is_none() => None,
         Some(item) => Some(extract_string_sequence(&item)?),
     };
+    let scoring_coverage = match optional_item(dict, "scoring_coverage")? {
+        None => EvaluationValue::Null,
+        Some(item) if item.is_none() => EvaluationValue::Null,
+        Some(item) => extract_value(&item)?,
+    };
+    let retrieval_coverage = match optional_item(dict, "retrieval_coverage")? {
+        None => EvaluationValue::Null,
+        Some(item) if item.is_none() => EvaluationValue::Null,
+        Some(item) => extract_value(&item)?,
+    };
     Ok(EvaluationCoverageReport {
         mode: required_string(&required_item(dict, "mode")?)?,
         status: required_string(&required_item(dict, "status")?)?,
         ledger: extract_u64_map(&required_item(dict, "ledger")?)?,
+        scoring_coverage,
+        retrieval_coverage,
         recall,
         copying_positive_recall,
         missed_positive_count: optional_dict_u64(dict, "missed_positive_count")?,
@@ -1955,6 +2973,7 @@ fn extract_precision_target(
         target_precision: required_f64(&required_item(dict, "target_precision")?)?,
         recall_at_target_precision: optional_dict_f64(dict, "recall_at_target_precision")?,
         status: required_string(&required_item(dict, "status")?)?,
+        reason: optional_dict_string(dict, "reason")?,
         fallback_to: match dict.get_item("fallback_to").map_err(|_| report_invalid())? {
             Some(item) => extract_string_sequence(&item)?,
             None => Vec::new(),
