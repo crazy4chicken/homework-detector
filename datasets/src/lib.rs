@@ -14,6 +14,7 @@ mod fixture;
 mod ingestor;
 mod json;
 mod package;
+mod reader;
 mod report;
 mod resolver;
 mod run;
@@ -36,6 +37,7 @@ pub use package::{
     read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
     validate_content_manifest, verify_package_digests, write_package_files,
 };
+pub use reader::decode_package_manifest;
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{
     AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,

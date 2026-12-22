@@ -7,9 +7,9 @@ use homework_datasets::{
     MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
     PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
-    build_full_package_files, companion_metadata_to_json_string, read_package_files,
-    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
-    verify_package_digests, write_package_files,
+    build_full_package_files, companion_metadata_to_json_string, decode_package_manifest,
+    read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
+    validate_content_manifest, verify_package_digests, write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -429,6 +429,12 @@ fn manifest_json_matches_shared_pilot_package_shape() {
     assert!(json.contains("\"submission_id\":\"submission-1\",\"author_key\":\"author-key-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"files\":[{"));
     assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
     assert_eq!(manifest.to_json_bytes(), json.as_bytes());
+    assert_eq!(decode_package_manifest(json.as_bytes()).unwrap(), manifest);
+    let non_canonical = format!(" {json}");
+    assert_eq!(
+        decode_package_manifest(non_canonical.as_bytes()).unwrap_err(),
+        DatasetError::InvalidInput("non_canonical_package_manifest")
+    );
 
     let mut shuffled_submissions = two_submission_manifest();
     shuffled_submissions.submissions.reverse();
