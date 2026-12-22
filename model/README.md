@@ -48,12 +48,14 @@ uv run --locked python -m homework_model compare
 uv run --locked python -m homework_model verify-handoff
 uv run --locked python -m homework_model report
 uv run --locked python -m homework_model smoke --package <pilot-package-dir>
+uv run --locked python -m homework_model train-development-package --package <development-subset-dir> --artifacts <out-dir>
 ```
 
 - `compare` 只在 `train` 划分上比较候选编码器与基线；输出仅为合成单元结构证据，不读取 `calibration`/`test`，不构成 M2 split lock 之前的开发测量或真实模型选择。
 - `verify-handoff` 校验冻结清单、三个产物文件的内容哈希与 ID、评估器版本、容差记录以及 `uv.lock` 摘要是否一致。
 - `report` 仅在合成单元夹具上生成完整 `EvaluationReport` JSON，用于检查评估器输出字段与可序列化性，不是正式评估报告。
 - `smoke` 仅对 B 提供的范围受控 pilot 包做 M1 结构编码 smoke/inference：按 256 Unicode scalar / overlap 64 分块并截到内容末尾、16 chunks 一批，用真实共享编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存；不输出 scorer/evaluator 指标、拟合或模型选择结果。无需旧式 grants 参数。
+- `train-development-package` 只接受 `package_kind: "development_subset"` 的只读包，读取 `exchange.json` 的 `train`/`calibration` 行、`companion_metadata.json`（含 `component_id`、stratum、calibration partition）与 `content_manifest.json` 的原始 UTF-8 内容，训练 scorer 并在 calibration `fit`/`check` 上拟合校准器；拒绝任何 test 行或 split proof/test key，不读取 test 标签、gold spans 或内容。该入口是正式训练/校准路径，独立于会读取合成 test 期望的 `freeze` 调试入口。
 
 ## 目录与冻结产物
 
@@ -67,6 +69,7 @@ uv run --locked python -m homework_model smoke --package <pilot-package-dir>
   - `evaluation.py`：`ModelEvaluator`、`EvaluationReport`、指标/切片/聚类 bootstrap/证据/排除与消融注册表
   - `selection.py`：只在 `train` 划分上运行确定性候选编码器/基线对比（合成单元结构验证）
   - `pilot_package.py`：A 侧只读 M1 pilot 包解析器（trimmed datasets v1 的 `DatasetScope` 契约，带类型化错误）
+  - `development_package.py`：`development_subset` 包摄入、校验与只读 train/calibration 训练校准入口
   - `smoke.py`：M1 结构编码 smoke runner（只读包内文件、真实编码器 artifact、无评分/评估）
   - `handoff.py`：冻结产物清单、哈希、评估器版本、容差与锁文件校验
   - `debug.py`、`__main__.py`：独立离线调试入口与产物重建
