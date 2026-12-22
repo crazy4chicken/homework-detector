@@ -979,6 +979,78 @@ const RESERVED_ROOT_ARTIFACTS: [&str; 7] = [
     "digests.json",
 ];
 
+/// Validate content references against the manifest and exchange rows.
+pub fn validate_content_manifest(
+    manifest: &PackageManifest,
+    exchange: &DatasetSplitExchange,
+    content_manifest: &ContentManifest,
+) -> Result<(), DatasetError> {
+    manifest.validate()?;
+    let rows: BTreeMap<&str, &crate::SplitExample> = exchange
+        .examples
+        .iter()
+        .map(|row| (row.example_id.as_str(), row))
+        .collect();
+    if rows.len() != exchange.examples.len() {
+        return Err(DatasetError::InvalidInput("duplicate_example_id"));
+    }
+    let submissions: BTreeMap<&str, &PackageSubmission> = manifest
+        .submissions
+        .iter()
+        .map(|submission| (submission.submission_id.as_str(), submission))
+        .collect();
+    let mut seen: BTreeSet<(&str, Side, &str)> = BTreeSet::new();
+    let mut covered: BTreeSet<(&str, Side)> = BTreeSet::new();
+    let mut referenced_files: BTreeSet<&str> = BTreeSet::new();
+    for entry in &content_manifest.entries {
+        let row = rows
+            .get(entry.example_id.as_str())
+            .ok_or(DatasetError::InvalidInput("orphan_content_reference"))?;
+        let submission_id = match entry.side {
+            Side::Left => row.left_id.as_str(),
+            Side::Right => row.right_id.as_str(),
+        };
+        let submission = submissions
+            .get(submission_id)
+            .ok_or(DatasetError::InvalidInput("unknown_content_submission"))?;
+        let file = submission
+            .files
+            .iter()
+            .find(|file| file.file_id == entry.file_id)
+            .ok_or(DatasetError::InvalidInput("unknown_content_file"))?;
+        if entry.cohort_id != submission.cohort_id {
+            return Err(DatasetError::InvalidInput("content_cohort_mismatch"));
+        }
+        if entry.content_sha256 != file.content_sha256 || entry.byte_length != file.byte_length {
+            return Err(DatasetError::InvalidInput("content_descriptor_mismatch"));
+        }
+        if !seen.insert((
+            entry.example_id.as_str(),
+            entry.side,
+            entry.file_id.as_str(),
+        )) {
+            return Err(DatasetError::InvalidInput("duplicate_content_reference"));
+        }
+        covered.insert((entry.example_id.as_str(), entry.side));
+        referenced_files.insert(file.file_id.as_str());
+    }
+    for row in &exchange.examples {
+        for side in [Side::Left, Side::Right] {
+            if !covered.contains(&(row.example_id.as_str(), side)) {
+                return Err(DatasetError::InvalidInput("missing_side_content_reference"));
+            }
+        }
+    }
+    for submission in &manifest.submissions {
+        for file in &submission.files {
+            if !referenced_files.contains(file.file_id.as_str()) {
+                return Err(DatasetError::InvalidInput("unreferenced_package_file"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build the exact in-memory file map for a full dataset package.
 ///
 /// The canonical artifact digests and package digest manifest are recomputed
@@ -1006,6 +1078,7 @@ pub fn build_full_package_files(
         ));
     }
     manifest.validate_contents(original_files)?;
+    validate_content_manifest(manifest, exchange, content_manifest)?;
     if original_files
         .keys()
         .any(|path| RESERVED_ROOT_ARTIFACTS.contains(&path.as_str()))

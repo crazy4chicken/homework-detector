@@ -7,7 +7,7 @@ use homework_datasets::{
     PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
     build_full_package_files, companion_metadata_to_json_string,
-    validate_annotations_and_companion, validate_conflict_resolutions,
+    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -557,6 +557,22 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
             },
         ],
     };
+    assert_eq!(
+        validate_content_manifest(&manifest, &calibration_exchange(), &content_manifest),
+        Ok(())
+    );
+    let mut missing_side = content_manifest.clone();
+    missing_side.entries.pop();
+    assert_eq!(
+        validate_content_manifest(&manifest, &calibration_exchange(), &missing_side).unwrap_err(),
+        DatasetError::InvalidInput("missing_side_content_reference")
+    );
+    let mut wrong_digest = content_manifest.clone();
+    wrong_digest.entries[0].content_sha256 = SHA_HELLO.to_owned();
+    assert_eq!(
+        validate_content_manifest(&manifest, &calibration_exchange(), &wrong_digest).unwrap_err(),
+        DatasetError::InvalidInput("content_descriptor_mismatch")
+    );
     let proof = SplitProof {
         policy_version: "grouped-split/1".to_owned(),
         seed: "fixture-seed".to_owned(),
