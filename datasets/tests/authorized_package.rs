@@ -2260,3 +2260,379 @@ fn linked_projection_rejects_mutated_or_hidden_data() {
         DatasetError::InvalidInput("projection_package_bytes_mismatch")
     );
 }
+
+fn historical_record(
+    template: &PackageAnnotationRecord,
+    adjudication_id: &str,
+    label: Label,
+    group_id: Option<&str>,
+) -> PackageAnnotationRecord {
+    let mut record = template.clone();
+    record.adjudication_id = adjudication_id.to_owned();
+    record.label = label;
+    record.hard_negative_class = None;
+    record.group_id = group_id.map(str::to_owned);
+    record
+}
+
+fn build_fixture_with_resolutions(
+    fixture: &FullFixture,
+    resolutions: &[ConflictResolutionRecord],
+) -> BTreeMap<String, Vec<u8>> {
+    build_full_package_files(
+        &fixture.manifest,
+        &fixture.annotations,
+        &fixture.companion,
+        &fixture.content_manifest,
+        &fixture.exchange,
+        &fixture.proof,
+        resolutions,
+        &fixture.originals,
+    )
+    .expect("full fixture with conflict history should build")
+}
+
+#[test]
+fn subset_export_retains_included_pair_conflict_history_without_test_records() {
+    let mut fixture = full_fixture();
+    let template = fixture.annotations["adj-1"].clone();
+    fixture.annotations.insert(
+        "adj-prior-a".to_owned(),
+        historical_record(&template, "adj-prior-a", Label::UnrelatedNegative, None),
+    );
+    fixture.annotations.insert(
+        "adj-prior-b".to_owned(),
+        historical_record(&template, "adj-prior-b", Label::SharedSourceNegative, None),
+    );
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "pair:submission-1|submission-2".to_owned(),
+        prior_adjudication_ids: vec!["adj-prior-a".to_owned(), "adj-prior-b".to_owned()],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: template.rationale.clone(),
+    };
+    let files = build_fixture_with_resolutions(&fixture, std::slice::from_ref(&resolution));
+    assert_eq!(
+        decode_full_package_files(&files)
+            .unwrap()
+            .conflict_resolutions
+            .len(),
+        1
+    );
+    let subset = build_development_subset_files(&files, "package-pair-history-subset", "1.2.0")
+        .expect("included pair history should export into the subset");
+    let decoded = decode_package_files(&subset).unwrap();
+    assert_eq!(decoded.conflict_resolutions, vec![resolution]);
+    for retained in ["adj-1", "adj-2", "adj-prior-a", "adj-prior-b"] {
+        assert!(
+            decoded.annotations.contains_key(retained),
+            "missing {retained}"
+        );
+    }
+    assert_eq!(decoded.annotations.len(), 4);
+    assert!(!decoded.annotations.contains_key("adj-3"));
+    assert!(!decoded.companion.contains_key("ex-3"));
+    assert!(
+        decoded
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.split != Split::Test)
+    );
+    assert!(
+        decoded
+            .manifest
+            .submissions
+            .iter()
+            .all(|submission| submission.submission_id != "submission-5"
+                && submission.submission_id != "submission-6")
+    );
+    assert!(
+        decoded
+            .manifest
+            .submissions
+            .iter()
+            .flat_map(|submission| submission.files.iter())
+            .all(|file| !file.path.contains("ex-3"))
+    );
+}
+
+#[test]
+fn subset_export_retains_included_group_conflict_history_across_splits() {
+    let mut fixture = full_fixture();
+    let resolved_template = {
+        let annotation = fixture.annotations.get_mut("adj-1").unwrap();
+        annotation.group_id = Some("group-conflict-1".to_owned());
+        annotation.clone()
+    };
+    let calibration_template = fixture.annotations["adj-2"].clone();
+    fixture.annotations.insert(
+        "adj-history-train-pair".to_owned(),
+        historical_record(
+            &resolved_template,
+            "adj-history-train-pair",
+            Label::UnrelatedNegative,
+            Some("group-conflict-1"),
+        ),
+    );
+    fixture.annotations.insert(
+        "adj-history-cal-pair".to_owned(),
+        historical_record(
+            &calibration_template,
+            "adj-history-cal-pair",
+            Label::SharedSourceNegative,
+            Some("group-conflict-1"),
+        ),
+    );
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "group:group-conflict-1".to_owned(),
+        prior_adjudication_ids: vec![
+            "adj-history-cal-pair".to_owned(),
+            "adj-history-train-pair".to_owned(),
+        ],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: resolved_template.rationale.clone(),
+    };
+    let files = build_fixture_with_resolutions(&fixture, std::slice::from_ref(&resolution));
+    let subset = build_development_subset_files(&files, "package-group-history-subset", "1.2.0")
+        .expect("included group history across train/calibration should export");
+    let decoded = decode_package_files(&subset).unwrap();
+    assert_eq!(decoded.conflict_resolutions, vec![resolution]);
+    assert_eq!(
+        decoded.annotations["adj-1"].group_id.as_deref(),
+        Some("group-conflict-1")
+    );
+    for retained in ["adj-history-cal-pair", "adj-history-train-pair"] {
+        assert_eq!(
+            decoded.annotations[retained].group_id.as_deref(),
+            Some("group-conflict-1")
+        );
+    }
+    assert_eq!(decoded.annotations.len(), 4);
+    assert!(!decoded.annotations.contains_key("adj-3"));
+    assert!(!decoded.companion.contains_key("ex-3"));
+    assert!(
+        decoded
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.split != Split::Test)
+    );
+}
+
+#[test]
+fn subset_export_fails_closed_when_resolution_requires_withheld_test_adjudication() {
+    let mut fixture = full_fixture();
+    let resolved_template = {
+        let annotation = fixture.annotations.get_mut("adj-1").unwrap();
+        annotation.group_id = Some("group-withheld-1".to_owned());
+        annotation.clone()
+    };
+    let test_template = {
+        let annotation = fixture.annotations.get_mut("adj-3").unwrap();
+        annotation.group_id = Some("group-withheld-1".to_owned());
+        annotation.clone()
+    };
+    fixture.annotations.insert(
+        "adj-withheld-prior".to_owned(),
+        historical_record(
+            &test_template,
+            "adj-withheld-prior",
+            Label::SharedSourceNegative,
+            Some("group-withheld-1"),
+        ),
+    );
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "group:group-withheld-1".to_owned(),
+        prior_adjudication_ids: vec!["adj-3".to_owned(), "adj-withheld-prior".to_owned()],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: resolved_template.rationale.clone(),
+    };
+    let files = build_fixture_with_resolutions(&fixture, std::slice::from_ref(&resolution));
+    assert_eq!(
+        build_development_subset_files(&files, "package-withheld-history-subset", "1.2.0")
+            .unwrap_err(),
+        DatasetError::InvalidInput("conflict_history_requires_excluded_adjudication")
+    );
+}
+
+#[test]
+fn subset_decode_rejects_unreferenced_annotations_not_claimed_by_conflict_history() {
+    let mut fixture = full_fixture();
+    let template = fixture.annotations["adj-1"].clone();
+    fixture.annotations.insert(
+        "adj-orphan".to_owned(),
+        historical_record(&template, "adj-orphan", Label::UnrelatedNegative, None),
+    );
+    fixture.annotations.insert(
+        "adj-prior-a".to_owned(),
+        historical_record(&template, "adj-prior-a", Label::UnrelatedNegative, None),
+    );
+    fixture.annotations.insert(
+        "adj-prior-b".to_owned(),
+        historical_record(&template, "adj-prior-b", Label::SharedSourceNegative, None),
+    );
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "pair:submission-1|submission-2".to_owned(),
+        prior_adjudication_ids: vec!["adj-prior-a".to_owned(), "adj-prior-b".to_owned()],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: template.rationale.clone(),
+    };
+    let files = build_fixture_with_resolutions(&fixture, std::slice::from_ref(&resolution));
+    let subset = build_development_subset_files(&files, "package-orphan-subset", "1.2.0").unwrap();
+    let decoded_subset = decode_package_files(&subset).unwrap();
+    assert!(decoded_subset.annotations.contains_key("adj-prior-a"));
+    assert!(decoded_subset.annotations.contains_key("adj-prior-b"));
+    assert!(!decoded_subset.annotations.contains_key("adj-orphan"));
+
+    let mut tampered = subset.clone();
+    let mut annotations = decoded_subset.annotations.clone();
+    annotations.insert(
+        "adj-orphan".to_owned(),
+        historical_record(&template, "adj-orphan", Label::UnrelatedNegative, None),
+    );
+    let annotations_json = annotations_to_json_string(
+        &decoded_subset.manifest.ontology_version,
+        &annotations,
+        &decoded_subset.conflict_resolutions,
+    );
+    tampered.insert("annotations.json".to_owned(), annotations_json.into_bytes());
+    let mut proof = decoded_subset.split_proof.clone();
+    proof.adjudication_sha256 = homework_datasets::PackageDigestManifest::from_artifact_bytes(
+        &decoded_subset.manifest.package_id,
+        &decoded_subset.manifest.package_version,
+        &tampered,
+    )
+    .unwrap()
+    .entries["annotations.json"]
+        .clone();
+    tampered.insert(
+        "split_proof.json".to_owned(),
+        proof.to_json_string().into_bytes(),
+    );
+    tampered.remove("digests.json");
+    let digest = homework_datasets::PackageDigestManifest::from_artifact_bytes(
+        &decoded_subset.manifest.package_id,
+        &decoded_subset.manifest.package_version,
+        &tampered,
+    )
+    .unwrap();
+    tampered.insert(
+        "digests.json".to_owned(),
+        digest.to_json_string().into_bytes(),
+    );
+    assert_eq!(
+        decode_package_files(&tampered).unwrap_err(),
+        DatasetError::InvalidInput("unreferenced_subset_annotation")
+    );
+}
+
+#[test]
+fn subset_export_drops_excluded_annotations_not_required_by_history() {
+    let mut fixture = full_fixture();
+    let template = fixture.annotations["adj-1"].clone();
+    fixture.annotations.insert(
+        "adj-excluded-history".to_owned(),
+        historical_record(
+            &template,
+            "adj-excluded-history",
+            Label::UnrelatedNegative,
+            None,
+        ),
+    );
+    let files = build_fixture_with_resolutions(&fixture, &[]);
+    let subset = build_development_subset_files(&files, "package-no-history-subset", "1.2.0")
+        .expect("non-history annotations must not block subset export");
+    let decoded = decode_package_files(&subset).unwrap();
+    assert!(!decoded.annotations.contains_key("adj-excluded-history"));
+    assert!(decoded.conflict_resolutions.is_empty());
+    assert_eq!(decoded.annotations.len(), 2);
+    assert_eq!(decoded.exchange.examples.len(), 2);
+}
+
+#[test]
+fn subset_export_fails_closed_when_required_history_has_no_subset_content() {
+    let mut fixture = full_fixture();
+    let template = {
+        let annotation = fixture.annotations.get_mut("adj-1").unwrap();
+        annotation.group_id = Some("group-excluded-history".to_owned());
+        annotation.clone()
+    };
+    // This prior shares the resolved group and cites content from a withheld
+    // test submission. It is neither a retained companion annotation nor a
+    // test-row pair, so the subset must fail closed rather than invent content.
+    let mut prior = historical_record(
+        &fixture.annotations["adj-3"].clone(),
+        "adj-history-excluded-content",
+        Label::SharedSourceNegative,
+        Some("group-excluded-history"),
+    );
+    prior.left_id = "submission-1".to_owned();
+    prior.right_id = "submission-5".to_owned();
+    prior.supporting_spans[0] = SupportingSpan {
+        side: Side::Left,
+        file_id: "file-1a".to_owned(),
+        content_sha256: template.supporting_spans[0].content_sha256.clone(),
+        start_byte: 0,
+        end_byte: 3,
+    };
+    prior.supporting_spans[1] = SupportingSpan {
+        side: Side::Right,
+        file_id: "file-3a".to_owned(),
+        content_sha256: fixture.annotations["adj-3"].supporting_spans[0]
+            .content_sha256
+            .clone(),
+        start_byte: 0,
+        end_byte: 3,
+    };
+    fixture
+        .annotations
+        .insert("adj-history-excluded-content".to_owned(), prior);
+    let mut included_prior = historical_record(
+        &template,
+        "adj-prior-included",
+        Label::UnrelatedNegative,
+        Some("group-excluded-history"),
+    );
+    included_prior.left_id = "submission-3".to_owned();
+    included_prior.right_id = "submission-4".to_owned();
+    included_prior.supporting_spans = fixture.annotations["adj-2"].supporting_spans.clone();
+    included_prior.hard_negative_class = None;
+    fixture
+        .annotations
+        .insert("adj-prior-included".to_owned(), included_prior);
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "group:group-excluded-history".to_owned(),
+        prior_adjudication_ids: vec![
+            "adj-history-excluded-content".to_owned(),
+            "adj-prior-included".to_owned(),
+        ],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        resolving_adjudicator: "annotator-1".to_owned(),
+        resolved_on: "2026-12-21".to_owned(),
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: template.rationale.clone(),
+    };
+    let files = build_fixture_with_resolutions(&fixture, std::slice::from_ref(&resolution));
+    assert_eq!(
+        build_development_subset_files(&files, "package-missing-content-subset", "1.2.0")
+            .unwrap_err(),
+        DatasetError::InvalidInput("conflict_history_requires_excluded_adjudication")
+    );
+}

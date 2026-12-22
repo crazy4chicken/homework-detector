@@ -82,8 +82,10 @@ impl GroupedSplitPlan {
         }
         proof.unit_assignments = self.unit_assignments.clone();
         proof.near_duplicate_edges_crossing_splits = self.near_duplicate_edges_crossing_splits;
-        proof.zero_crossing_verified = true;
-        proof.synthetic_train_only_verified = true;
+        let (zero_crossing_verified, synthetic_train_only_verified) =
+            self.verify_proof_invariants();
+        proof.zero_crossing_verified = zero_crossing_verified;
+        proof.synthetic_train_only_verified = synthetic_train_only_verified;
         proof.target_example_counts = self.target_example_counts.clone();
         proof.group_count_deviations = self.group_count_deviations.clone();
         proof.forced_constraints = self.forced_constraints;
@@ -119,6 +121,88 @@ impl GroupedSplitPlan {
         proof.calibration_fit_example_count = self.calibration_fit_example_count;
         proof.calibration_check_example_count = self.calibration_check_example_count;
         proof.blocked_or_unsupported_strata = self.blocked_or_unsupported_strata.clone();
+    }
+
+    /// Re-derive the two recorded verification outcomes from the plan's own
+    /// exchange, companion metadata, unit assignments, and crossing-edge
+    /// count. `apply_to_proof` may only record `true` when the corresponding
+    /// invariant holds here; a tampered or inconsistent plan leaves the flag
+    /// false so `SplitProof::validate` fails closed.
+    fn verify_proof_invariants(&self) -> (bool, bool) {
+        fn register<'a>(map: &mut BTreeMap<&'a str, Split>, key: &'a str, split: Split) -> bool {
+            match map.get(key) {
+                Some(existing) if *existing != split => false,
+                Some(_) => true,
+                None => {
+                    map.insert(key, split);
+                    true
+                }
+            }
+        }
+        let mut submission_splits: BTreeMap<&str, Split> = BTreeMap::new();
+        let mut source_group_splits: BTreeMap<&str, Split> = BTreeMap::new();
+        let mut component_splits: BTreeMap<&str, Split> = BTreeMap::new();
+        let mut component_members: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut zero_crossing_ok = self.near_duplicate_edges_crossing_splits == 0;
+        let mut synthetic_train_only_ok = true;
+        let rows = &self.result.exchange.examples;
+        let mut seen_examples: BTreeSet<&str> = BTreeSet::new();
+        if self.result.metadata.len() != rows.len() {
+            zero_crossing_ok = false;
+        }
+        for row in rows {
+            if !seen_examples.insert(row.example_id.as_str()) {
+                zero_crossing_ok = false;
+                synthetic_train_only_ok = false;
+                continue;
+            }
+            let Some(metadata) = self.result.metadata.get(&row.example_id) else {
+                zero_crossing_ok = false;
+                synthetic_train_only_ok = false;
+                continue;
+            };
+            if metadata.synthetic && row.split != Split::Train {
+                synthetic_train_only_ok = false;
+            }
+            let left_ok = register(&mut submission_splits, &row.left_id, row.split);
+            let right_ok = register(&mut submission_splits, &row.right_id, row.split);
+            let group_ok = register(&mut source_group_splits, &row.source_group_id, row.split);
+            let component_ok = register(&mut component_splits, &metadata.component_id, row.split);
+            if !(left_ok && right_ok && group_ok && component_ok) {
+                zero_crossing_ok = false;
+            }
+            component_members
+                .entry(metadata.component_id.as_str())
+                .or_default()
+                .insert(row.example_id.as_str());
+        }
+        for (component_id, members) in &component_members {
+            if crate::validation::component_id_for_members(members) != *component_id {
+                zero_crossing_ok = false;
+            }
+        }
+        if [Split::Train, Split::Calibration, Split::Test]
+            .iter()
+            .any(|split| !self.unit_assignments.contains_key(split))
+        {
+            zero_crossing_ok = false;
+        }
+        let mut unit_splits: BTreeMap<&crate::LeakageUnit, Split> = BTreeMap::new();
+        for (split, units) in &self.unit_assignments {
+            if units.windows(2).any(|pair| pair[0] >= pair[1]) {
+                zero_crossing_ok = false;
+            }
+            for unit in units {
+                match unit_splits.get(unit) {
+                    Some(existing) if existing != split => zero_crossing_ok = false,
+                    Some(_) => {}
+                    None => {
+                        unit_splits.insert(unit, *split);
+                    }
+                }
+            }
+        }
+        (zero_crossing_ok, synthetic_train_only_ok)
     }
 }
 
