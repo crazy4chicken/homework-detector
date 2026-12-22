@@ -5,21 +5,12 @@
   "status": "development-only",
   "synthetic": true,
   "real_content": false,
-  "authorization": null,
-  "authorization_note": "No real data is used. This supplementary fixture is created under OD-04 approval and the Lead/user follow-up selection of option 1 to expand pure synthetic development fixtures; it is not an IngestionAuthorization for real content.",
+  "synthetic_scope_note": "Pure synthetic development-only fixture; not real data and not M1/M2 acceptance evidence.",
   "relationship_to_v1": "Independent supplementary synthetic development fixture; does not replace or modify m1-synthetic-v1.",
-  "approval": {
-    "decision_id": "OD-04",
-    "follow_up_selection": "option 1: expand the pure synthetic development fixture",
-    "decision": "approved",
-    "approved_by": "Lead/user",
-    "approved_on": "2026-12-21",
-    "scope": "Supplementary pure synthetic development-only fixture m1-synthetic-v2; all rows train-only; never effectiveness evidence."
-  },
   "generation_provenance": {
     "generator_name": "homework-datasets/m1-synthetic-fixture-generator-v2/1",
     "generator_source": "datasets/src/bin/generate-m1-fixture-v2.rs",
-    "generator_source_sha256": "cf4fe91376ec2154192a20c75acda85d1138c72348c44961427af21a2eb58f6b",
+    "generator_source_sha256": "3b7004097a0d39d8951767f73a5e25a8fcd54744d5c69835510f111f46592007",
     "command": "cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --write",
     "deterministic": true,
     "seed": "not_applicable_deterministic_procedural_generator",

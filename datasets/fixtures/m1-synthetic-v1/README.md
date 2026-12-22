@@ -1,9 +1,8 @@
 # m1-synthetic-v1 - pure synthetic development fixture
 
-Status: **development-only, all content synthetic**. This fixture was created under the
-Lead/user-approved OD-04 decision recorded in
-`datasets/decisions/M0-B1-authorized-data-custody-and-evaluation-protocol.md`.
-It is not an authorization for real content and it contains no real student work.
+Status: **development-only, all content synthetic**. This fixture was created as a pure
+synthetic development fixture for offline model debugging. It is not real data and is
+not M1/M2 acceptance evidence. It contains no real student work.
 
 Every row is `synthetic = true` and `split = train`. There are no calibration or test
 rows. The fixture must never be the sole evidence of effectiveness, must not be
@@ -13,7 +12,7 @@ debugged independently through `uv` without building Rust.
 
 ## Files
 
-- `manifest.json` - fixture identity, approval, generation provenance, counts, and
+- `manifest.json` - fixture identity, generation provenance, counts, and
   SHA-256 hashes of the generated artifacts.
 - `exchange.json` - the unchanged six-field exchange rows only:
   `example_id`, `left_id`, `right_id`, `label`, `split`, `source_group_id`.

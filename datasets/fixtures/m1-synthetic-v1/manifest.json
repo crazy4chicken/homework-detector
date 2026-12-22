@@ -5,19 +5,11 @@
   "status": "development-only",
   "synthetic": true,
   "real_content": false,
-  "authorization": null,
-  "authorization_note": "No real data is used. This fixture is created under OD-04 approval for a pure synthetic development fixture; it is not an IngestionAuthorization for real content.",
-  "approval": {
-    "decision_id": "OD-04",
-    "decision": "approved",
-    "approved_by": "Lead/user",
-    "approved_on": "2026-12-21",
-    "scope": "Create a pure synthetic development-only fixture for development/debugging; all rows train-only; never effectiveness evidence."
-  },
+  "synthetic_scope_note": "Pure synthetic development-only fixture; not real data and not M1/M2 acceptance evidence.",
   "generation_provenance": {
     "generator_name": "homework-datasets/m1-synthetic-fixture-generator/1",
     "generator_source": "datasets/src/bin/generate-m1-fixture.rs",
-    "generator_source_sha256": "e9739bd1f025ff69aed96df75d2d16e3b673515bd0d9ed083fb285e61963d623",
+    "generator_source_sha256": "c43949c51e93a1b300e20ab78d29bf258bdcb5748387e684fa860b0c7864554c",
     "command": "cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture -- --write",
     "deterministic": true,
     "seed": "not_applicable_deterministic_procedural_generator",
