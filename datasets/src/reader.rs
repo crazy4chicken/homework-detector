@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use crate::json::{JsonValue, parse_json_bytes};
 use crate::{
-    ContentManifest, ContentManifestEntry, DatasetError, DatasetScope, DatasetSplitExchange, Label,
-    PackageFileReference, PackageKind, PackageManifest, PackageSubmission, Side, Split,
-    SplitExample,
+    CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
+    DatasetScope, DatasetSplitExchange, ExampleStratum, GenerationProvenance, HardNegativeClass,
+    Label, PackageAnnotationRecord, PackageCompanionRecord, PackageFileReference, PackageKind,
+    PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
+    annotations_to_json_string, companion_metadata_to_json_string, validate_conflict_resolutions,
 };
 
 fn malformed() -> DatasetError {
@@ -148,6 +150,27 @@ fn decode_label(value: &JsonValue) -> Result<Label, DatasetError> {
         .ok_or_else(malformed)
 }
 
+fn decode_hard_negative(value: &JsonValue) -> Result<Option<HardNegativeClass>, DatasetError> {
+    match value {
+        JsonValue::Null => Ok(None),
+        JsonValue::String(value) => HardNegativeClass::ALL
+            .into_iter()
+            .find(|class| class.as_str() == value)
+            .map(Some)
+            .ok_or_else(malformed),
+        _ => Err(malformed()),
+    }
+}
+
+fn decode_calibration_part(value: &JsonValue) -> Result<Option<CalibrationPart>, DatasetError> {
+    match value.as_str() {
+        None if matches!(value, JsonValue::Null) => Ok(None),
+        Some("fit") => Ok(Some(CalibrationPart::Fit)),
+        Some("check") => Ok(Some(CalibrationPart::Check)),
+        _ => Err(malformed()),
+    }
+}
+
 fn decode_split(value: &JsonValue) -> Result<Split, DatasetError> {
     let value = value.as_str().ok_or_else(malformed)?;
     match value {
@@ -215,4 +238,149 @@ pub fn decode_content_manifest_json(raw: &[u8]) -> Result<ContentManifest, Datas
         ));
     }
     Ok(manifest)
+}
+
+fn decode_supporting_span(value: &JsonValue) -> Result<SupportingSpan, DatasetError> {
+    let span = as_object(value)?;
+    let error = malformed();
+    Ok(SupportingSpan {
+        side: decode_side(field(span, "side")?, error)?,
+        file_id: string_field(span, "file_id")?,
+        content_sha256: string_field(span, "content_sha256")?,
+        start_byte: u64_field(span, "start_byte")?,
+        end_byte: u64_field(span, "end_byte")?,
+    })
+}
+
+/// Decode `annotations.json` and require canonical serialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedAnnotations {
+    pub ontology_version: String,
+    pub annotations: BTreeMap<String, PackageAnnotationRecord>,
+    pub conflict_resolutions: Vec<ConflictResolutionRecord>,
+}
+
+pub fn decode_annotations_json(raw: &[u8]) -> Result<DecodedAnnotations, DatasetError> {
+    let value = parse_json_bytes(raw)?;
+    let object = as_object(&value)?;
+    if string_field(object, "schema_version")? != "1" {
+        return Err(malformed());
+    }
+    let ontology_version = string_field(object, "ontology_version")?;
+    let annotation_values = as_object(field(object, "annotations")?)?;
+    let mut annotations = BTreeMap::new();
+    for (key, value) in annotation_values {
+        let record = as_object(value)?;
+        let spans = match field(record, "supporting_spans")? {
+            JsonValue::Array(items) => items
+                .iter()
+                .map(decode_supporting_span)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err(malformed()),
+        };
+        annotations.insert(
+            key.clone(),
+            PackageAnnotationRecord {
+                adjudication_id: string_field(record, "adjudication_id")?,
+                left_id: string_field(record, "left_id")?,
+                right_id: string_field(record, "right_id")?,
+                group_id: optional_string_field(record, "group_id")?,
+                label: decode_label(field(record, "label")?)?,
+                hard_negative_class: decode_hard_negative(field(record, "hard_negative_class")?)?,
+                adjudicator: string_field(record, "adjudicator")?,
+                adjudicated_on: string_field(record, "adjudicated_on")?,
+                definition_version: string_field(record, "definition_version")?,
+                rationale: string_field(record, "rationale")?,
+                supporting_spans: spans,
+            },
+        );
+    }
+    let resolutions = match field(object, "conflict_resolutions")? {
+        JsonValue::Array(items) => items
+            .iter()
+            .map(|item| {
+                let record = as_object(item)?;
+                Ok(ConflictResolutionRecord {
+                    conflict_key: string_field(record, "conflict_key")?,
+                    prior_adjudication_ids: string_array(field(record, "prior_adjudication_ids")?)?,
+                    resolved_adjudication_id: string_field(record, "resolved_adjudication_id")?,
+                    resolved_label: decode_label(field(record, "resolved_label")?)?,
+                    resolving_adjudicator: string_field(record, "resolving_adjudicator")?,
+                    resolved_on: string_field(record, "resolved_on")?,
+                    definition_version: string_field(record, "definition_version")?,
+                    rationale: string_field(record, "rationale")?,
+                })
+            })
+            .collect::<Result<Vec<_>, DatasetError>>()?,
+        _ => return Err(malformed()),
+    };
+    validate_conflict_resolutions(&resolutions, &annotations)?;
+    if annotations_to_json_string(&ontology_version, &annotations, &resolutions).as_bytes() != raw {
+        return Err(DatasetError::InvalidInput("non_canonical_annotations_json"));
+    }
+    Ok(DecodedAnnotations {
+        ontology_version,
+        annotations,
+        conflict_resolutions: resolutions,
+    })
+}
+
+fn decode_stratum(value: &JsonValue) -> Result<ExampleStratum, DatasetError> {
+    let object = as_object(value)?;
+    Ok(ExampleStratum {
+        modality: optional_string_field(object, "modality")?,
+        language: optional_string_field(object, "language")?,
+        length_regime: optional_string_field(object, "length_regime")?,
+        cohort_size_regime: optional_string_field(object, "cohort_size_regime")?,
+        group_size_regime: optional_string_field(object, "group_size_regime")?,
+        assignment_family: optional_string_field(object, "assignment_family")?,
+    })
+}
+
+fn decode_provenance(value: &JsonValue) -> Result<GenerationProvenance, DatasetError> {
+    let object = as_object(value)?;
+    Ok(GenerationProvenance {
+        generator_name: string_field(object, "generator_name")?,
+        generator_source: string_field(object, "generator_source")?,
+        generator_source_sha256: string_field(object, "generator_source_sha256")?,
+        command: string_field(object, "command")?,
+        deterministic: bool_field(object, "deterministic")?,
+        seed: optional_string_field(object, "seed")?,
+        generated_on: string_field(object, "generated_on")?,
+        method: string_field(object, "method")?,
+    })
+}
+
+/// Decode `companion_metadata.json` and require canonical serialization.
+pub fn decode_companion_metadata_json(
+    raw: &[u8],
+) -> Result<BTreeMap<String, PackageCompanionRecord>, DatasetError> {
+    let value = parse_json_bytes(raw)?;
+    let object = as_object(&value)?;
+    let mut companion = BTreeMap::new();
+    for (example_id, value) in object {
+        let record = as_object(value)?;
+        let generation_provenance = match field(record, "generation_provenance")? {
+            JsonValue::Null => None,
+            value => Some(decode_provenance(value)?),
+        };
+        companion.insert(
+            example_id.clone(),
+            PackageCompanionRecord {
+                hard_negative_class: decode_hard_negative(field(record, "hard_negative_class")?)?,
+                synthetic: bool_field(record, "synthetic")?,
+                adjudication_id: string_field(record, "adjudication_id")?,
+                component_id: string_field(record, "component_id")?,
+                stratum: decode_stratum(field(record, "stratum")?)?,
+                calibration_part: decode_calibration_part(field(record, "calibration_part")?)?,
+                generation_provenance,
+            },
+        );
+    }
+    if companion_metadata_to_json_string(&companion).as_bytes() != raw {
+        return Err(DatasetError::InvalidInput(
+            "non_canonical_companion_metadata_json",
+        ));
+    }
+    Ok(companion)
 }

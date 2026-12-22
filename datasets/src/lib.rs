@@ -37,7 +37,10 @@ pub use package::{
     read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
     validate_content_manifest, verify_package_digests, write_package_files,
 };
-pub use reader::{decode_content_manifest_json, decode_exchange_json, decode_package_manifest};
+pub use reader::{
+    DecodedAnnotations, decode_annotations_json, decode_companion_metadata_json,
+    decode_content_manifest_json, decode_exchange_json, decode_package_manifest,
+};
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{
     AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,

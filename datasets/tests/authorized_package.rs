@@ -7,10 +7,11 @@ use homework_datasets::{
     MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
     PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
-    build_full_package_files, companion_metadata_to_json_string, decode_content_manifest_json,
-    decode_exchange_json, decode_package_manifest, read_package_files,
-    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
-    verify_package_digests, write_package_files,
+    build_full_package_files, companion_metadata_to_json_string, decode_annotations_json,
+    decode_companion_metadata_json, decode_content_manifest_json, decode_exchange_json,
+    decode_package_manifest, read_package_files, validate_annotations_and_companion,
+    validate_conflict_resolutions, validate_content_manifest, verify_package_digests,
+    write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -701,6 +702,14 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
     assert_eq!(
         decode_content_manifest_json(&files["content_manifest.json"]).unwrap(),
         content_manifest
+    );
+    let decoded = decode_annotations_json(&files["annotations.json"]).unwrap();
+    assert_eq!(decoded.ontology_version, "homework-ontology/1");
+    assert_eq!(decoded.annotations, annotations);
+    assert!(decoded.conflict_resolutions.is_empty());
+    assert_eq!(
+        decode_companion_metadata_json(&files["companion_metadata.json"]).unwrap(),
+        companion
     );
     let mut tampered = files.clone();
     tampered.get_mut("content/sample.txt").unwrap().push(b'x');
