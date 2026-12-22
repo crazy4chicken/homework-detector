@@ -519,6 +519,41 @@ impl DatasetSplitExchange {
     }
 }
 
+impl crate::ContentManifest {
+    /// Canonical `content_manifest.json`: references sorted by
+    /// `(example_id, side, file_id)` with no embedded raw content.
+    pub fn to_json_string(&self) -> String {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by(|left, right| {
+            (&left.example_id, left.side, &left.file_id).cmp(&(
+                &right.example_id,
+                right.side,
+                &right.file_id,
+            ))
+        });
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let side = match entry.side {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                format!(
+                    "{{\"example_id\":{},\"side\":{},\"file_id\":{},\"cohort_id\":{},\"content_sha256\":{},\"byte_length\":{}}}",
+                    json_quote(&entry.example_id),
+                    json_quote(side),
+                    json_quote(&entry.file_id),
+                    json_quote(&entry.cohort_id),
+                    json_quote(&entry.content_sha256),
+                    entry.byte_length
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"entries\":[{}]}}", entries)
+    }
+}
+
 /// Restricted companion metadata record for one `example_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageCompanionRecord {

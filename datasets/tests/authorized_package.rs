@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use homework_datasets::{
-    CalibrationPart, ConflictResolutionRecord, DatasetError, DatasetScope, DatasetSplitExchange,
-    ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
-    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageKind,
-    PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
+    CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
+    DatasetScope, DatasetSplitExchange, ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE,
+    PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
+    PackageKind, PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
     validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
@@ -449,6 +449,37 @@ fn exchange_json_has_only_six_fields_and_is_sorted_by_example_id() {
     ));
     assert_eq!(json.matches("\"example_id\":").count(), 2);
     assert!(!json.contains("component_id"));
+}
+
+#[test]
+fn content_manifest_json_sorts_references_and_embeds_no_content() {
+    let entry = |example_id: &str, side: Side, file_id: &str| ContentManifestEntry {
+        example_id: example_id.to_owned(),
+        side,
+        file_id: file_id.to_owned(),
+        cohort_id: "cohort-a".to_owned(),
+        content_sha256: SHA_ABC.to_owned(),
+        byte_length: 3,
+    };
+    let manifest = ContentManifest {
+        entries: vec![
+            entry("b-example", Side::Left, "file-1"),
+            entry("a-example", Side::Right, "file-1"),
+            entry("a-example", Side::Left, "file-1"),
+        ],
+    };
+    let json = manifest.to_json_string();
+    let left = json
+        .find("\"example_id\":\"a-example\",\"side\":\"left\"")
+        .unwrap();
+    let right = json
+        .find("\"example_id\":\"a-example\",\"side\":\"right\"")
+        .unwrap();
+    let last = json.find("\"example_id\":\"b-example\"").unwrap();
+    assert!(left < right && right < last);
+    assert!(json.contains("\"content_sha256\":\""));
+    assert!(json.contains("\"byte_length\":3"));
+    assert!(!json.contains("synthetic"));
 }
 
 #[test]
