@@ -438,6 +438,20 @@ fn manifest_json_matches_shared_pilot_package_shape() {
 }
 
 #[test]
+fn exchange_json_has_only_six_fields_and_is_sorted_by_example_id() {
+    let mut exchange = calibration_exchange();
+    let mut first = exchange.examples[0].clone();
+    first.example_id = "a-example".to_owned();
+    exchange.examples.push(first);
+    let json = exchange.to_json_string();
+    assert!(json.starts_with(
+        "{\"examples\":[{\"example_id\":\"a-example\",\"left_id\":\"submission-1\",\"right_id\":\"submission-2\",\"label\":\"copying_positive\",\"split\":\"calibration\",\"source_group_id\":\"group-1\"},"
+    ));
+    assert_eq!(json.matches("\"example_id\":").count(), 2);
+    assert!(!json.contains("component_id"));
+}
+
+#[test]
 fn digest_manifest_can_be_computed_from_artifact_bytes_and_serialized() {
     let mut artifacts = BTreeMap::new();
     for name in PackageDigestManifest::REQUIRED_ARTIFACTS {

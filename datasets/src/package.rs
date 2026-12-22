@@ -495,6 +495,30 @@ impl PackageManifest {
     }
 }
 
+impl DatasetSplitExchange {
+    /// Canonical `exchange.json`: six fields per row, sorted by example_id.
+    pub fn to_json_string(&self) -> String {
+        let mut rows: Vec<_> = self.examples.iter().collect();
+        rows.sort_by(|left, right| left.example_id.cmp(&right.example_id));
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                format!(
+                    "{{\"example_id\":{},\"left_id\":{},\"right_id\":{},\"label\":{},\"split\":{},\"source_group_id\":{}}}",
+                    json_quote(&row.example_id),
+                    json_quote(&row.left_id),
+                    json_quote(&row.right_id),
+                    json_quote(row.label.as_str()),
+                    json_quote(row.split.as_str()),
+                    json_quote(&row.source_group_id)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"examples\":[{}]}}", rows)
+    }
+}
+
 /// Restricted companion metadata record for one `example_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageCompanionRecord {
