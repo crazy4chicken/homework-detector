@@ -775,7 +775,19 @@ def run_report(
 ) -> dict[str, Any]:
     """Evaluate the synthetic test split and return a full typed report."""
     fixture = _load_fixture(fixture_path)
-    rebuilt = build_artifacts_from_fixture(fixture)
+    loaded_encoder, loaded_scorer, loaded_calibrator, manifest = load_frozen_bundle(artifact_dir)
+    examples, metadata = _records(fixture)
+    rebuilt = _Built(
+        encoder=loaded_encoder,
+        scorer=loaded_scorer,
+        calibrator=loaded_calibrator,
+        report=getattr(loaded_calibrator, "report", None),
+        manifest=manifest,
+        file_bytes={},
+        examples=examples,
+        metadata=metadata,
+        feature_map=_feature_map(loaded_encoder, fixture, examples),
+    )
     report = _evaluate_test_split(fixture, rebuilt)
     return {
         "schema": "homework-model.development-evaluation-report/1",
@@ -809,6 +821,12 @@ def main(argv: list[str] | None = None) -> int:
     smoke_parser.add_argument("--package", required=True)
     smoke_parser.add_argument("--grants", default=None)
     smoke_parser.add_argument("--artifacts", default=None)
+    train_package_parser = subparsers.add_parser(
+        "train-development-package",
+        help="train and calibrate from a locked development_subset package without test access",
+    )
+    train_package_parser.add_argument("--package", required=True)
+    train_package_parser.add_argument("--artifacts", default=None)
     args = parser.parse_args(argv)
     if args.command == "freeze":
         manifest = freeze_and_record(args.fixture, args.artifacts)
@@ -870,6 +888,34 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if result["ok"] else 1
+    if args.command == "train-development-package":
+        from .development_package import build_development_artifacts
+
+        try:
+            built = build_development_artifacts(args.package)
+            directory = write_artifacts(built, args.artifacts)
+            result = {
+                "ok": True,
+                "package_id": built.manifest["fixture_id"],
+                "artifacts_dir": str(directory),
+                "scorer_artifact_id": built.scorer.artifact_id,
+                "calibrator_artifact_id": built.calibrator.artifact_id,
+                "calibration_quality_status": built.report.quality.status,
+                "supported_strata": list(built.report.supported_strata),
+                "unsupported_strata": list(built.report.unsupported_strata),
+            }
+        except ModelError as exc:
+            print(
+                json.dumps(
+                    {"ok": False, "error": {"code": exc.code, "message": exc.message}},
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
     if args.command in (None, "debug"):
         fixture_path = getattr(args, "fixture", None)
         artifact_dir = getattr(args, "artifacts", None)
