@@ -24,6 +24,8 @@ pub mod coverage;
 pub mod detection;
 #[cfg(feature = "python")]
 pub mod embedding;
+#[cfg(feature = "evaluation")]
+pub mod evaluation;
 pub mod evidence;
 pub mod groups;
 pub mod input;
@@ -39,6 +41,8 @@ pub mod views;
 
 pub use coverage::*;
 pub use detection::*;
+#[cfg(feature = "evaluation")]
+pub use evaluation::*;
 pub use evidence::*;
 pub use input::*;
 pub use model::*;
