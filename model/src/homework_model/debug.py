@@ -802,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser.add_argument("--artifacts", default=None)
     smoke_parser = subparsers.add_parser("smoke", help="run structural encoder smoke on a granted pilot package")
     smoke_parser.add_argument("--package", required=True)
-    smoke_parser.add_argument("--grants", required=True)
+    smoke_parser.add_argument("--grants", default=None)
     smoke_parser.add_argument("--artifacts", default=None)
     args = parser.parse_args(argv)
     if args.command == "freeze":
@@ -848,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
         from .smoke import run_encoder_smoke
 
         try:
-            grants = json.loads(Path(args.grants).read_text(encoding="utf-8"))
+            grants = json.loads(Path(args.grants).read_text(encoding="utf-8")) if args.grants else None
             resolver = PilotPackageResolver(args.package, grants)
             result = run_encoder_smoke(resolver, artifact_dir=args.artifacts)
         except (OSError, json.JSONDecodeError, ModelError) as exc:

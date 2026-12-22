@@ -47,13 +47,13 @@ uv run --locked python -m unittest discover -s tests
 uv run --locked python -m homework_model compare
 uv run --locked python -m homework_model verify-handoff
 uv run --locked python -m homework_model report
-uv run --locked python -m homework_model smoke --package <pilot-package-dir> --grants <grants-json>
+uv run --locked python -m homework_model smoke --package <pilot-package-dir>
 ```
 
 - `compare` 只在 `train` 划分上比较候选编码器与基线；输出仅为合成单元结构证据，不读取 `calibration`/`test`，不构成 M2 split lock 之前的开发测量或真实模型选择。
 - `verify-handoff` 校验冻结清单、三个产物文件的内容哈希与 ID、评估器版本、容差记录以及 `uv.lock` 摘要是否一致。
 - `report` 仅在合成单元夹具上生成完整 `EvaluationReport` JSON，用于检查评估器输出字段与可序列化性，不是正式评估报告。
-- `smoke` 仅对 B 提供的范围受控 pilot 包做 M1 结构编码 smoke/inference：按 256 Unicode scalar / overlap 64 分块并截到内容末尾、16 chunks 一批，用真实共享编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存；不输出 scorer/evaluator 指标、拟合或模型选择结果。当前命令行仍保留旧式 `--grants` 参数，裁剪为 datasets v1 的 `DatasetScope` 契约属于 `model.task.md` 中的待简化实现。
+- `smoke` 仅对 B 提供的范围受控 pilot 包做 M1 结构编码 smoke/inference：按 256 Unicode scalar / overlap 64 分块并截到内容末尾、16 chunks 一批，用真实共享编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存；不输出 scorer/evaluator 指标、拟合或模型选择结果。无需旧式 grants 参数。
 
 ## 目录与冻结产物
 
@@ -66,7 +66,7 @@ uv run --locked python -m homework_model smoke --package <pilot-package-dir> --g
   - `calibration.py`：按 B 的 `fit`/`check` 分区拟合与质量检查的 Platt 校准、分层支持规则与 `Calibrator`
   - `evaluation.py`：`ModelEvaluator`、`EvaluationReport`、指标/切片/聚类 bootstrap/证据/排除与消融注册表
   - `selection.py`：只在 `train` 划分上运行确定性候选编码器/基线对比（合成单元结构验证）
-  - `pilot_package.py`：A 侧只读 M1 pilot 包解析器（规范为裁剪后 datasets v1 规则，当前实现仍保留旧式 grants/expiry 字段，带类型化错误）
+  - `pilot_package.py`：A 侧只读 M1 pilot 包解析器（trimmed datasets v1 的 `DatasetScope` 契约，带类型化错误）
   - `smoke.py`：M1 结构编码 smoke runner（只读包内文件、真实编码器 artifact、无评分/评估）
   - `handoff.py`：冻结产物清单、哈希、评估器版本、容差与锁文件校验
   - `debug.py`、`__main__.py`：独立离线调试入口与产物重建
@@ -99,7 +99,7 @@ uv run --locked python -m homework_model freeze
   - 风险带与阈值策略由 `core/` 拥有，模型侧不输出风险带。
 - `ModelEvaluator(...).evaluate(...)`（目标契约）：返回 `EvaluationReport`。契约要求的评估输入是按键 `example_id` 的类型化内存输入：六字段交换记录、typed scoped pair-join（`{assignment_id, canonical_pair_id, orientation}`，将保留输入左右侧的交换记录映射到升序 submission ID 的规范方向并重映射证据侧别）、同伴元数据（含 `component_id`）、分层与 `calibration_part`、冻结分数或冻结 scorer+特征提供器（anomaly 缺失的 `0+flag=1` 仅可由兼容 scorer 评分；其他必需信号缺失者以 `not_evaluated` 传入且无原始分）、显式冻结的 90% 目标精确率阈值及其校准 provenance、带 `side/file_id/content_sha256/start_byte/end_byte` 的文件感知金标准/预测跨度（必须非空 `file_id` 且经 resolver 校验 `content_sha256` 后才计算 IoU，hashless/fileless 证据被拒绝）、接收 example/side/file 引用并返回不可变 UTF-8 字节的内容解析器、覆盖/穷尽参考与拆分证明。指标包括分步 AP 与梯形 PR-AUC（相等分数按阈值分组且不拆 tie）、per-assignment top-10 precision/recall 宏平均、`recall_at_k`、`precision_at_capacity`、按显式冻结阈值计算的目标精确率召回/实际精确率、按类别难负例 FPR、文件感知证据跨度 P/R/IoU 与偏移/哈希有效性、连接分量为群组的误合并/高误报率、候选模式 pair-coverage 与 positive-recall 分母（保留漏报正例）、合成样例与排除计数、消融结果与确定性计算开销。聚类 bootstrap 按同伴 `component_id`，默认 **1000 draws、seed 42**；少于 5 个独立组或有效抽样不足时区间不可用并记录 `bootstrap_draws`/`valid_draws`。`uncertain`、`test` 中的 `synthetic=true` 与非 anomaly 缺失信号的 `not_evaluated` 被排除并计数；缺失/冲突元数据、缺失连接分量、重复 `example_id`、非法 strata、跨划分评估与 resolver 内容错误返回类型化错误码。报告 provenance 将内容快照摘要与 replay provenance（有效分析上下文及已加载 artifact 身份）分开记录。评估器不重新拟合、不调阈值、不修改输入。
 - 当前实现与既有验证：调用签名仍为 `ModelEvaluator(scorer=..., calibrator=..., context=EvaluationContext(...), config=EvaluationConfig(...)).evaluate(examples, companion_metadata=None)`，聚类 bootstrap 仍按 `source_group_id`；上述目标契约中兼容缺失 anomaly 评分与其它缺失信号不评分、显式冻结阈值输入、文件感知跨度与 pair join/侧别重映射、连接分量 bootstrap、replay provenance 与候选正例召回分母仍待代码对齐（见 `model.task.md`），本轮文档更新未改运行时代码。既有合成单元夹具上的历史验证（2026-12-21，88 项聚焦测试 OK、`debug` 9 项检查 PASS、`compare` 与 `verify-handoff` 退出 0）仅覆盖更新前的当前实现，不构成新契约验收证据。
-- `PilotPackageResolver(package_dir, grants)`：A 侧独立、只读的 M1 pilot 包解析器。目标契约是裁剪后的 datasets v1 包：`manifest.json` 的 `DatasetScope`（`scope_id`、`assignment_id`、`cohort_ids`、`cross_cohort_authorized`）、原始 UTF-8 文件（字节长度与 `content_sha256`）、`annotations.json`、独立同伴元数据（含 `component_id`）、`exchange.json`、`split_proof.json` 与摘要清单（`digest_manifest.json`/`digests.json`），不再要求旧式 grants/authorization/expiry/retention；校验 cohort/assignment 范围与跨 cohort 范围、摘要、路径规范、UTF-8、长度与哈希、限额，拒绝缺失、越界、畸形 JSON、非 UTF-8、长度或哈希不匹配、超限文件并返回带稳定 `code` 的 `PackageError`，访问日志不记录内容。当前实现仍保留旧式 `grants`/authorization/expiry/retention 字段及其一致性校验，这是当前实现限制而非规范要求；简化项见 `model.task.md`。
+- `PilotPackageResolver(package_dir, grants=None)`：A 侧独立、只读的 M1 pilot 包解析器，按 trimmed datasets v1 包契约工作：`manifest.json` 的 `DatasetScope`（`scope_id`、`assignment_id`、`cohort_ids`、`cross_cohort_authorized`）、原始 UTF-8 文件（字节长度与 `content_sha256`）、`annotations.json`、独立同伴元数据、`content_manifest.json`、`exchange.json`、`split_proof.json` 与 `digests.json`；不再要求 grants/authorization/expiry/retention 字段。校验 submission 的 assignment/cohort 覆盖与跨 cohort 授权、摘要、路径规范、UTF-8、长度与哈希、限额；拒绝缺失、越界、畸形 JSON、非 UTF-8、长度或哈希不匹配、超限文件并返回带稳定 `code` 的 `PackageError`；访问日志不记录内容。
 - `run_encoder_smoke(resolver, artifact_dir=..., encoder=...)`：对包内文件执行 M1 结构编码 smoke，只返回结构检查、chunk/批次数、维度、延迟与峰值内存，不运行 scorer/评估器。
 - `CompanionMetadata`：与六字段 `DatasetExample` 交换记录分离的同伴元数据，按 `example_id` 传入，含 `hard_negative_class`（六个共享名称之一或 `None`）、`synthetic`、`adjudication_id`；规范契约还含 `component_id`（B 提供的泄漏图连通分量，用于 bootstrap 与校准支持组计数），其接入仍属 `model.task.md` 中的待对齐项。
 - 类型化错误均继承 `ModelError` 并带有稳定 `code` 与不含内容的 `message`；错误类别映射（`validation`/`artifact`/`feature`/`split_leakage`/`training`/`calibration`/`evaluation`/`package`/`model_error`）与非 `ModelError` Python 异常映射（`unexpected_python_exception`、`model_internal`）见 `model.spec.md`，便于 PyO3 宿主保留 code 与 category。
