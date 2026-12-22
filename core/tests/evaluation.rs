@@ -21,7 +21,8 @@ use common::evaluation::{
     build_resolver_with, calibration_package_files, canonical_package_fixture,
     evaluate_fixture_real, evaluation_fixture, evaluation_fixture_with, evaluation_options,
     expected_evidence_metrics, fresh_package_projection, generate_calibration_files,
-    mismatched_file, package_build_parts, prepare_fixture_run, real_evaluation_view, reference_for,
+    historical_annotation_record, mismatched_file, package_build_parts, prepare_fixture_run,
+    real_evaluation_view, reference_for,
     run_lexical, run_lexical_with_reference, run_real_evaluation, submissions_for,
     try_run_lexical_with_reference,
 };
@@ -40,10 +41,11 @@ use homework_core::{
     ExclusionReason, ExhaustiveRecallReference, PreparedRun, RunManifest,
 };
 use homework_datasets::{
-    AuthorizedContentResolver, DatasetError, EvaluationBundle, Label as DatasetLabel,
-    PACKAGE_PROJECTION_VERSION, PackageKind, PackageProjectionMode, ProjectedPackage,
-    Side as ExchangeSide, Split, decode_package_files, project_decoded_package,
-    project_development_package_files, project_package_files,
+    AuthorizedContentResolver, ConflictResolutionRecord, DatasetError, EvaluationBundle,
+    Label as DatasetLabel, PACKAGE_PROJECTION_VERSION, PackageKind, PackageProjectionMode,
+    ProjectedPackage, Side as ExchangeSide, Split, build_development_subset_files,
+    decode_package_files, project_decoded_package, project_development_package_files,
+    project_package_files,
 };
 
 fn project_with_resolver<'a, R: AuthorizedContentResolver>(
@@ -591,6 +593,494 @@ fn canonical_package_projection_preserves_identity_and_runs_real_evaluator() {
         provenance.get("coverage_complete").map(String::as_str),
         Some("true")
     );
+}
+
+#[test]
+fn development_subset_retains_conflict_history_and_core_evaluates_final_decisions_only() {
+    const CONFLICT_GROUP: &str = "group-retained-conflict-history";
+    const PRIOR_CALIBRATION: &str = "syn2-adj-history-calibration";
+    const PRIOR_PAIR_LEFT: &str = "syn2-adj-history-pair-left";
+    const PRIOR_PAIR_RIGHT: &str = "syn2-adj-history-pair-right";
+
+    let fixture = evaluation_fixture_with(
+        &[REVERSED_PAIR_EXAMPLE],
+        &[],
+        &FixtureRunOptions::exhaustive(),
+        false,
+        |parts| {
+            let final_annotation_id = parts
+                .companion
+                .get(REVERSED_PAIR_EXAMPLE)
+                .expect("selected fixture example has companion metadata")
+                .adjudication_id
+                .clone();
+            let final_annotation = {
+                let annotation = parts
+                    .annotations
+                    .get_mut(&final_annotation_id)
+                    .expect("selected fixture example has an adjudication");
+                annotation.group_id = Some(CONFLICT_GROUP.to_owned());
+                annotation.clone()
+            };
+            let left_span = final_annotation
+                .supporting_spans
+                .iter()
+                .find(|span| span.side == ExchangeSide::Left)
+                .expect("final adjudication has a left gold span")
+                .clone();
+            let right_span = final_annotation
+                .supporting_spans
+                .iter()
+                .find(|span| span.side == ExchangeSide::Right)
+                .expect("final adjudication has a right gold span")
+                .clone();
+            parts.annotations.insert(
+                PRIOR_PAIR_LEFT.to_owned(),
+                historical_annotation_record(
+                    &final_annotation,
+                    PRIOR_PAIR_LEFT,
+                    DatasetLabel::UnrelatedNegative,
+                    Some(CONFLICT_GROUP),
+                    vec![left_span],
+                ),
+            );
+            parts.annotations.insert(
+                PRIOR_PAIR_RIGHT.to_owned(),
+                historical_annotation_record(
+                    &final_annotation,
+                    PRIOR_PAIR_RIGHT,
+                    DatasetLabel::SharedSourceNegative,
+                    Some(CONFLICT_GROUP),
+                    vec![right_span],
+                ),
+            );
+
+            let calibration_example_id = parts
+                .exchange
+                .examples
+                .iter()
+                .find(|row| row.split == Split::Calibration)
+                .expect("canonical package fixture has a calibration row")
+                .example_id
+                .clone();
+            let calibration_annotation_id = parts
+                .companion
+                .get(&calibration_example_id)
+                .expect("calibration row has companion metadata")
+                .adjudication_id
+                .clone();
+            let calibration_annotation = parts
+                .annotations
+                .get(&calibration_annotation_id)
+                .expect("calibration row has an adjudication")
+                .clone();
+            parts.annotations.insert(
+                PRIOR_CALIBRATION.to_owned(),
+                historical_annotation_record(
+                    &calibration_annotation,
+                    PRIOR_CALIBRATION,
+                    DatasetLabel::PermittedCollaborationNegative,
+                    Some(CONFLICT_GROUP),
+                    calibration_annotation.supporting_spans.clone(),
+                ),
+            );
+
+            let mut prior_adjudication_ids = vec![
+                PRIOR_CALIBRATION.to_owned(),
+                PRIOR_PAIR_LEFT.to_owned(),
+                PRIOR_PAIR_RIGHT.to_owned(),
+            ];
+            prior_adjudication_ids.sort();
+            parts.conflict_resolutions.push(ConflictResolutionRecord {
+                conflict_key: format!("group:{CONFLICT_GROUP}"),
+                prior_adjudication_ids,
+                resolved_adjudication_id: final_annotation_id,
+                resolved_label: final_annotation.label,
+                resolving_adjudicator: final_annotation.adjudicator.clone(),
+                resolved_on: final_annotation.adjudicated_on.clone(),
+                definition_version: final_annotation.definition_version.clone(),
+                rationale: final_annotation.rationale.clone(),
+            });
+        },
+    );
+
+    let decoded_full = decode_package_files(&fixture.full_package_files)
+        .expect("canonical full package with conflict history must decode");
+    assert_eq!(decoded_full.manifest.package_kind, PackageKind::Full);
+    assert_eq!(decoded_full.conflict_resolutions.len(), 1);
+    assert_eq!(
+        decoded_full.conflict_resolutions[0].conflict_key,
+        format!("group:{CONFLICT_GROUP}")
+    );
+
+    let decoded_subset = &fixture.decoded_package;
+    assert_eq!(
+        decoded_subset.manifest.package_kind,
+        PackageKind::DevelopmentSubset
+    );
+    assert_eq!(decoded_subset.conflict_resolutions.len(), 1);
+    let retained_resolution = &decoded_subset.conflict_resolutions[0];
+    assert_eq!(
+        retained_resolution.conflict_key,
+        format!("group:{CONFLICT_GROUP}")
+    );
+    assert_eq!(
+        retained_resolution.prior_adjudication_ids,
+        vec![
+            PRIOR_CALIBRATION.to_owned(),
+            PRIOR_PAIR_LEFT.to_owned(),
+            PRIOR_PAIR_RIGHT.to_owned(),
+        ]
+    );
+
+    let final_adjudication_id = decoded_subset
+        .companion
+        .get(REVERSED_PAIR_EXAMPLE)
+        .expect("selected example retained in subset companion")
+        .adjudication_id
+        .clone();
+    assert_eq!(
+        retained_resolution.resolved_adjudication_id,
+        final_adjudication_id
+    );
+    assert_eq!(
+        retained_resolution.resolved_label,
+        DatasetLabel::CopyingPositive
+    );
+    let final_annotation = decoded_subset
+        .annotations
+        .get(&final_adjudication_id)
+        .expect("final adjudication retained in subset annotations")
+        .clone();
+    assert_eq!(final_annotation.label, DatasetLabel::CopyingPositive);
+    assert_eq!(final_annotation.group_id.as_deref(), Some(CONFLICT_GROUP));
+    assert_eq!(final_annotation.supporting_spans.len(), 2);
+    assert_eq!(
+        retained_resolution.resolving_adjudicator,
+        final_annotation.adjudicator
+    );
+    assert_eq!(
+        retained_resolution.resolved_on,
+        final_annotation.adjudicated_on
+    );
+    assert_eq!(
+        retained_resolution.definition_version,
+        final_annotation.definition_version
+    );
+    assert_eq!(retained_resolution.rationale, final_annotation.rationale);
+
+    let final_left_span = final_annotation
+        .supporting_spans
+        .iter()
+        .find(|span| span.side == ExchangeSide::Left)
+        .expect("final annotation has a left gold span")
+        .clone();
+    let final_right_span = final_annotation
+        .supporting_spans
+        .iter()
+        .find(|span| span.side == ExchangeSide::Right)
+        .expect("final annotation has a right gold span")
+        .clone();
+    let left_prior = decoded_subset
+        .annotations
+        .get(PRIOR_PAIR_LEFT)
+        .expect("left conflicting pair prior must be retained in subset history");
+    assert_eq!(left_prior.label, DatasetLabel::UnrelatedNegative);
+    assert_eq!(left_prior.group_id.as_deref(), Some(CONFLICT_GROUP));
+    assert_eq!(left_prior.supporting_spans, vec![final_left_span]);
+    let right_prior = decoded_subset
+        .annotations
+        .get(PRIOR_PAIR_RIGHT)
+        .expect("right conflicting pair prior must be retained in subset history");
+    assert_eq!(right_prior.label, DatasetLabel::SharedSourceNegative);
+    assert_eq!(right_prior.group_id.as_deref(), Some(CONFLICT_GROUP));
+    assert_eq!(right_prior.supporting_spans, vec![final_right_span]);
+
+    let calibration_annotation_id = decoded_subset
+        .exchange
+        .examples
+        .iter()
+        .find(|row| row.split == Split::Calibration)
+        .and_then(|row| decoded_subset.companion.get(&row.example_id))
+        .expect("calibration example retained in subset companion")
+        .adjudication_id
+        .clone();
+    let calibration_annotation = decoded_subset
+        .annotations
+        .get(&calibration_annotation_id)
+        .expect("calibration adjudication retained in subset annotations");
+    let calibration_prior = decoded_subset
+        .annotations
+        .get(PRIOR_CALIBRATION)
+        .expect("calibration conflicting prior must be retained in subset history");
+    assert_eq!(
+        calibration_prior.label,
+        DatasetLabel::PermittedCollaborationNegative
+    );
+    assert_eq!(calibration_prior.group_id.as_deref(), Some(CONFLICT_GROUP));
+    assert_eq!(calibration_prior.left_id, calibration_annotation.left_id);
+    assert_eq!(calibration_prior.right_id, calibration_annotation.right_id);
+    assert_eq!(
+        calibration_prior.supporting_spans,
+        calibration_annotation.supporting_spans
+    );
+
+    let full_test_rows: Vec<_> = decoded_full
+        .exchange
+        .examples
+        .iter()
+        .filter(|row| row.split == Split::Test)
+        .collect();
+    assert!(!full_test_rows.is_empty());
+    let subset_example_ids: BTreeSet<&str> = decoded_subset
+        .exchange
+        .examples
+        .iter()
+        .map(|row| row.example_id.as_str())
+        .collect();
+    let subset_submission_ids: BTreeSet<&str> = decoded_subset
+        .manifest
+        .submissions
+        .iter()
+        .map(|submission| submission.submission_id.as_str())
+        .collect();
+    for test_row in full_test_rows.iter().copied() {
+        assert!(!subset_example_ids.contains(test_row.example_id.as_str()));
+        assert!(!decoded_subset.companion.contains_key(&test_row.example_id));
+        let test_adjudication_id = &decoded_full
+            .companion
+            .get(&test_row.example_id)
+            .expect("test row has companion metadata")
+            .adjudication_id;
+        assert!(!decoded_subset.annotations.contains_key(test_adjudication_id));
+        assert!(!subset_submission_ids.contains(test_row.left_id.as_str()));
+        assert!(!subset_submission_ids.contains(test_row.right_id.as_str()));
+    }
+    assert!(decoded_subset.content_manifest.entries.iter().all(|entry| {
+        !full_test_rows
+            .iter()
+            .any(|row| row.example_id.as_str() == entry.example_id.as_str())
+    }));
+    assert!(
+        !decoded_subset
+            .split_proof
+            .counts_by_split
+            .contains_key(&Split::Test)
+    );
+    assert!(
+        !decoded_subset
+            .split_proof
+            .unit_assignments
+            .contains_key(&Split::Test)
+    );
+
+    let bundle = &fixture.bundle;
+    let projected_final = bundle
+        .adjudications
+        .get(&final_adjudication_id)
+        .expect("projected bundle carries the final adjudication");
+    assert_eq!(
+        projected_final.supporting_spans,
+        final_annotation.supporting_spans
+    );
+    assert_eq!(projected_final.group_id.as_deref(), Some(CONFLICT_GROUP));
+    for prior_id in [PRIOR_PAIR_LEFT, PRIOR_PAIR_RIGHT, PRIOR_CALIBRATION] {
+        assert!(
+            !bundle.adjudications.contains_key(prior_id),
+            "historical prior `{prior_id}` must not be projected as an active decision"
+        );
+    }
+    assert_eq!(
+        bundle.metadata[REVERSED_PAIR_EXAMPLE].adjudication_id,
+        final_adjudication_id
+    );
+    assert_eq!(
+        bundle
+            .exchange
+            .examples
+            .iter()
+            .find(|row| row.example_id.as_str() == REVERSED_PAIR_EXAMPLE)
+            .expect("selected example retained in bundle exchange")
+            .label,
+        DatasetLabel::CopyingPositive
+    );
+    let projection = bundle
+        .package_projection
+        .as_ref()
+        .expect("development package projection carries linked provenance");
+    assert_eq!(
+        projection.package_binding.artifact_digests.adjudication_sha256,
+        decoded_subset.split_proof.adjudication_sha256,
+        "package binding must retain the historical annotations digest"
+    );
+
+    let input = project(&fixture);
+    assert_eq!(input.examples.len(), 1);
+    assert_eq!(input.examples[0].example_id, REVERSED_PAIR_EXAMPLE);
+    assert_eq!(input.examples[0].label, DatasetLabel::CopyingPositive);
+    let gold = input
+        .gold_spans
+        .get(REVERSED_PAIR_EXAMPLE)
+        .expect("final gold spans projected for the selected example");
+    assert_eq!(gold.len(), final_annotation.supporting_spans.len());
+    for (projected_span, expected_span) in gold.iter().zip(&final_annotation.supporting_spans) {
+        assert_eq!(projected_span.side, expected_span.side);
+        assert_eq!(projected_span.file_id, expected_span.file_id);
+        assert_eq!(
+            projected_span.content_sha256,
+            expected_span.content_sha256
+        );
+        assert_eq!(projected_span.start_byte, expected_span.start_byte);
+        assert_eq!(projected_span.end_byte, expected_span.end_byte);
+    }
+    let expected = expected_evidence_metrics(&input, &input.candidate_evaluated_ids);
+    assert_eq!(
+        expected.gold_spans,
+        final_annotation.supporting_spans.len(),
+        "only the final adjudication gold spans are evaluated, not retained history"
+    );
+    let view = evaluate_fixture_real(&fixture, Split::Train)
+        .expect("real evaluator must succeed with retained conflict history");
+    assert_ok_evidence(&view, &expected);
+    assert_full_coverage_ledger(&view, true);
+    assert_no_scoreless_metric_fabrication(&view);
+    assert_eq!(
+        view.provenance
+            .get("preserved_adjudication_sha256")
+            .map(String::as_str),
+        Some(decoded_subset.split_proof.adjudication_sha256.as_str())
+    );
+    assert_eq!(
+        view.provenance.get("package_kind").map(String::as_str),
+        Some("development_subset")
+    );
+}
+
+#[test]
+fn development_subset_fails_closed_when_conflict_history_requires_withheld_test_adjudication() {
+    const CONFLICT_GROUP: &str = "group-withheld-test-history";
+    const PRIOR_HISTORY: &str = "syn2-adj-history-withheld-group";
+    let synthetic = SyntheticFixture::load();
+    let mut parts = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    let final_annotation_id = parts
+        .companion
+        .get(REVERSED_PAIR_EXAMPLE)
+        .expect("train example has companion metadata")
+        .adjudication_id
+        .clone();
+    let final_annotation = {
+        let annotation = parts
+            .annotations
+            .get_mut(&final_annotation_id)
+            .expect("train example has an adjudication");
+        annotation.group_id = Some(CONFLICT_GROUP.to_owned());
+        annotation.clone()
+    };
+    let test_annotation_id = parts
+        .companion
+        .get(CODE_PAIR_EXAMPLE)
+        .expect("test example has companion metadata")
+        .adjudication_id
+        .clone();
+    let test_label = {
+        let annotation = parts
+            .annotations
+            .get_mut(&test_annotation_id)
+            .expect("test example has an adjudication");
+        annotation.group_id = Some(CONFLICT_GROUP.to_owned());
+        annotation.label
+    };
+    assert_eq!(
+        test_label,
+        DatasetLabel::CopyingPositive,
+        "withheld test prior must use the fixture's test-row label"
+    );
+    parts.annotations.insert(
+        PRIOR_HISTORY.to_owned(),
+        historical_annotation_record(
+            &final_annotation,
+            PRIOR_HISTORY,
+            DatasetLabel::UnrelatedNegative,
+            Some(CONFLICT_GROUP),
+            final_annotation.supporting_spans.clone(),
+        ),
+    );
+    let mut prior_adjudication_ids = vec![test_annotation_id.clone(), PRIOR_HISTORY.to_owned()];
+    prior_adjudication_ids.sort();
+    parts.conflict_resolutions.push(ConflictResolutionRecord {
+        conflict_key: format!("group:{CONFLICT_GROUP}"),
+        prior_adjudication_ids,
+        resolved_adjudication_id: final_annotation_id.clone(),
+        resolved_label: final_annotation.label,
+        resolving_adjudicator: final_annotation.adjudicator.clone(),
+        resolved_on: final_annotation.adjudicated_on.clone(),
+        definition_version: final_annotation.definition_version.clone(),
+        rationale: final_annotation.rationale.clone(),
+    });
+
+    let full_files = build_package_parts(&parts)
+        .expect("full package with withheld test conflict history must seal and decode");
+    let decoded_full = decode_package_files(&full_files)
+        .expect("full package with withheld test conflict history must decode");
+    assert!(
+        decoded_full.exchange.examples.iter().any(|row| {
+            row.example_id.as_str() == CODE_PAIR_EXAMPLE && row.split == Split::Test
+        }),
+        "full package must contain the withheld test row"
+    );
+    assert_eq!(decoded_full.conflict_resolutions.len(), 1);
+    assert!(
+        decoded_full.annotations.contains_key(&test_annotation_id),
+        "withheld test adjudication is required history in the full package"
+    );
+
+    let error = build_development_subset_files(
+        &full_files,
+        DEVELOPMENT_SUBSET_ID,
+        DEVELOPMENT_SUBSET_VERSION,
+    )
+    .expect_err("subset export must fail closed when history requires withheld test data");
+    assert_eq!(
+        error,
+        DatasetError::InvalidInput("conflict_history_requires_excluded_adjudication")
+    );
+    let rendered = format!("{error:?}");
+    assert_eq!(
+        rendered,
+        "InvalidInput(\"conflict_history_requires_excluded_adjudication\")",
+        "failure must carry the exact typed reason"
+    );
+    let test_example = synthetic.example(CODE_PAIR_EXAMPLE);
+    let withheld_values = [
+        test_annotation_id.as_str(),
+        test_example.left_id.as_str(),
+        test_example.right_id.as_str(),
+    ];
+    for withheld in withheld_values {
+        assert!(
+            !rendered.contains(withheld),
+            "typed failure must not leak withheld test identifier `{withheld}`"
+        );
+    }
+    for file in test_example
+        .left_files
+        .iter()
+        .chain(test_example.right_files.iter())
+    {
+        for withheld in [&file.file_id, &file.package_path, &file.content_sha256] {
+            assert!(
+                !rendered.contains(withheld.as_str()),
+                "typed failure must not leak withheld test data `{withheld}`"
+            );
+        }
+    }
 }
 
 #[test]

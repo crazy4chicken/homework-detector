@@ -31,9 +31,10 @@ use homework_core::{
     RawFile, RunManifest, Submission,
 };
 use homework_datasets::{
-    Adjudication, AuthorizedContentResolver, CalibrationPart, ContentAccessLogEntry,
-    ContentManifest, ContentManifestEntry, ContentRequest, DatasetError, DatasetScope,
-    DatasetSplitExchange, DecodedPackage, EvaluationBundle, ExampleStratum, ForcedConstraints,
+    Adjudication, AuthorizedContentResolver, CalibrationPart, ConflictResolutionRecord,
+    ContentAccessLogEntry, ContentManifest, ContentManifestEntry, ContentRequest, DatasetError,
+    DatasetScope, DatasetSplitExchange, DecodedPackage, EvaluationBundle, ExampleStratum,
+    ForcedConstraints,
     GenerationProvenance, HardNegativeClass, InMemoryAuthorizedContentResolver, Label, LeakageUnit,
     LeakageUnitKind, NEAR_DUPLICATE_VERSION, PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord,
     PackageCompanionRecord, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
@@ -519,7 +520,27 @@ pub struct PackageBuildParts {
     pub content_manifest: ContentManifest,
     pub exchange: DatasetSplitExchange,
     pub split_proof: SplitProof,
+    pub conflict_resolutions: Vec<ConflictResolutionRecord>,
     pub original_files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Clone a package annotation as a retained historical prior with a new
+/// adjudication identity, conflicting label, group, and supporting spans.
+pub fn historical_annotation_record(
+    template: &PackageAnnotationRecord,
+    adjudication_id: &str,
+    label: Label,
+    group_id: Option<&str>,
+    supporting_spans: Vec<SupportingSpan>,
+) -> PackageAnnotationRecord {
+    PackageAnnotationRecord {
+        adjudication_id: adjudication_id.to_owned(),
+        group_id: group_id.map(str::to_owned),
+        label,
+        hard_negative_class: None,
+        supporting_spans,
+        ..template.clone()
+    }
 }
 
 /// Build canonical full-package file bytes over selected public synthetic
@@ -558,7 +579,7 @@ pub fn build_package_parts(
         &parts.content_manifest,
         &parts.exchange,
         &parts.split_proof,
-        &[],
+        &parts.conflict_resolutions,
         &parts.original_files,
     )
 }
@@ -982,6 +1003,7 @@ pub fn package_build_parts(
             examples: exchange_rows,
         },
         split_proof,
+        conflict_resolutions: Vec::new(),
         original_files,
     }
 }
