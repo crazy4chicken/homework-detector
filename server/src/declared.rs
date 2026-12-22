@@ -32,6 +32,7 @@ use crate::dto::*;
     PairDetail,
     PairReviewRequest,
     PairReview,
+    EvidenceMatch,
 )))]
 struct ContractOnlySchemas;
 

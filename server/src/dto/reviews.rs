@@ -4,7 +4,7 @@ use utoipa::ToSchema;
 use super::coverage::CoverageLedger;
 use super::enums::*;
 use super::errors::ErrorResponse;
-use super::evidence::{EvidenceMatch, VerifiedEvidenceMatch};
+use super::evidence::VerifiedEvidenceMatch;
 use super::inputs::{ComparisonScope, ExclusionLedger, ManifestSummary};
 use super::primitives::*;
 use super::risk::{AlternativeExplanation, CohortRelative, RawSimilarity, RiskAssessment};
@@ -92,22 +92,6 @@ pub struct PairRecord {
     pub review_status: ReviewStatus,
     /// 版本清单。
     pub versions: VersionManifest,
-    /// 证据匹配列表；列表页省略。
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(nullable = false)]
-    pub evidence: Option<Vec<EvidenceMatch>>,
-    /// 审核历史列表；列表页省略。
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(nullable = false)]
-    pub reviews: Option<Vec<PairReview>>,
 }
 
 /// 提交对详情，包含已验证证据与审核历史。

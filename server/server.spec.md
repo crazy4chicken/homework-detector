@@ -680,7 +680,7 @@ Invariants: `partial_pairs` is at most `evaluated_pairs`; `eligible_pairs` equal
 | `support_scope` | `SupportScope`, or null | Required, nullable | Applicability support when available, or null. |
 | `caveats` | list of strings | Required, non-null | At least one caveat explaining the alternative explanation. |
 
-Risk variant semantics: calibrated means in-domain support with positive `support_count`, numeric interval or band uncertainty, and a calibrated copying-positive likelihood; uncalibrated means ordinal score only, never a numeric probability, with caveats explaining why; fully explained means no risk score, all score and probability fields null, band `explained`, and no copying-positive risk band.
+Risk variant semantics: calibrated means in-domain support with positive `support_count`, numeric interval or band uncertainty, and a calibrated copying-positive likelihood; uncalibrated means ordinal score only, never a numeric probability, with caveats explaining why; fully explained means no risk score, all score and probability fields null, band `explained`, and no copying-positive risk band. Generated OpenAPI enforces the variant-specific `support_scope` constraints contextually on `CalibratedRiskAssessment` (`in_domain` true and `support_count` at least 1) and `UncalibratedRiskAssessment` (`in_domain` false or `support_count` 0); Rust serialization and deserialization both reject assessments that violate them.
 
 #### RawSimilarity
 
@@ -810,14 +810,12 @@ Allowed values are `copying_positive`, `shared_source_negative`, `permitted_coll
 | `evidence_count` | integer of at least 0 | Required, non-null | Number of evidence entries. |
 | `review_status` | one of `unreviewed` or `reviewed` | Required, non-null | Review state. |
 | `versions` | `VersionManifest` | Required, non-null | Version provenance. |
-| `evidence` | list of `EvidenceMatch` | Optional, non-null when present | Omitted from `PairPage` list items; `PairDetail` uses `VerifiedEvidenceMatch` instead. |
-| `reviews` | list of `PairReview` | Optional, non-null when present | Omitted from `PairPage` list items; required in `PairDetail`. |
 
-Invariants: when `status` is `not_evaluated`, `raw_similarity`, `cohort_relative`, and `calibrated_risk` are null; `alternative_explanations` is empty; `fully_explained` is false; `evidence_count` is 0; `reason_codes` is non-empty; and evidence is empty. Such pairs are never low risk and carry no fabricated evidence. When `status` is `evaluated` or `partial`, `raw_similarity`, `cohort_relative`, and `calibrated_risk` are non-null. When `status` is `partial`, `reason_codes` is non-empty; some content was evaluated while excluded files are recorded in the run exclusion ledger and never represented as low risk. `fully_explained` is true if and only if `calibrated_risk.status` is `fully_explained`; fully explained pairs carry no risk score and are excluded from the `review_queue` view.
+Invariants: when `status` is `not_evaluated`, `raw_similarity`, `cohort_relative`, and `calibrated_risk` are null; `alternative_explanations` is empty; `fully_explained` is false; `evidence_count` is 0; `reason_codes` is non-empty; and `PairDetail.evidence` is empty. Such pairs are never low risk and carry no fabricated evidence. When `status` is `evaluated` or `partial`, `raw_similarity`, `cohort_relative`, and `calibrated_risk` are non-null. When `status` is `partial`, `reason_codes` is non-empty; some content was evaluated while excluded files are recorded in the run exclusion ledger and never represented as low risk. `fully_explained` is true if and only if `calibrated_risk.status` is `fully_explained`; fully explained pairs carry no risk score and are excluded from the `review_queue` view.
 
 #### PairDetail
 
-Has all fields and invariants of `PairRecord`, with `evidence` and `reviews` required and non-null, and with `evidence` containing `VerifiedEvidenceMatch` entries:
+Has all fields and invariants of the list-only `PairRecord`, plus required non-null `evidence` and `reviews`, with `evidence` containing `VerifiedEvidenceMatch` entries. `PairRecord` is emitted only as the list-item schema and omits `evidence` and `reviews`:
 
 | Field | Value domain | Presence and nullability | Meaning, constraints, and invariants |
 |---|---|---|---|

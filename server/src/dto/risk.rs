@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use utoipa::openapi::schema::{AllOfBuilder, AnyOfBuilder, ObjectBuilder};
+use utoipa::openapi::{Ref, RefOr, Schema, Type};
 use utoipa::ToSchema;
 
 use super::enums::*;
@@ -55,6 +57,126 @@ pub enum RiskUncertainty {
     Band(UncertaintyBand),
 }
 
+fn validate_calibrated_support_scope(scope: &SupportScope) -> Result<(), &'static str> {
+    if scope.in_domain && scope.support_count >= 1 {
+        Ok(())
+    } else {
+        Err("calibrated risk assessment requires support_scope.in_domain = true and support_count >= 1")
+    }
+}
+
+fn validate_uncalibrated_support_scope(scope: &SupportScope) -> Result<(), &'static str> {
+    if !scope.in_domain || scope.support_count == 0 {
+        Ok(())
+    } else {
+        Err("uncalibrated risk assessment requires support_scope.in_domain = false or support_count = 0")
+    }
+}
+
+fn deserialize_calibrated_support_scope<'de, D>(deserializer: D) -> Result<SupportScope, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let scope = SupportScope::deserialize(deserializer)?;
+    validate_calibrated_support_scope(&scope)
+        .map_err(|message| <D::Error as serde::de::Error>::custom(message))?;
+    Ok(scope)
+}
+
+fn deserialize_uncalibrated_support_scope<'de, D>(deserializer: D) -> Result<SupportScope, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let scope = SupportScope::deserialize(deserializer)?;
+    validate_uncalibrated_support_scope(&scope)
+        .map_err(|message| <D::Error as serde::de::Error>::custom(message))?;
+    Ok(scope)
+}
+
+fn serialize_calibrated_support_scope<S>(
+    scope: &SupportScope,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    validate_calibrated_support_scope(scope)
+        .map_err(|message| <S::Error as serde::ser::Error>::custom(message))?;
+    scope.serialize(serializer)
+}
+
+fn serialize_uncalibrated_support_scope<S>(
+    scope: &SupportScope,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    validate_uncalibrated_support_scope(scope)
+        .map_err(|message| <S::Error as serde::ser::Error>::custom(message))?;
+    scope.serialize(serializer)
+}
+
+fn calibrated_support_scope_schema() -> RefOr<Schema> {
+    AllOfBuilder::new()
+        .description(Some(
+            "校准支持范围；必须位于定义域内且支持样本数量至少为 1。",
+        ))
+        .item(Ref::from_schema_name("SupportScope"))
+        .item(
+            ObjectBuilder::new()
+                .schema_type(Type::Object)
+                .property(
+                    "in_domain",
+                    ObjectBuilder::new()
+                        .schema_type(Type::Boolean)
+                        .enum_values(Some(vec![serde_json::json!(true)]))
+                        .description(Some("是否位于校准支持的定义域内；已校准评估必须为 true。")),
+                )
+                .required("in_domain")
+                .property(
+                    "support_count",
+                    ObjectBuilder::new()
+                        .schema_type(Type::Integer)
+                        .minimum(Some(1))
+                        .description(Some("匹配层级的校准支持样本数量；已校准评估至少为 1。")),
+                )
+                .required("support_count"),
+        )
+        .into()
+}
+
+fn uncalibrated_support_scope_schema() -> RefOr<Schema> {
+    let out_of_domain = ObjectBuilder::new()
+        .schema_type(Type::Object)
+        .property(
+            "in_domain",
+            ObjectBuilder::new()
+                .schema_type(Type::Boolean)
+                .enum_values(Some(vec![serde_json::json!(false)]))
+                .description(Some("未校准评估必须位于校准定义域外，或支持样本数量为 0。")),
+        )
+        .required("in_domain");
+    let zero_support = ObjectBuilder::new()
+        .schema_type(Type::Object)
+        .property(
+            "support_count",
+            ObjectBuilder::new()
+                .schema_type(Type::Integer)
+                .enum_values(Some(vec![serde_json::json!(0)]))
+                .description(Some("未校准评估的支持样本数量为 0，或位于校准定义域外。")),
+        )
+        .required("support_count");
+
+    AllOfBuilder::new()
+        .description(Some(
+            "校准支持范围；必须位于校准定义域外或支持样本数量为 0。",
+        ))
+        .item(Ref::from_schema_name("SupportScope"))
+        .item(AnyOfBuilder::new().item(out_of_domain).item(zero_support))
+        .into()
+}
+
 /// 已校准风险评估。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -79,7 +201,12 @@ pub struct CalibratedRiskAssessment {
     pub reference_population: Id,
     /// 基准发生率。
     pub base_rate: Unit,
-    /// 校准支持范围。
+    /// 校准支持范围；必须位于定义域内且支持样本数量至少为 1。
+    #[serde(
+        serialize_with = "serialize_calibrated_support_scope",
+        deserialize_with = "deserialize_calibrated_support_scope"
+    )]
+    #[schema(schema_with = calibrated_support_scope_schema)]
     pub support_scope: SupportScope,
     /// 风险说明与注意事项列表。
     pub caveats: Vec<String>,
@@ -109,7 +236,12 @@ pub struct UncalibratedRiskAssessment {
     pub reference_population: NullValue,
     #[schema(inline)]
     pub base_rate: NullValue,
-    /// 校准支持范围。
+    /// 校准支持范围；必须位于校准定义域外或支持样本数量为 0。
+    #[serde(
+        serialize_with = "serialize_uncalibrated_support_scope",
+        deserialize_with = "deserialize_uncalibrated_support_scope"
+    )]
+    #[schema(schema_with = uncalibrated_support_scope_schema)]
     pub support_scope: SupportScope,
     /// 未校准原因说明列表。
     #[schema(min_items = 1)]
