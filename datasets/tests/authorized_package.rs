@@ -9,9 +9,9 @@ use homework_datasets::{
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
     build_full_package_files, companion_metadata_to_json_string, decode_annotations_json,
     decode_companion_metadata_json, decode_content_manifest_json, decode_exchange_json,
-    decode_package_manifest, decode_split_proof_json, read_package_files,
-    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
-    verify_package_digests, write_package_files,
+    decode_full_package_files, decode_package_manifest, decode_split_proof_json,
+    read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
+    validate_content_manifest, verify_package_digests, write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -717,6 +717,14 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
         verified.entries["exchange.json"]
     );
     assert_eq!(decoded_proof.package_kind, PackageKind::Full);
+    let decoded_package = decode_full_package_files(&files).unwrap();
+    assert_eq!(decoded_package.manifest, manifest);
+    assert_eq!(decoded_package.annotations, annotations);
+    assert_eq!(decoded_package.companion, companion);
+    assert_eq!(decoded_package.content_manifest, content_manifest);
+    assert_eq!(decoded_package.exchange, calibration_exchange());
+    assert_eq!(decoded_package.split_proof, decoded_proof);
+    assert_eq!(decoded_package.digests, verified);
     let mut tampered = files.clone();
     tampered.get_mut("content/sample.txt").unwrap().push(b'x');
     assert_eq!(

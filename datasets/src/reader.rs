@@ -7,9 +7,11 @@ use crate::{
     CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
     DatasetScope, DatasetSplitExchange, ExampleStratum, ForcedConstraints, GenerationProvenance,
     HardNegativeClass, HeldOutUnitKind, Label, LeakageUnit, LeakageUnitKind,
-    PackageAnnotationRecord, PackageCompanionRecord, PackageFileReference, PackageKind,
-    PackageManifest, PackageSubmission, Side, Split, SplitExample, SplitProof, SupportingSpan,
-    annotations_to_json_string, companion_metadata_to_json_string, validate_conflict_resolutions,
+    PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
+    PackageKind, PackageManifest, PackageSubmission, Side, Split, SplitExample, SplitProof,
+    SupportingSpan, annotations_to_json_string, companion_metadata_to_json_string,
+    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
+    verify_package_digests,
 };
 
 fn malformed() -> DatasetError {
@@ -535,4 +537,99 @@ pub fn decode_split_proof_json(raw: &[u8]) -> Result<SplitProof, DatasetError> {
         return Err(DatasetError::InvalidInput("non_canonical_split_proof_json"));
     }
     Ok(proof)
+}
+
+/// Fully decoded and independently validated full package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedPackage {
+    pub manifest: PackageManifest,
+    pub annotations: BTreeMap<String, PackageAnnotationRecord>,
+    pub conflict_resolutions: Vec<ConflictResolutionRecord>,
+    pub companion: BTreeMap<String, PackageCompanionRecord>,
+    pub content_manifest: ContentManifest,
+    pub exchange: DatasetSplitExchange,
+    pub split_proof: SplitProof,
+    pub digests: PackageDigestManifest,
+}
+
+/// Decode every artifact from raw package files and verify all invariants.
+pub fn decode_full_package_files(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<DecodedPackage, DatasetError> {
+    let digests = verify_package_digests(files)?;
+    let get = |name: &str| -> Result<&[u8], DatasetError> {
+        files
+            .get(name)
+            .map(Vec::as_slice)
+            .ok_or(DatasetError::InvalidInput("missing_package_artifact"))
+    };
+    let manifest = decode_package_manifest(get("manifest.json")?)?;
+    if manifest.package_kind != PackageKind::Full {
+        return Err(DatasetError::InvalidInput("expected_full_package"));
+    }
+    if manifest.package_id != digests.package_id
+        || manifest.package_version != digests.package_version
+    {
+        return Err(DatasetError::InvalidInput(
+            "digest_manifest_identity_mismatch",
+        ));
+    }
+    let decoded_annotations = decode_annotations_json(get("annotations.json")?)?;
+    if decoded_annotations.ontology_version != manifest.ontology_version {
+        return Err(DatasetError::InvalidInput("annotations_ontology_mismatch"));
+    }
+    let companion = decode_companion_metadata_json(get("companion_metadata.json")?)?;
+    let content_manifest = decode_content_manifest_json(get("content_manifest.json")?)?;
+    let exchange = decode_exchange_json(get("exchange.json")?)?;
+    let split_proof = decode_split_proof_json(get("split_proof.json")?)?;
+    validate_annotations_and_companion(
+        &manifest,
+        &exchange,
+        &companion,
+        &decoded_annotations.annotations,
+    )?;
+    validate_conflict_resolutions(
+        &decoded_annotations.conflict_resolutions,
+        &decoded_annotations.annotations,
+    )?;
+    validate_content_manifest(&manifest, &exchange, &content_manifest)?;
+    if split_proof.ontology_version != manifest.ontology_version {
+        return Err(DatasetError::InvalidInput(
+            "split_proof_ontology_version_mismatch",
+        ));
+    }
+    if split_proof.immutable_version != format!("split-proof/{}", manifest.package_version) {
+        return Err(DatasetError::InvalidInput("immutable_version_mismatch"));
+    }
+    for (name, expected) in [
+        ("exchange.json", &split_proof.exchange_sha256),
+        ("companion_metadata.json", &split_proof.metadata_sha256),
+        ("annotations.json", &split_proof.adjudication_sha256),
+        (
+            "content_manifest.json",
+            &split_proof.content_manifest_sha256,
+        ),
+    ] {
+        if digests.entries.get(name) != Some(expected) {
+            return Err(DatasetError::InvalidInput(
+                "split_proof_artifact_digest_mismatch",
+            ));
+        }
+    }
+    let originals: BTreeMap<String, Vec<u8>> = files
+        .iter()
+        .filter(|(path, _)| !crate::package::RESERVED_ROOT_ARTIFACTS.contains(&path.as_str()))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect();
+    manifest.validate_contents(&originals)?;
+    Ok(DecodedPackage {
+        manifest,
+        annotations: decoded_annotations.annotations,
+        conflict_resolutions: decoded_annotations.conflict_resolutions,
+        companion,
+        content_manifest,
+        exchange,
+        split_proof,
+        digests,
+    })
 }

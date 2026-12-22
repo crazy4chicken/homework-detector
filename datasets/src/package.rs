@@ -972,7 +972,7 @@ pub fn companion_metadata_to_json_string(
     format!("{{{}}}", entries)
 }
 
-const RESERVED_ROOT_ARTIFACTS: [&str; 7] = [
+pub(crate) const RESERVED_ROOT_ARTIFACTS: [&str; 7] = [
     "manifest.json",
     "annotations.json",
     "companion_metadata.json",
