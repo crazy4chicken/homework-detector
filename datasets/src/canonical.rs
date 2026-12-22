@@ -325,6 +325,8 @@ fn split_proof_json(proof: &SplitProof) -> String {
     push_json_string(&mut output, &proof.seed);
     output.push_str(",\"ontology_version\":");
     push_json_string(&mut output, &proof.ontology_version);
+    output.push_str(",\"near_duplicate_version\":");
+    push_json_string(&mut output, &proof.near_duplicate_version);
 
     output.push_str(",\"counts_by_split\":{");
     for (index, (split, count)) in proof.counts_by_split.iter().enumerate() {

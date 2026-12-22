@@ -177,6 +177,7 @@ fn valid_bundle() -> EvaluationBundle {
             policy_version: "grouped-split/1".to_owned(),
             seed: "bundle-seed-v1".to_owned(),
             ontology_version: ONTOLOGY.to_owned(),
+            near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
             counts_by_split,
             unit_assignments,
             target_group_counts: BTreeMap::from([

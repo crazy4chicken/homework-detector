@@ -44,6 +44,8 @@ pub use splitter::{
     CalibrationPart, DeterministicGroupedSplitter, ForcedConstraints, GroupedSplitPlan,
 };
 
+pub const NEAR_DUPLICATE_VERSION: &str = "homework-datasets/near-duplicate/v1";
+
 /// Assignment/cohort data scope for ingesting labeled examples (REQ-006, REQ-046).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatasetScope {

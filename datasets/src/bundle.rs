@@ -93,6 +93,7 @@ pub struct SplitProof {
     pub policy_version: String,
     pub seed: String,
     pub ontology_version: String,
+    pub near_duplicate_version: String,
     pub counts_by_split: BTreeMap<Split, u64>,
     pub unit_assignments: BTreeMap<Split, Vec<LeakageUnit>>,
     pub target_group_counts: BTreeMap<Split, u64>,
@@ -127,6 +128,9 @@ impl SplitProof {
         require_present(&self.policy_version, "missing_policy_version")?;
         require_present(&self.seed, "missing_seed")?;
         require_present(&self.ontology_version, "missing_ontology_version")?;
+        if self.near_duplicate_version != crate::NEAR_DUPLICATE_VERSION {
+            return Err(DatasetError::InvalidInput("invalid_near_duplicate_version"));
+        }
         require_present(&self.immutable_version, "missing_immutable_version")?;
         for class in HardNegativeClass::ALL {
             let counts =
