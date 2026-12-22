@@ -24,6 +24,7 @@ from .dataset import (
     Label,
 )
 from .errors import EvaluationError, FeatureError
+from .exclusions import EXCLUSION_REASONS, empty_exclusion_counts
 from .scoring import LinearScorer
 
 __all__ = [
@@ -213,6 +214,7 @@ class EvaluationContext:
     not_evaluated_ids: frozenset[str] = field(default_factory=frozenset)
     content_snapshot_digest: str = "unavailable"
     replay_provenance: Mapping[str, str] = field(default_factory=dict)
+    input_exclusions: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -946,7 +948,13 @@ class ModelEvaluator:
             raise EvaluationError("evaluation must target one declared split", code="split_lock_violation")
         split_name = splits[0]
         metadata = _resolve_metadata(examples, companion_metadata)
-        exclusions: dict[str, int] = {"uncertain": 0, "synthetic": 0, "not_evaluated": 0}
+        exclusions: dict[str, int] = empty_exclusion_counts()
+        for reason, count in self._context.input_exclusions.items():
+            if not isinstance(reason, str) or not reason:
+                raise EvaluationError("input exclusion reasons must be non-empty strings", code="invalid_exclusions")
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise EvaluationError("input exclusion counts must be non-negative integers", code="invalid_exclusions")
+            exclusions[reason] = exclusions.get(reason, 0) + count
         eligible_examples: list[DatasetExample] = []
         for example in examples:
             if example.label == Label.UNCERTAIN:
