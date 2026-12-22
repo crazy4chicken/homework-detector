@@ -13,10 +13,8 @@ const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 fn scope() -> DatasetScope {
     DatasetScope {
-        scope_id: "scope-conformance-1".to_owned(),
         assignment_id: "assignment-conformance-1".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned()],
-        cross_cohort_authorized: false,
     }
 }
 
@@ -31,8 +29,6 @@ fn example(index: usize, label: Label) -> LabeledExample {
         hard_negative: None,
         adjudication: Adjudication {
             adjudication_id: format!("conf-adj-{index:02}"),
-            adjudicator: "conformance-annotator".to_owned(),
-            adjudicated_on: "2026-12-22".to_owned(),
             definition_version: ONTOLOGY.to_owned(),
             rationale: "Synthetic in-memory fixture for conformance tests.".to_owned(),
             supporting_spans: vec![SupportingSpan {
@@ -71,62 +67,32 @@ fn policy() -> SplitPolicy {
 
 fn proof_from_plan(plan: &homework_datasets::GroupedSplitPlan) -> homework_datasets::SplitProof {
     let mut proof = homework_datasets::SplitProof {
-        policy_version: String::new(),
-        seed: String::new(),
-        ontology_version: String::new(),
+        policy_version: plan.result.policy_version.clone(),
+        seed: plan.result.seed.clone(),
+        ontology_version: ONTOLOGY.to_owned(),
         near_duplicate_version: String::new(),
-        counts_by_split: BTreeMap::new(),
-        unit_assignments: BTreeMap::new(),
-        target_group_counts: BTreeMap::new(),
-        actual_group_counts: BTreeMap::new(),
-        target_example_counts: BTreeMap::new(),
-        group_count_deviations: BTreeMap::new(),
-        forced_constraints: Default::default(),
-        hard_negative_class_counts: BTreeMap::new(),
-        calibration_fit_component_ids: Vec::new(),
-        calibration_check_component_ids: Vec::new(),
-        calibration_fit_group_count: 0,
-        calibration_check_group_count: 0,
-        calibration_fit_example_count: 0,
-        calibration_check_example_count: 0,
-        blocked_or_unsupported_strata: Vec::new(),
-        zero_crossing_verified: false,
-        near_duplicate_edges_crossing_splits: 99,
-        synthetic_train_only_verified: false,
         held_out_unit_kind: None,
+        held_out_example_ids: None,
+        immutable_version: "split-proof/1.0.0".to_owned(),
+        package_kind: homework_datasets::PackageKind::Full,
         exchange_sha256: "0".repeat(64),
         metadata_sha256: "0".repeat(64),
         adjudication_sha256: "0".repeat(64),
         content_manifest_sha256: "0".repeat(64),
-        immutable_version: String::new(),
-        package_kind: homework_datasets::PackageKind::Full,
         source_package_sha256: None,
         source_split_proof_sha256: None,
     };
-    proof.policy_version = plan.result.policy_version.clone();
-    proof.seed = plan.result.seed.clone();
-    proof.ontology_version = ONTOLOGY.to_owned();
     plan.apply_to_proof(&mut proof);
-    proof.immutable_version = "split-proof/1.0.0".to_owned();
     proof
 }
 
+fn distinct_body(index: usize) -> Vec<u8> {
+    let letter = char::from(b'a' + index as u8);
+    letter.to_string().repeat(40).into_bytes()
+}
+
 #[test]
-fn ingestion_rejects_non_iso_dates_wrong_definition_version_and_duplicate_adjudications() {
-    let mut bad_date = example(1, Label::UnrelatedNegative);
-    bad_date.adjudication.adjudicated_on = "2026-02-30".to_owned();
-    assert_eq!(
-        DefaultDatasetIngestor
-            .ingest(
-                &scope(),
-                IngestionBatch {
-                    ontology_version: ONTOLOGY.to_owned(),
-                    examples: vec![bad_date],
-                }
-            )
-            .unwrap_err(),
-        DatasetError::InvalidInput("invalid_adjudicated_on")
-    );
+fn ingestion_rejects_wrong_definition_version_duplicate_adjudications_and_invalid_span_hash() {
     let mut wrong_definition = example(2, Label::UnrelatedNegative);
     wrong_definition.adjudication.definition_version = "other-ontology/9".to_owned();
     assert_eq!(
@@ -173,10 +139,16 @@ fn ingestion_rejects_non_iso_dates_wrong_definition_version_and_duplicate_adjudi
 }
 
 #[test]
-fn splitter_rejects_unpinned_policy_version_and_keeps_all_split_units() {
-    let examples: Vec<LabeledExample> = (0..6)
+fn splitter_rejects_unpinned_policy_version_and_keeps_shared_units_together() {
+    let mut examples: Vec<LabeledExample> = (0..6)
         .map(|index| example(index, Label::UnrelatedNegative))
         .collect();
+    let shared_unit = LeakageUnit {
+        kind: LeakageUnitKind::Author,
+        id: "shared-conformance-author".to_owned(),
+    };
+    examples[0].leakage_units.push(shared_unit.clone());
+    examples[1].leakage_units.push(shared_unit.clone());
     let dataset = ingest(examples);
     let mut arbitrary = policy();
     arbitrary.policy_version = "grouped-split/999".to_owned();
@@ -188,135 +160,97 @@ fn splitter_rejects_unpinned_policy_version_and_keeps_all_split_units() {
     );
     let plan = DeterministicGroupedSplitter
         .assign_splits_with_plan(&dataset, &policy(), &BTreeMap::new(), &Default::default())
-        .expect("six components should split");
+        .expect("six examples with one shared unit should split");
+    let split_of = |id: &str| {
+        plan.result
+            .exchange
+            .examples
+            .iter()
+            .find(|row| row.example_id == id)
+            .map(|row| row.split)
+            .unwrap()
+    };
+    assert_eq!(split_of("conf-ex-00"), split_of("conf-ex-01"));
+    assert_eq!(
+        plan.result
+            .metadata_for("conf-ex-00")
+            .unwrap()
+            .component_id,
+        plan.result
+            .metadata_for("conf-ex-01")
+            .unwrap()
+            .component_id
+    );
+    assert_eq!(
+        plan.result.metadata_for("conf-ex-00").unwrap().leakage_units,
+        vec![shared_unit]
+    );
     let proof = proof_from_plan(&plan);
     assert_eq!(proof.validate(), Ok(()));
-    assert_eq!(proof.counts_by_split.len(), 3);
-    assert_eq!(proof.unit_assignments.len(), 3);
-    assert!(proof.zero_crossing_verified);
-    assert!(proof.synthetic_train_only_verified);
-    assert_eq!(proof.near_duplicate_edges_crossing_splits, 0);
+    assert_eq!(proof.near_duplicate_version, "homework-datasets/near-duplicate/v1");
+    assert_eq!(proof.policy_version, "grouped-split/1");
+    assert_eq!(proof.seed, "conformance-seed");
+    assert_eq!(proof.held_out_unit_kind, None);
+    assert_eq!(proof.held_out_example_ids, None);
+    assert_eq!(proof.package_kind, homework_datasets::PackageKind::Full);
+    assert_eq!(proof.source_package_sha256, None);
+    assert_eq!(proof.source_split_proof_sha256, None);
 }
 
 #[test]
-fn apply_to_proof_refuses_to_record_unverified_zero_crossing_or_synthetic_flags() {
+fn apply_to_proof_records_only_retained_split_inputs() {
     let examples: Vec<LabeledExample> = (0..6)
         .map(|index| example(index, Label::UnrelatedNegative))
         .collect();
     let dataset = ingest(examples);
-    let plan = DeterministicGroupedSplitter
-        .assign_splits_with_plan(&dataset, &policy(), &BTreeMap::new(), &Default::default())
-        .expect("six components should split");
-    assert_eq!(proof_from_plan(&plan).validate(), Ok(()));
-
-    let mut crossing_edges = plan.clone();
-    crossing_edges.near_duplicate_edges_crossing_splits = 1;
-    let crossing_proof = proof_from_plan(&crossing_edges);
-    assert!(!crossing_proof.zero_crossing_verified);
-    assert!(crossing_proof.synthetic_train_only_verified);
-    assert_eq!(
-        crossing_proof.validate().unwrap_err(),
-        DatasetError::InvalidInput("zero_crossing_not_verified")
-    );
-
-    let mut misplaced_synthetic = plan.clone();
-    let non_train_id = misplaced_synthetic
-        .result
-        .exchange
-        .examples
-        .iter()
-        .find(|row| row.split != Split::Train)
-        .expect("six components yield calibration and test rows")
-        .example_id
-        .clone();
-    misplaced_synthetic
-        .result
-        .metadata
-        .get_mut(&non_train_id)
-        .unwrap()
-        .synthetic = true;
-    let synthetic_proof = proof_from_plan(&misplaced_synthetic);
-    assert!(synthetic_proof.zero_crossing_verified);
-    assert!(!synthetic_proof.synthetic_train_only_verified);
-    assert_eq!(
-        synthetic_proof.validate().unwrap_err(),
-        DatasetError::InvalidInput("synthetic_train_only_not_verified")
-    );
-
-    let mut crossing_unit = plan.clone();
-    let shared_unit = LeakageUnit {
-        kind: LeakageUnitKind::Author,
-        id: "splitter-proof-verification-author".to_owned(),
+    let mut documents: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for (index, ex) in dataset.examples.iter().enumerate() {
+        documents.insert(ex.example_id.clone(), vec![distinct_body(index)]);
+    }
+    let held_out = HeldOutInput {
+        unit_kind: HeldOutUnitKind::Offering,
+        example_ids: std::collections::BTreeSet::from(["conf-ex-03".to_owned()]),
     };
-    crossing_unit
-        .unit_assignments
-        .get_mut(&Split::Train)
-        .unwrap()
-        .push(shared_unit.clone());
-    crossing_unit
-        .unit_assignments
-        .get_mut(&Split::Calibration)
-        .unwrap()
-        .push(shared_unit);
-    let unit_proof = proof_from_plan(&crossing_unit);
-    assert!(!unit_proof.zero_crossing_verified);
-    assert!(unit_proof.synthetic_train_only_verified);
+    let plan = DeterministicGroupedSplitter
+        .assign_splits_with_plan_and_content(&dataset, &policy(), &documents, Some(&held_out))
+        .expect("held-out trigger and five eligible components should split");
     assert_eq!(
-        unit_proof.validate().unwrap_err(),
-        DatasetError::InvalidInput("zero_crossing_not_verified")
+        plan.held_out_example_ids,
+        Some(vec!["conf-ex-03".to_owned()])
     );
 
-    let mut linked_examples: Vec<LabeledExample> = (0..6)
-        .map(|index| example(index, Label::UnrelatedNegative))
-        .collect();
-    let shared_group = linked_examples[0].source_group_id.clone();
-    linked_examples[1].source_group_id = shared_group.clone();
-    let linked_dataset = ingest(linked_examples);
-    let linked_plan = DeterministicGroupedSplitter
-        .assign_splits_with_plan(
-            &linked_dataset,
-            &policy(),
-            &BTreeMap::new(),
-            &Default::default(),
-        )
-        .expect("linked examples should still split as one component");
-    let linked_ids: Vec<String> = linked_plan
-        .result
-        .exchange
-        .examples
-        .iter()
-        .filter(|row| row.source_group_id == shared_group)
-        .map(|row| row.example_id.clone())
-        .collect();
-    assert_eq!(linked_ids.len(), 2);
-    let original_split = linked_plan
-        .result
-        .exchange
-        .examples
-        .iter()
-        .find(|row| row.example_id == linked_ids[0])
-        .unwrap()
-        .split;
-    let mut crossing_group = linked_plan.clone();
-    let changed_split = [Split::Train, Split::Calibration, Split::Test]
-        .into_iter()
-        .find(|split| *split != original_split)
-        .unwrap();
-    crossing_group
-        .result
-        .exchange
-        .examples
-        .iter_mut()
-        .find(|row| row.example_id == linked_ids[0])
-        .unwrap()
-        .split = changed_split;
-    let group_proof = proof_from_plan(&crossing_group);
-    assert!(!group_proof.zero_crossing_verified);
-    assert!(group_proof.synthetic_train_only_verified);
+    let mut proof = proof_from_plan(&plan);
+    assert_eq!(proof.held_out_unit_kind, Some(HeldOutUnitKind::Offering));
+    assert_eq!(proof.held_out_example_ids, Some(vec!["conf-ex-03".to_owned()]));
+    assert_eq!(proof.validate(), Ok(()));
+
+    let sentinel = "a".repeat(64);
+    proof.near_duplicate_version = "stale-detector".to_owned();
+    proof.exchange_sha256 = sentinel.clone();
+    proof.metadata_sha256 = sentinel.clone();
+    proof.adjudication_sha256 = sentinel.clone();
+    proof.content_manifest_sha256 = sentinel.clone();
+    proof.immutable_version = "split-proof/7.0.0".to_owned();
+    proof.held_out_unit_kind = None;
+    proof.held_out_example_ids = None;
+    plan.apply_to_proof(&mut proof);
     assert_eq!(
-        group_proof.validate().unwrap_err(),
-        DatasetError::InvalidInput("zero_crossing_not_verified")
+        proof.near_duplicate_version,
+        "homework-datasets/near-duplicate/v1"
     );
+    assert_eq!(proof.held_out_unit_kind, Some(HeldOutUnitKind::Offering));
+    assert_eq!(proof.held_out_example_ids, Some(vec!["conf-ex-03".to_owned()]));
+    assert_eq!(proof.package_kind, homework_datasets::PackageKind::Full);
+    assert_eq!(proof.source_package_sha256, None);
+    assert_eq!(proof.source_split_proof_sha256, None);
+    // apply_to_proof copies retained split inputs only; the artifact digests
+    // and immutable version are owned by the sealing layer.
+    assert_eq!(proof.exchange_sha256, sentinel);
+    assert_eq!(proof.metadata_sha256, "a".repeat(64));
+    assert_eq!(proof.adjudication_sha256, "a".repeat(64));
+    assert_eq!(proof.content_manifest_sha256, "a".repeat(64));
+    assert_eq!(proof.immutable_version, "split-proof/7.0.0");
+    assert_eq!(proof.validate(), Ok(()));
 }
 
 #[test]
@@ -326,11 +260,8 @@ fn content_only_assignment_forces_exact_and_near_duplicate_examples_into_one_spl
         .collect();
     let mut dataset = ingest(examples);
     let mut documents: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
-    for ex in &dataset.examples {
-        documents.insert(
-            ex.example_id.clone(),
-            vec![format!("unique original content for {}", ex.example_id).into_bytes()],
-        );
+    for (index, ex) in dataset.examples.iter().enumerate() {
+        documents.insert(ex.example_id.clone(), vec![distinct_body(index)]);
     }
     // Two examples have identical bytes, and two more are near duplicates.
     let first_id = dataset.examples[0].example_id.clone();
@@ -350,7 +281,7 @@ fn content_only_assignment_forces_exact_and_near_duplicate_examples_into_one_spl
         id: "shared-author".to_owned(),
     };
     dataset.examples[2].leakage_units.push(unit.clone());
-    dataset.examples[4].leakage_units.push(unit);
+    dataset.examples[4].leakage_units.push(unit.clone());
     let held_out = HeldOutInput {
         unit_kind: HeldOutUnitKind::Offering,
         example_ids: std::collections::BTreeSet::from([dataset.examples[7].example_id.clone()]),
@@ -369,6 +300,10 @@ fn content_only_assignment_forces_exact_and_near_duplicate_examples_into_one_spl
     };
     assert_eq!(split_of(&first_id), split_of(&second_id));
     assert_eq!(split_of(&near_a), split_of(&near_b));
+    assert_eq!(
+        split_of(&dataset.examples[2].example_id),
+        split_of(&dataset.examples[4].example_id)
+    );
     let detection = detect_near_duplicates(&documents).unwrap();
     assert!(
         detection
@@ -382,6 +317,21 @@ fn content_only_assignment_forces_exact_and_near_duplicate_examples_into_one_spl
         plan.result.metadata_for(&second_id).unwrap().component_id,
         plan_value.component_id
     );
+    assert_eq!(
+        plan.result
+            .metadata_for(&dataset.examples[2].example_id)
+            .unwrap()
+            .leakage_units,
+        vec![unit]
+    );
+    assert!(
+        plan.result
+            .metadata_for(&near_a)
+            .unwrap()
+            .leakage_units
+            .is_empty()
+    );
+    assert_eq!(plan.held_out_unit_kind, Some(HeldOutUnitKind::Offering));
     assert_eq!(split_of(&dataset.examples[7].example_id), Split::Test);
 }
 
@@ -481,12 +431,8 @@ fn content_aware_splitter_preserves_multifile_overlap_and_empty_content() {
     let mut documents: BTreeMap<String, Vec<Vec<u8>>> = dataset
         .examples
         .iter()
-        .map(|ex| {
-            (
-                ex.example_id.clone(),
-                vec![format!("distinct document body for {}", ex.example_id).into_bytes()],
-            )
-        })
+        .enumerate()
+        .map(|(index, ex)| (ex.example_id.clone(), vec![distinct_body(index)]))
         .collect();
     let shared_bytes = b"shared exact content across two examples".to_vec();
     let shared_a = dataset.examples[0].example_id.clone();
@@ -528,5 +474,21 @@ fn content_aware_splitter_preserves_multifile_overlap_and_empty_content() {
     assert_eq!(
         plan.result.metadata_for(&empty_a).unwrap().component_id,
         plan.result.metadata_for(&empty_b).unwrap().component_id
+    );
+    // Content-derived near-duplicate clusters group rows without being
+    // persisted as supplemental leakage units.
+    assert!(
+        plan.result
+            .metadata_for(&shared_a)
+            .unwrap()
+            .leakage_units
+            .is_empty()
+    );
+    assert!(
+        plan.result
+            .metadata_for(&empty_a)
+            .unwrap()
+            .leakage_units
+            .is_empty()
     );
 }

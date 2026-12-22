@@ -13,23 +13,35 @@ use std::path::Path;
 use crate::json::{JsonValue, parse_json_bytes};
 use crate::resolver::is_safe_package_path;
 use crate::sha256::sha256_hex;
+use crate::splitter::{
+    LeakageGraphExample, allocate_grouped_split, build_leakage_graph, validate_held_out_input,
+    visible_subset_calibration_partition,
+};
 use crate::validation::{
-    component_id_for_members, is_iso_date, is_present, is_sha256_hex, require_present,
-    validate_scope, validate_span,
+    component_id_for_members, is_present, is_sha256_hex, require_present, validate_scope,
+    validate_span,
 };
 use crate::{
     CalibrationPart, ContentManifest, DatasetError, DatasetScope, DatasetSplitExchange,
-    ExampleStratum, GenerationProvenance, HardNegativeClass, Label, Side, Split, SplitProof,
-    SupportingSpan,
+    ExampleStratum, HardNegativeClass, Label, LeakageUnit, PackageKind, Side, Split, SplitPolicy,
+    SplitProof, SupportingSpan,
 };
 
 /// Root-owned hard per-run limits (REQ-062).
 pub const MAX_SUBMISSIONS: usize = 500;
 pub const MAX_DECODED_BYTES_PER_FILE: u64 = 1_048_576;
 pub const MAX_TOTAL_DECODED_BYTES: u64 = 33_554_432;
-/// Shared pilot-package schema version used by the model-side standalone
-/// resolver (`model/src/homework_model/pilot_package.py`).
-pub const PACKAGE_SCHEMA_VERSION: &str = "1";
+/// Full package manifest schema version (`package_kind: "full"`).
+pub const PACKAGE_SCHEMA_VERSION: &str = "3";
+/// Derived development-subset manifest schema version (`package_kind: "development_subset"`).
+pub const DEVELOPMENT_SUBSET_SCHEMA_VERSION: &str = "2";
+
+fn schema_version_for_kind(kind: PackageKind) -> &'static str {
+    match kind {
+        PackageKind::Full => PACKAGE_SCHEMA_VERSION,
+        PackageKind::DevelopmentSubset => DEVELOPMENT_SUBSET_SCHEMA_VERSION,
+    }
+}
 
 fn require_lower_sha256(value: &str, reason: &'static str) -> Result<(), DatasetError> {
     if is_sha256_hex(value)
@@ -156,24 +168,36 @@ pub struct PackageManifest {
     pub package_id: String,
     pub package_version: String,
     pub schema_version: String,
-    pub package_kind: crate::PackageKind,
+    pub package_kind: PackageKind,
     pub ontology_version: String,
     pub scope: DatasetScope,
     pub submissions: Vec<PackageSubmission>,
 }
 
 impl PackageManifest {
-    /// Validate schema fields, authorization coverage, unique ids, canonical
-    /// paths, UTF-8 declarations, lowercase digests, and hard limits.
+    /// Validate schema fields, scope coverage, unique ids, canonical paths,
+    /// UTF-8 declarations, lowercase digests, and hard limits.
     pub fn validate(&self) -> Result<PackageSummary, DatasetError> {
         require_present(&self.package_id, "missing_package_id")?;
         require_present(&self.package_version, "missing_package_version")?;
         require_present(&self.schema_version, "missing_schema_version")?;
-        if self.schema_version != PACKAGE_SCHEMA_VERSION {
+        if self.schema_version != schema_version_for_kind(self.package_kind) {
             return Err(DatasetError::InvalidInput("invalid_package_schema_version"));
         }
         require_present(&self.ontology_version, "missing_ontology_version")?;
         validate_scope(&self.scope)?;
+        let mut previous_cohort: Option<&str> = None;
+        for cohort_id in &self.scope.cohort_ids {
+            if let Some(previous) = previous_cohort {
+                if cohort_id.as_str() == previous {
+                    return Err(DatasetError::InvalidInput("duplicate_scope_cohort_id"));
+                }
+                if cohort_id.as_str() < previous {
+                    return Err(DatasetError::InvalidInput("scope_cohort_ids_not_sorted"));
+                }
+            }
+            previous_cohort = Some(cohort_id.as_str());
+        }
 
         if self.submissions.is_empty() {
             return Err(DatasetError::InvalidInput("empty_submissions"));
@@ -275,6 +299,27 @@ impl PackageManifest {
         }
         Ok(summary)
     }
+}
+
+/// Lookup of manifest submission ids to their non-blank author keys.
+///
+/// Shared by package replay and splitter producers so automatic
+/// `Author(author_key)` units are derived identically without persisting
+/// derived units on wire.
+pub(crate) fn manifest_author_key_lookup<'a>(
+    manifest: &'a PackageManifest,
+) -> BTreeMap<&'a str, &'a str> {
+    manifest
+        .submissions
+        .iter()
+        .filter_map(|submission| {
+            let author_key = submission.author_key.as_deref()?;
+            if !is_present(author_key) {
+                return None;
+            }
+            Some((submission.submission_id.as_str(), author_key))
+        })
+        .collect()
 }
 
 /// Typed digest manifest: lowercase SHA-256 values for required package
@@ -493,20 +538,14 @@ impl PackageManifest {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"package_kind\":{},\"ontology_version\":{},\"scope\":{{\"scope_id\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{}}},\"submissions\":[{}]}}",
+            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"package_kind\":{},\"ontology_version\":{},\"scope\":{{\"assignment_id\":{},\"cohort_ids\":[{}]}},\"submissions\":[{}]}}",
             json_quote(&self.schema_version),
             json_quote(&self.package_id),
             json_quote(&self.package_version),
             json_quote(self.package_kind.as_str()),
             json_quote(&self.ontology_version),
-            json_quote(&scope.scope_id),
             json_quote(&scope.assignment_id),
             cohort_ids,
-            if scope.cross_cohort_authorized {
-                "true"
-            } else {
-                "false"
-            },
             submissions
         )
     }
@@ -582,9 +621,9 @@ pub struct PackageCompanionRecord {
     pub synthetic: bool,
     pub adjudication_id: String,
     pub component_id: String,
+    pub leakage_units: Vec<LeakageUnit>,
     pub stratum: ExampleStratum,
     pub calibration_part: Option<CalibrationPart>,
-    pub generation_provenance: Option<GenerationProvenance>,
 }
 
 /// One `annotations.json` record, keyed by `adjudication_id`.
@@ -596,8 +635,6 @@ pub struct PackageAnnotationRecord {
     pub group_id: Option<String>,
     pub label: Label,
     pub hard_negative_class: Option<HardNegativeClass>,
-    pub adjudicator: String,
-    pub adjudicated_on: String,
     pub definition_version: String,
     pub rationale: String,
     pub supporting_spans: Vec<SupportingSpan>,
@@ -612,8 +649,6 @@ pub struct ConflictResolutionRecord {
     pub prior_adjudication_ids: Vec<String>,
     pub resolved_adjudication_id: String,
     pub resolved_label: Label,
-    pub resolving_adjudicator: String,
-    pub resolved_on: String,
     pub definition_version: String,
     pub rationale: String,
 }
@@ -635,15 +670,19 @@ impl ConflictResolutionRecord {
                 ));
             }
         }
+        if self
+            .prior_adjudication_ids
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(DatasetError::InvalidInput(
+                "prior_adjudication_ids_not_sorted",
+            ));
+        }
         require_present(
             &self.resolved_adjudication_id,
             "missing_resolved_adjudication_id",
         )?;
-        require_present(&self.resolving_adjudicator, "missing_adjudicator")?;
-        require_present(&self.resolved_on, "missing_adjudicated_on")?;
-        if !is_iso_date(&self.resolved_on) {
-            return Err(DatasetError::InvalidInput("invalid_adjudicated_on"));
-        }
         require_present(&self.definition_version, "missing_definition_version")?;
         require_present(&self.rationale, "missing_rationale")?;
         Ok(())
@@ -695,10 +734,8 @@ fn validate_annotation_record(
             "hard_negative_on_positive_or_uncertain",
         ));
     }
-    require_present(&annotation.adjudicator, "missing_adjudicator")?;
-    require_present(&annotation.adjudicated_on, "missing_adjudicated_on")?;
-    if !is_iso_date(&annotation.adjudicated_on) {
-        return Err(DatasetError::InvalidInput("invalid_adjudicated_on"));
+    if let Some(group_id) = &annotation.group_id {
+        require_present(group_id, "empty_group_id")?;
     }
     require_present(&annotation.definition_version, "missing_definition_version")?;
     if annotation.definition_version != ontology_version {
@@ -746,8 +783,11 @@ pub fn validate_annotations_and_companion(
     )
 }
 
-/// Same as `validate_annotations_and_companion`, but permits conflicts on an
-/// unordered pair or group only when a matching conflict resolution is present.
+/// Same as `validate_annotations_and_companion`; conflict resolution records
+/// only cover superseded historical annotation records, so live rows and live
+/// referenced annotations must still carry a single resolved label per pair or
+/// group. `resolutions` is accepted for API compatibility and validated by
+/// `validate_conflict_resolutions`.
 pub fn validate_annotations_and_companion_with_resolutions(
     manifest: &PackageManifest,
     exchange: &DatasetSplitExchange,
@@ -755,6 +795,7 @@ pub fn validate_annotations_and_companion_with_resolutions(
     annotations: &BTreeMap<String, PackageAnnotationRecord>,
     resolutions: &[ConflictResolutionRecord],
 ) -> Result<(), DatasetError> {
+    let _ = resolutions;
     manifest.validate()?;
     if exchange.examples.is_empty() {
         return Err(DatasetError::InvalidInput("empty_exchange"));
@@ -766,19 +807,9 @@ pub fn validate_annotations_and_companion_with_resolutions(
     {
         return Err(DatasetError::InvalidInput("exchange_not_sorted"));
     }
-    let mut files_by_submission: BTreeMap<&str, BTreeMap<&str, &PackageFileReference>> =
-        BTreeMap::new();
-    let mut submission_cohorts: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut submissions_by_id: BTreeMap<&str, &PackageSubmission> = BTreeMap::new();
     for submission in &manifest.submissions {
-        let mut files = BTreeMap::new();
-        for file in &submission.files {
-            files.insert(file.file_id.as_str(), file);
-        }
-        files_by_submission.insert(submission.submission_id.as_str(), files);
-        submission_cohorts.insert(
-            submission.submission_id.as_str(),
-            submission.cohort_id.as_str(),
-        );
+        submissions_by_id.insert(submission.submission_id.as_str(), submission);
     }
     let exchange_ids: BTreeSet<&str> = exchange
         .examples
@@ -800,10 +831,6 @@ pub fn validate_annotations_and_companion_with_resolutions(
     let mut calibration_component_parts: BTreeMap<&str, CalibrationPart> = BTreeMap::new();
     let mut pair_label_conflicts: BTreeMap<(String, String), Label> = BTreeMap::new();
     let mut group_label_conflicts: BTreeMap<&str, Label> = BTreeMap::new();
-    let resolved_conflict_keys: BTreeSet<&str> = resolutions
-        .iter()
-        .map(|resolution| resolution.conflict_key.as_str())
-        .collect();
     for row in &exchange.examples {
         let record = companion
             .get(&row.example_id)
@@ -812,10 +839,7 @@ pub fn validate_annotations_and_companion_with_resolutions(
             pair_label_conflicts.insert(canonical_annotation_pair_for_row(row), row.label)
             && existing != row.label
         {
-            let key = conflict_pair_key(&row.left_id, &row.right_id);
-            if !resolved_conflict_keys.contains(key.as_str()) {
-                return Err(DatasetError::InvalidInput("conflicting_pair_labels"));
-            }
+            return Err(DatasetError::InvalidInput("conflicting_pair_labels"));
         }
         require_present(&row.example_id, "missing_example_id")?;
         require_present(&row.left_id, "missing_left_id")?;
@@ -824,14 +848,10 @@ pub fn validate_annotations_and_companion_with_resolutions(
         if row.left_id == row.right_id {
             return Err(DatasetError::InvalidInput("self_pair"));
         }
-        let left_cohort = submission_cohorts
-            .get(row.left_id.as_str())
-            .ok_or(DatasetError::InvalidInput("unknown_exchange_submission"))?;
-        let right_cohort = submission_cohorts
-            .get(row.right_id.as_str())
-            .ok_or(DatasetError::InvalidInput("unknown_exchange_submission"))?;
-        if left_cohort != right_cohort && !manifest.scope.cross_cohort_authorized {
-            return Err(DatasetError::Unauthorized);
+        if !submissions_by_id.contains_key(row.left_id.as_str())
+            || !submissions_by_id.contains_key(row.right_id.as_str())
+        {
+            return Err(DatasetError::InvalidInput("unknown_exchange_submission"));
         }
         if manifest.package_kind == crate::PackageKind::DevelopmentSubset
             && row.split == crate::Split::Test
@@ -845,6 +865,7 @@ pub fn validate_annotations_and_companion_with_resolutions(
         if !crate::bundle::is_component_id(&record.component_id) {
             return Err(DatasetError::InvalidInput("invalid_component_id"));
         }
+        crate::bundle::validate_supplemental_leakage_units(&record.leakage_units)?;
         component_members
             .entry(record.component_id.as_str())
             .or_default()
@@ -871,17 +892,6 @@ pub fn validate_annotations_and_companion_with_resolutions(
         if record.synthetic && row.split != crate::Split::Train {
             return Err(DatasetError::SplitLeakage);
         }
-        if record.synthetic {
-            record
-                .generation_provenance
-                .as_ref()
-                .ok_or(DatasetError::InvalidInput("missing_generation_provenance"))?
-                .validate()?;
-        } else if record.generation_provenance.is_some() {
-            return Err(DatasetError::InvalidInput(
-                "generation_provenance_on_non_synthetic",
-            ));
-        }
         let annotation = annotations
             .get(&record.adjudication_id)
             .ok_or(DatasetError::InvalidInput("missing_annotation_record"))?;
@@ -902,10 +912,7 @@ pub fn validate_annotations_and_companion_with_resolutions(
             && let Some(existing) = group_label_conflicts.insert(group_id, annotation.label)
             && existing != annotation.label
         {
-            let key = conflict_group_key(group_id);
-            if !resolved_conflict_keys.contains(key.as_str()) {
-                return Err(DatasetError::InvalidInput("conflicting_group_labels"));
-            }
+            return Err(DatasetError::InvalidInput("conflicting_group_labels"));
         }
         if annotation.hard_negative_class != record.hard_negative_class {
             return Err(DatasetError::InvalidInput(
@@ -928,11 +935,13 @@ pub fn validate_annotations_and_companion_with_resolutions(
                 Side::Left => annotation.left_id.as_str(),
                 Side::Right => annotation.right_id.as_str(),
             };
-            let submission_files = files_by_submission
+            let submission = submissions_by_id
                 .get(submission_id)
                 .ok_or(DatasetError::InvalidInput("unknown_annotation_submission"))?;
-            let file = submission_files
-                .get(span.file_id.as_str())
+            let file = submission
+                .files
+                .iter()
+                .find(|file| file.file_id == span.file_id)
                 .ok_or(DatasetError::InvalidInput("unknown_annotation_file"))?;
             if file.content_sha256 != span.content_sha256 {
                 return Err(DatasetError::InvalidInput("gold_span_hash_mismatch"));
@@ -1036,9 +1045,7 @@ pub fn validate_conflict_resolutions(
         if annotation.label != resolution.resolved_label {
             return Err(DatasetError::InvalidInput("resolution_label_mismatch"));
         }
-        if annotation.adjudicator != resolution.resolving_adjudicator
-            || annotation.adjudicated_on != resolution.resolved_on
-            || annotation.definition_version != resolution.definition_version
+        if annotation.definition_version != resolution.definition_version
             || annotation.rationale != resolution.rationale
         {
             return Err(DatasetError::InvalidInput("resolution_provenance_mismatch"));
@@ -1104,7 +1111,7 @@ pub fn annotations_to_json_string(
             None => "null".to_owned(),
         };
         annotation_parts.push(format!(
-            "{}:{{\"adjudication_id\":{},\"left_id\":{},\"right_id\":{},\"group_id\":{},\"label\":{},\"hard_negative_class\":{},\"adjudicator\":{},\"adjudicated_on\":{},\"definition_version\":{},\"rationale\":{},\"supporting_spans\":[{}]}}",
+            "{}:{{\"adjudication_id\":{},\"left_id\":{},\"right_id\":{},\"group_id\":{},\"label\":{},\"hard_negative_class\":{},\"definition_version\":{},\"rationale\":{},\"supporting_spans\":[{}]}}",
             json_quote(id),
             json_quote(&record.adjudication_id),
             json_quote(&record.left_id),
@@ -1112,8 +1119,6 @@ pub fn annotations_to_json_string(
             group_id,
             json_quote(record.label.as_str()),
             hard_negative,
-            json_quote(&record.adjudicator),
-            json_quote(&record.adjudicated_on),
             json_quote(&record.definition_version),
             json_quote(&record.rationale),
             spans
@@ -1132,13 +1137,11 @@ pub fn annotations_to_json_string(
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
-                "{{\"conflict_key\":{},\"prior_adjudication_ids\":[{}],\"resolved_adjudication_id\":{},\"resolved_label\":{},\"resolving_adjudicator\":{},\"resolved_on\":{},\"definition_version\":{},\"rationale\":{}}}",
+                "{{\"conflict_key\":{},\"prior_adjudication_ids\":[{}],\"resolved_adjudication_id\":{},\"resolved_label\":{},\"definition_version\":{},\"rationale\":{}}}",
                 json_quote(&resolution.conflict_key),
                 prior,
                 json_quote(&resolution.resolved_adjudication_id),
                 json_quote(resolution.resolved_label.as_str()),
-                json_quote(&resolution.resolving_adjudicator),
-                json_quote(&resolution.resolved_on),
                 json_quote(&resolution.definition_version),
                 json_quote(&resolution.rationale)
             )
@@ -1158,6 +1161,31 @@ fn optional_string_json(value: &Option<String>) -> String {
         .as_deref()
         .map(json_quote)
         .unwrap_or_else(|| "null".to_owned())
+}
+
+fn leakage_unit_kind_name(kind: crate::LeakageUnitKind) -> &'static str {
+    match kind {
+        crate::LeakageUnitKind::Author => "Author",
+        crate::LeakageUnitKind::CopyingCluster => "CopyingCluster",
+        crate::LeakageUnitKind::NearDuplicateCluster => "NearDuplicateCluster",
+        crate::LeakageUnitKind::SharedSourceTemplate => "SharedSourceTemplate",
+    }
+}
+
+fn leakage_units_json(units: &[LeakageUnit]) -> String {
+    let mut sorted: Vec<&LeakageUnit> = units.iter().collect();
+    sorted.sort();
+    sorted
+        .into_iter()
+        .map(|unit| {
+            format!(
+                "{{\"kind\":{},\"id\":{}}}",
+                json_quote(leakage_unit_kind_name(unit.kind)),
+                json_quote(&unit.id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Canonical `companion_metadata.json`: top-level map keyed by example_id.
@@ -1186,30 +1214,16 @@ pub fn companion_metadata_to_json_string(
                 optional_string_json(&stratum.group_size_regime),
                 optional_string_json(&stratum.assignment_family)
             );
-            let provenance = match &record.generation_provenance {
-                Some(provenance) => format!(
-                    "{{\"generator_name\":{},\"generator_source\":{},\"generator_source_sha256\":{},\"command\":{},\"deterministic\":{},\"seed\":{},\"generated_on\":{},\"method\":{}}}",
-                    json_quote(&provenance.generator_name),
-                    json_quote(&provenance.generator_source),
-                    json_quote(&provenance.generator_source_sha256),
-                    json_quote(&provenance.command),
-                    if provenance.deterministic { "true" } else { "false" },
-                    optional_string_json(&provenance.seed),
-                    json_quote(&provenance.generated_on),
-                    json_quote(&provenance.method)
-                ),
-                None => "null".to_owned(),
-            };
             format!(
-                "{}:{{\"hard_negative_class\":{},\"synthetic\":{},\"adjudication_id\":{},\"component_id\":{},\"stratum\":{},\"calibration_part\":{},\"generation_provenance\":{}}}",
+                "{}:{{\"hard_negative_class\":{},\"synthetic\":{},\"adjudication_id\":{},\"component_id\":{},\"leakage_units\":[{}],\"stratum\":{},\"calibration_part\":{}}}",
                 json_quote(example_id),
                 hard_negative,
                 if record.synthetic { "true" } else { "false" },
                 json_quote(&record.adjudication_id),
                 json_quote(&record.component_id),
+                leakage_units_json(&record.leakage_units),
                 stratum,
-                calibration,
-                provenance
+                calibration
             )
         })
         .collect::<Vec<_>>()
@@ -1228,6 +1242,9 @@ pub(crate) const RESERVED_ROOT_ARTIFACTS: [&str; 7] = [
 ];
 
 /// Validate content references against the manifest and exchange rows.
+///
+/// Coverage is complete per side: every file declared for each side's
+/// referenced submission has exactly one entry for that example and side.
 pub fn validate_content_manifest(
     manifest: &PackageManifest,
     exchange: &DatasetSplitExchange,
@@ -1248,7 +1265,8 @@ pub fn validate_content_manifest(
         .map(|submission| (submission.submission_id.as_str(), submission))
         .collect();
     let mut seen: BTreeSet<(&str, Side, &str)> = BTreeSet::new();
-    let mut covered: BTreeSet<(&str, Side)> = BTreeSet::new();
+    let mut covered: BTreeSet<(&str, Side, &str)> = BTreeSet::new();
+    let mut side_present: BTreeSet<(&str, Side)> = BTreeSet::new();
     let mut referenced_files: BTreeSet<&str> = BTreeSet::new();
     for entry in &content_manifest.entries {
         let row = rows
@@ -1279,13 +1297,36 @@ pub fn validate_content_manifest(
         )) {
             return Err(DatasetError::InvalidInput("duplicate_content_reference"));
         }
-        covered.insert((entry.example_id.as_str(), entry.side));
+        side_present.insert((entry.example_id.as_str(), entry.side));
+        covered.insert((
+            entry.example_id.as_str(),
+            entry.side,
+            entry.file_id.as_str(),
+        ));
         referenced_files.insert(file.file_id.as_str());
     }
     for row in &exchange.examples {
         for side in [Side::Left, Side::Right] {
-            if !covered.contains(&(row.example_id.as_str(), side)) {
+            let submission_id = match side {
+                Side::Left => row.left_id.as_str(),
+                Side::Right => row.right_id.as_str(),
+            };
+            let submission = submissions
+                .get(submission_id)
+                .ok_or(DatasetError::InvalidInput("unknown_content_submission"))?;
+            if !side_present.contains(&(row.example_id.as_str(), side)) {
                 return Err(DatasetError::InvalidInput("missing_side_content_reference"));
+            }
+            for file in &submission.files {
+                if !covered.contains(&(
+                    row.example_id.as_str(),
+                    side,
+                    file.file_id.as_str(),
+                )) {
+                    return Err(DatasetError::InvalidInput(
+                        "missing_file_content_reference",
+                    ));
+                }
             }
         }
     }
@@ -1299,31 +1340,53 @@ pub fn validate_content_manifest(
     Ok(())
 }
 
-/// Independently recompute content-only near-duplicate edges from original
-/// UTF-8 bytes and require every detected edge's endpoints to share one
-/// leakage component. Near-duplicate units are not self-asserted: an edge
-/// between different components (and therefore potentially different splits)
-/// fails with `SplitLeakage`.
-pub fn validate_package_near_duplicates(
+fn example_documents(
     manifest: &PackageManifest,
-    content_manifest: &ContentManifest,
-    companion: &BTreeMap<String, PackageCompanionRecord>,
     exchange: &DatasetSplitExchange,
+    content_manifest: &ContentManifest,
     original_files: &BTreeMap<String, Vec<u8>>,
-) -> Result<(), DatasetError> {
-    let mut paths_by_file_id: BTreeMap<&str, &str> = BTreeMap::new();
-    for submission in &manifest.submissions {
-        for file in &submission.files {
-            paths_by_file_id.insert(file.file_id.as_str(), file.path.as_str());
+) -> Result<BTreeMap<String, Vec<Vec<u8>>>, DatasetError> {
+    let paths_by_file_id: BTreeMap<&str, &str> = manifest
+        .submissions
+        .iter()
+        .flat_map(|submission| {
+            submission
+                .files
+                .iter()
+                .map(|file| (file.file_id.as_str(), file.path.as_str()))
+        })
+        .collect();
+    let row_ids: BTreeSet<&str> = exchange
+        .examples
+        .iter()
+        .map(|row| row.example_id.as_str())
+        .collect();
+    let mut entries_by_example: BTreeMap<&str, Vec<&crate::ContentManifestEntry>> =
+        BTreeMap::new();
+    for entry in &content_manifest.entries {
+        if !row_ids.contains(entry.example_id.as_str()) {
+            return Err(DatasetError::InvalidInput("orphan_content_reference"));
         }
+        if !paths_by_file_id.contains_key(entry.file_id.as_str()) {
+            return Err(DatasetError::InvalidInput("unknown_content_file"));
+        }
+        entries_by_example
+            .entry(entry.example_id.as_str())
+            .or_default()
+            .push(entry);
     }
-    let mut documents: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut documents = BTreeMap::new();
     for row in &exchange.examples {
-        let mut files = Vec::new();
-        for entry in &content_manifest.entries {
-            if entry.example_id != row.example_id {
-                continue;
-            }
+        let Some(entries) = entries_by_example.get(row.example_id.as_str()) else {
+            return Err(DatasetError::InvalidInput("missing_example_files"));
+        };
+        let mut sorted_entries: Vec<&crate::ContentManifestEntry> =
+            entries.iter().copied().collect();
+        sorted_entries.sort_by(|left, right| {
+            (left.side, left.file_id.as_str()).cmp(&(right.side, right.file_id.as_str()))
+        });
+        let mut files = Vec::with_capacity(sorted_entries.len());
+        for entry in sorted_entries {
             let path = paths_by_file_id
                 .get(entry.file_id.as_str())
                 .ok_or(DatasetError::InvalidInput("unknown_content_file"))?;
@@ -1337,26 +1400,220 @@ pub fn validate_package_near_duplicates(
         }
         documents.insert(row.example_id.clone(), files);
     }
-    let detection = crate::detect_near_duplicates(&documents)?;
-    for edge in &detection.edges {
-        let left = companion
-            .get(&edge.left_example_id)
+    Ok(documents)
+}
+
+fn validate_proof_artifact_hashes(
+    manifest: &PackageManifest,
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+    companion: &BTreeMap<String, PackageCompanionRecord>,
+    content_manifest: &ContentManifest,
+    exchange: &DatasetSplitExchange,
+    split_proof: &SplitProof,
+    conflict_resolutions: &[ConflictResolutionRecord],
+) -> Result<(), DatasetError> {
+    if split_proof.exchange_sha256
+        != sha256_hex(exchange.to_json_string().as_bytes())
+    {
+        return Err(DatasetError::InvalidInput("exchange_sha256_mismatch"));
+    }
+    let companion_json = companion_metadata_to_json_string(companion);
+    if split_proof.metadata_sha256 != sha256_hex(companion_json.as_bytes()) {
+        return Err(DatasetError::InvalidInput("metadata_sha256_mismatch"));
+    }
+    let annotations_json = annotations_to_json_string(
+        &manifest.ontology_version,
+        annotations,
+        conflict_resolutions,
+    );
+    if split_proof.adjudication_sha256 != sha256_hex(annotations_json.as_bytes()) {
+        return Err(DatasetError::InvalidInput("adjudication_sha256_mismatch"));
+    }
+    let content_json = content_manifest.to_json_string();
+    if split_proof.content_manifest_sha256 != sha256_hex(content_json.as_bytes()) {
+        return Err(DatasetError::InvalidInput(
+            "content_manifest_sha256_mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_package_grouping(
+    manifest: &PackageManifest,
+    annotations: &BTreeMap<String, PackageAnnotationRecord>,
+    companion: &BTreeMap<String, PackageCompanionRecord>,
+    content_manifest: &ContentManifest,
+    exchange: &DatasetSplitExchange,
+    split_proof: &SplitProof,
+    original_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), DatasetError> {
+    let author_keys = manifest_author_key_lookup(manifest);
+    let mut graph_examples = Vec::with_capacity(exchange.examples.len());
+    for row in &exchange.examples {
+        let record = companion
+            .get(&row.example_id)
             .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        let right = companion
-            .get(&edge.right_example_id)
-            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        if left.component_id != right.component_id {
-            return Err(DatasetError::SplitLeakage);
+        let annotation = annotations
+            .get(&record.adjudication_id)
+            .ok_or(DatasetError::InvalidInput("missing_annotation_record"))?;
+        graph_examples.push(LeakageGraphExample {
+            example_id: row.example_id.as_str(),
+            left_id: row.left_id.as_str(),
+            right_id: row.right_id.as_str(),
+            source_group_id: row.source_group_id.as_str(),
+            annotation_group_id: annotation
+                .group_id
+                .as_deref()
+                .filter(|group_id| is_present(group_id)),
+            leakage_units: &record.leakage_units,
+            left_author_key: author_keys.get(row.left_id.as_str()).copied(),
+            right_author_key: author_keys.get(row.right_id.as_str()).copied(),
+            synthetic: record.synthetic,
+        });
+    }
+
+    let mut content_hashes: BTreeMap<String, Vec<String>> = exchange
+        .examples
+        .iter()
+        .map(|row| (row.example_id.clone(), Vec::new()))
+        .collect();
+    for entry in &content_manifest.entries {
+        if let Some(hashes) = content_hashes.get_mut(&entry.example_id) {
+            hashes.push(entry.content_sha256.clone());
+        }
+    }
+    for hashes in content_hashes.values_mut() {
+        hashes.sort();
+        hashes.dedup();
+    }
+    let documents = example_documents(manifest, exchange, content_manifest, original_files)?;
+    let graph = build_leakage_graph(&graph_examples, &content_hashes, Some(&documents))?;
+
+    let rows_by_id: BTreeMap<&str, &crate::SplitExample> = exchange
+        .examples
+        .iter()
+        .map(|row| (row.example_id.as_str(), row))
+        .collect();
+    let mut covered_examples: BTreeSet<&str> = BTreeSet::new();
+    for component in &graph.components {
+        let mut component_split: Option<Split> = None;
+        for id in &component.example_ids {
+            let row = rows_by_id
+                .get(id.as_str())
+                .ok_or(DatasetError::InvalidInput("split_assignment_mismatch"))?;
+            covered_examples.insert(id.as_str());
+            let record = companion
+                .get(id)
+                .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+            if record.component_id != component.component_id {
+                return Err(DatasetError::InvalidInput("component_id_mismatch"));
+            }
+            match component_split {
+                Some(existing) if existing != row.split => return Err(DatasetError::SplitLeakage),
+                Some(_) => {}
+                None => component_split = Some(row.split),
+            }
+        }
+    }
+    if covered_examples.len() != exchange.examples.len() {
+        return Err(DatasetError::InvalidInput("split_assignment_mismatch"));
+    }
+
+    let policy = SplitPolicy {
+        policy_version: split_proof.policy_version.clone(),
+        seed: split_proof.seed.clone(),
+    };
+    match split_proof.package_kind {
+        PackageKind::Full => {
+            let known_ids: BTreeSet<&str> = exchange
+                .examples
+                .iter()
+                .map(|row| row.example_id.as_str())
+                .collect();
+            let held_out_example_ids = validate_held_out_input(
+                split_proof.held_out_unit_kind,
+                split_proof.held_out_example_ids.as_deref(),
+                &known_ids,
+            )?;
+            let allocation = allocate_grouped_split(&graph, &policy, &held_out_example_ids)?;
+            if allocation.ordered_example_ids.len() != exchange.examples.len()
+                || allocation
+                    .ordered_example_ids
+                    .iter()
+                    .zip(exchange.examples.iter())
+                    .any(|(expected, row)| *expected != row.example_id)
+            {
+                return Err(DatasetError::InvalidInput("split_replay_mismatch"));
+            }
+            for row in &exchange.examples {
+                let expected_split = allocation
+                    .split_by_example
+                    .get(&row.example_id)
+                    .ok_or(DatasetError::InvalidInput("split_replay_mismatch"))?;
+                if *expected_split != row.split {
+                    return Err(DatasetError::InvalidInput("split_replay_mismatch"));
+                }
+                let record = companion
+                    .get(&row.example_id)
+                    .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+                if row.split == Split::Calibration {
+                    let expected_part =
+                        allocation.calibration_partition.get(&row.example_id).copied();
+                    if expected_part.is_none() || expected_part != record.calibration_part {
+                        return Err(DatasetError::InvalidInput(
+                            "calibration_partition_mismatch",
+                        ));
+                    }
+                } else if record.calibration_part.is_some() {
+                    return Err(DatasetError::InvalidInput("calibration_part_mismatch"));
+                }
+            }
+        }
+        PackageKind::DevelopmentSubset => {
+            if exchange
+                .examples
+                .iter()
+                .any(|row| row.split == Split::Test)
+            {
+                return Err(DatasetError::InvalidInput(
+                    "test_rows_in_development_subset",
+                ));
+            }
+            let split_by_example: BTreeMap<String, Split> = exchange
+                .examples
+                .iter()
+                .map(|row| (row.example_id.clone(), row.split))
+                .collect();
+            let expected_parts =
+                visible_subset_calibration_partition(&graph, &policy, &split_by_example)?;
+            for row in &exchange.examples {
+                let record = companion
+                    .get(&row.example_id)
+                    .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+                if row.split == Split::Calibration {
+                    let expected_part = expected_parts.get(&row.example_id).copied();
+                    if expected_part.is_none() || expected_part != record.calibration_part {
+                        return Err(DatasetError::InvalidInput(
+                            "calibration_partition_mismatch",
+                        ));
+                    }
+                } else if record.calibration_part.is_some() {
+                    return Err(DatasetError::InvalidInput("calibration_part_mismatch"));
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Run all artifact cross-validation over typed package records, including a
-/// full re-check of the split proof against the exchange, companion metadata,
-/// and content manifest. Callers use this gate before handing off or accepting
-/// a package regardless of whether the package was built in memory or decoded
-/// from raw bytes.
+/// Run all artifact cross-validation over typed package records, including full
+/// `grouped-split/1` replay (or visible-only development-subset checks), lean
+/// component reconstruction from payload/content/near-duplicates, complete
+/// per-side content coverage, and proof artifact hashes.
+///
+/// `original_files` contains only the package's original content files (the
+/// seven root artifacts excluded).
 #[allow(clippy::too_many_arguments)]
 pub fn validate_package_records(
     manifest: &PackageManifest,
@@ -1366,6 +1623,7 @@ pub fn validate_package_records(
     exchange: &DatasetSplitExchange,
     split_proof: &SplitProof,
     conflict_resolutions: &[ConflictResolutionRecord],
+    original_files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(), DatasetError> {
     validate_annotations_and_companion_with_resolutions(
         manifest,
@@ -1376,473 +1634,41 @@ pub fn validate_package_records(
     )?;
     validate_conflict_resolutions(conflict_resolutions, annotations)?;
     validate_content_manifest(manifest, exchange, content_manifest)?;
+    let summary = manifest.validate_contents(original_files)?;
+    if !summary.oversized_file_ids.is_empty() {
+        return Err(DatasetError::InvalidInput("per_file_size_limit_exceeded"));
+    }
     split_proof.validate()?;
     if split_proof.package_kind != manifest.package_kind {
         return Err(DatasetError::InvalidInput("package_kind_mismatch"));
     }
-    validate_split_proof_against_package(companion, content_manifest, exchange, split_proof)?;
+    if split_proof.ontology_version != manifest.ontology_version {
+        return Err(DatasetError::InvalidInput(
+            "split_proof_ontology_version_mismatch",
+        ));
+    }
+    if split_proof.immutable_version != format!("split-proof/{}", manifest.package_version) {
+        return Err(DatasetError::InvalidInput("immutable_version_mismatch"));
+    }
+    validate_package_grouping(
+        manifest,
+        annotations,
+        companion,
+        content_manifest,
+        exchange,
+        split_proof,
+        original_files,
+    )?;
+    validate_proof_artifact_hashes(
+        manifest,
+        annotations,
+        companion,
+        content_manifest,
+        exchange,
+        split_proof,
+        conflict_resolutions,
+    )?;
     Ok(())
-}
-
-fn validate_split_proof_against_package(
-    companion: &BTreeMap<String, PackageCompanionRecord>,
-    content_manifest: &ContentManifest,
-    exchange: &DatasetSplitExchange,
-    proof: &SplitProof,
-) -> Result<(), DatasetError> {
-    let is_subset = proof.package_kind == crate::PackageKind::DevelopmentSubset;
-    let included_splits: &[Split] = if is_subset {
-        &[Split::Train, Split::Calibration]
-    } else {
-        &[Split::Train, Split::Calibration, Split::Test]
-    };
-    let mut row_counts: BTreeMap<Split, u64> =
-        included_splits.iter().map(|split| (*split, 0)).collect();
-    for row in &exchange.examples {
-        if !included_splits.contains(&row.split) {
-            return Err(DatasetError::InvalidInput(
-                "test_rows_in_development_subset",
-            ));
-        }
-        *row_counts
-            .get_mut(&row.split)
-            .ok_or(DatasetError::InvalidInput("unexpected_split_proof_key"))? += 1;
-    }
-    for split in [Split::Train, Split::Calibration, Split::Test] {
-        if !included_splits.contains(&split) {
-            continue;
-        }
-        if proof.counts_by_split.get(&split).copied() != Some(row_counts[&split]) {
-            return Err(DatasetError::InvalidInput("split_proof_count_mismatch"));
-        }
-    }
-
-    let mut component_ids_by_split: BTreeMap<Split, BTreeSet<&str>> = BTreeMap::new();
-    for row in &exchange.examples {
-        let record = companion
-            .get(&row.example_id)
-            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        component_ids_by_split
-            .entry(row.split)
-            .or_default()
-            .insert(record.component_id.as_str());
-    }
-    for split in included_splits {
-        let actual = component_ids_by_split
-            .get(split)
-            .map_or(0, |ids| ids.len() as u64);
-        if proof.actual_group_counts.get(split).copied() != Some(actual) {
-            return Err(DatasetError::InvalidInput("actual_group_count_mismatch"));
-        }
-    }
-
-    let total_components: u64 = component_ids_by_split
-        .values()
-        .map(|ids| ids.len() as u64)
-        .sum();
-    let total_examples = exchange.examples.len() as u64;
-    let weights = [70u64, 15, 15];
-    let apportion = |total: u64| -> [u64; 3] {
-        let mut floors = [0u64; 3];
-        let mut remainders: Vec<(u64, usize)> = Vec::new();
-        let mut used = 0u64;
-        for (index, weight) in weights.iter().enumerate() {
-            let numerator = total * weight;
-            floors[index] = numerator / 100;
-            used += floors[index];
-            remainders.push((numerator % 100, index));
-        }
-        remainders.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        for (_, index) in remainders.iter().take((total - used) as usize) {
-            floors[*index] += 1;
-        }
-        floors
-    };
-    let target_groups = apportion(total_components);
-    let target_examples = apportion(total_examples);
-    // A development subset copies the full proof's targets and forced
-    // constraints; test rows are absent, so those full-package values cannot
-    // be re-derived from the subset alone. Actual counts and calibration
-    // counts remain recomputable from the included rows.
-    if !is_subset {
-        for split in included_splits {
-            let index = match split {
-                Split::Train => 0,
-                Split::Calibration => 1,
-                Split::Test => 2,
-            };
-            if proof.target_group_counts.get(split).copied() != Some(target_groups[index]) {
-                return Err(DatasetError::InvalidInput("target_group_count_mismatch"));
-            }
-            if proof.target_example_counts.get(split).copied() != Some(target_examples[index]) {
-                return Err(DatasetError::InvalidInput("target_example_count_mismatch"));
-            }
-        }
-    }
-
-    let mut expected_hard_negative_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
-        HardNegativeClass::ALL
-            .into_iter()
-            .map(|class| {
-                (
-                    class,
-                    included_splits.iter().map(|split| (*split, 0)).collect(),
-                )
-            })
-            .collect();
-    for row in &exchange.examples {
-        if let Some(class) = companion
-            .get(&row.example_id)
-            .and_then(|record| record.hard_negative_class)
-        {
-            *expected_hard_negative_class_counts
-                .get_mut(&class)
-                .expect("all classes initialized")
-                .get_mut(&row.split)
-                .expect("all splits initialized") += 1;
-        }
-    }
-    if proof.hard_negative_class_counts != expected_hard_negative_class_counts {
-        return Err(DatasetError::InvalidInput(
-            "hard_negative_class_count_mismatch",
-        ));
-    }
-
-    let mut calibration_component_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut calibration_example_count = 0u64;
-    for row in &exchange.examples {
-        if row.split == Split::Calibration {
-            let record = companion
-                .get(&row.example_id)
-                .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-            calibration_component_ids.insert(record.component_id.as_str());
-            calibration_example_count += 1;
-        }
-    }
-    let calibration_total_components = calibration_component_ids.len() as u64;
-    let fit_count = calibration_total_components.div_ceil(2);
-    let check_count = calibration_total_components - fit_count;
-    if proof.calibration_fit_group_count != fit_count
-        || proof.calibration_check_group_count != check_count
-        || proof.calibration_fit_component_ids.len() as u64 != fit_count
-        || proof.calibration_check_component_ids.len() as u64 != check_count
-    {
-        return Err(DatasetError::InvalidInput(
-            "calibration_component_count_mismatch",
-        ));
-    }
-    let fit_ids: BTreeSet<&str> = proof
-        .calibration_fit_component_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let check_ids: BTreeSet<&str> = proof
-        .calibration_check_component_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
-    if fit_ids.len() != proof.calibration_fit_component_ids.len()
-        || check_ids.len() != proof.calibration_check_component_ids.len()
-        || !fit_ids.is_disjoint(&check_ids)
-        || fit_ids.union(&check_ids).copied().collect::<BTreeSet<_>>() != calibration_component_ids
-    {
-        return Err(DatasetError::InvalidInput("calibration_component_mismatch"));
-    }
-    let mut fit_examples = 0u64;
-    let mut check_examples = 0u64;
-    for row in &exchange.examples {
-        if row.split != Split::Calibration {
-            continue;
-        }
-        let record = companion
-            .get(&row.example_id)
-            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        match record.calibration_part {
-            Some(crate::CalibrationPart::Fit) if fit_ids.contains(record.component_id.as_str()) => {
-                fit_examples += 1;
-            }
-            Some(crate::CalibrationPart::Check)
-                if check_ids.contains(record.component_id.as_str()) =>
-            {
-                check_examples += 1;
-            }
-            _ => {
-                return Err(DatasetError::InvalidInput("calibration_partition_mismatch"));
-            }
-        }
-    }
-    if proof.calibration_fit_example_count != fit_examples
-        || proof.calibration_check_example_count != check_examples
-        || fit_examples + check_examples != calibration_example_count
-    {
-        return Err(DatasetError::InvalidInput(
-            "calibration_example_count_mismatch",
-        ));
-    }
-
-    let mut synthetic_components: BTreeSet<&str> = BTreeSet::new();
-    for row in &exchange.examples {
-        let record = companion
-            .get(&row.example_id)
-            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        if record.synthetic {
-            synthetic_components.insert(record.component_id.as_str());
-        }
-    }
-    if !is_subset {
-        if synthetic_components.len() as u64
-            != proof.forced_constraints.synthetic_components_to_train
-        {
-            return Err(DatasetError::InvalidInput(
-                "synthetic_forced_count_mismatch",
-            ));
-        }
-        // Held-out example IDs are not persisted in the proof, so the exact
-        // forced test group count cannot be re-derived without the original
-        // input; it can never exceed the actual test group count.
-        if proof.forced_constraints.held_out_components_to_test
-            > proof
-                .actual_group_counts
-                .get(&Split::Test)
-                .copied()
-                .unwrap_or(0)
-        {
-            return Err(DatasetError::InvalidInput("held_out_forced_count_mismatch"));
-        }
-    }
-
-    // Rebuild the full leakage graph from the package's own records. Each
-    // example carries its submission pair, source group, and component, and
-    // exact duplicate content hashes come from the manifest. Near-duplicate
-    // content cannot be recomputed from digests; those cluster units are
-    // already covered by the component IDs.
-    let mut tokens: BTreeMap<String, usize> = BTreeMap::new();
-    let mut parent: Vec<usize> = (0..exchange.examples.len()).collect();
-    fn find(parent: &mut [usize], item: usize) -> usize {
-        if parent[item] != item {
-            let root = find(parent, parent[item]);
-            parent[item] = root;
-        }
-        parent[item]
-    }
-    fn union(parent: &mut [usize], left: usize, right: usize) {
-        let left_root = find(parent, left);
-        let right_root = find(parent, right);
-        if left_root != right_root {
-            parent[right_root] = left_root;
-        }
-    }
-    let mut index_by_id: BTreeMap<&str, usize> = BTreeMap::new();
-    for (index, row) in exchange.examples.iter().enumerate() {
-        index_by_id.insert(row.example_id.as_str(), index);
-        let record = companion
-            .get(&row.example_id)
-            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        let keys = [
-            format!("s:{}", row.left_id),
-            format!("s:{}", row.right_id),
-            format!("g:{}", row.source_group_id),
-            format!("c:{}", record.component_id),
-        ];
-        for key in keys {
-            match tokens.get(&key) {
-                Some(&first) => union(&mut parent, index, first),
-                None => {
-                    tokens.insert(key, index);
-                }
-            }
-        }
-    }
-    for (left_index, left) in exchange.examples.iter().enumerate() {
-        let left_record = companion
-            .get(&left.example_id)
-            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        for right in exchange.examples.iter().skip(left_index + 1) {
-            let right_record = companion
-                .get(&right.example_id)
-                .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-            let shares_component = left_record.component_id == right_record.component_id;
-            let shares_submission = left.left_id == right.left_id
-                || left.left_id == right.right_id
-                || left.right_id == right.left_id
-                || left.right_id == right.right_id;
-            let shares_group = left.source_group_id == right.source_group_id;
-            let shares_content = {
-                let left_hashes: BTreeSet<&str> =
-                    content_manifest_hashes(&left.example_id, &content_manifest.entries);
-                let right_hashes =
-                    content_manifest_hashes(&right.example_id, &content_manifest.entries);
-                !left_hashes.is_disjoint(&right_hashes)
-            };
-            if shares_component || shares_submission || shares_group || shares_content {
-                union(
-                    &mut parent,
-                    left_index,
-                    index_by_id[right.example_id.as_str()],
-                );
-            }
-        }
-    }
-    let mut leakage_components: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
-    for (index, row) in exchange.examples.iter().enumerate() {
-        leakage_components
-            .entry(find(&mut parent, index))
-            .or_default()
-            .insert(row.example_id.as_str());
-    }
-    for members in leakage_components.values() {
-        let ids: BTreeSet<&str> = members
-            .iter()
-            .map(|example_id| {
-                companion
-                    .get(*example_id)
-                    .map(|record| record.component_id.as_str())
-                    .unwrap_or_default()
-            })
-            .collect();
-        if ids.len() != 1 {
-            return Err(DatasetError::SplitLeakage);
-        }
-    }
-
-    if !is_subset && proof.forced_constraints.held_out_components_to_test == 0 {
-        validate_component_allocation_order(exchange, companion, proof)?;
-    }
-
-    Ok(())
-}
-
-fn content_manifest_hashes<'a>(
-    example_id: &str,
-    entries: &'a [crate::ContentManifestEntry],
-) -> BTreeSet<&'a str> {
-    entries
-        .iter()
-        .filter(|entry| entry.example_id == example_id)
-        .map(|entry| entry.content_sha256.as_str())
-        .collect()
-}
-
-fn fnv1a_component_priority(policy_version: &str, seed: &str, canonical_key: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for bytes in [
-        b"homework-datasets/split/components/v1".as_slice(),
-        &[0],
-        policy_version.as_bytes(),
-        &[0xff],
-        seed.as_bytes(),
-        &[0xfe],
-        canonical_key.as_bytes(),
-    ] {
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash
-}
-
-fn canonical_member_key(members: &BTreeSet<&str>) -> String {
-    let mut sorted: Vec<&str> = members.iter().copied().collect();
-    sorted.sort_unstable();
-    let mut key = String::new();
-    for id in sorted {
-        key.push_str(&id.len().to_string());
-        key.push(':');
-        key.push_str(id);
-        key.push('|');
-    }
-    key
-}
-
-fn validate_component_allocation_order(
-    exchange: &DatasetSplitExchange,
-    companion: &BTreeMap<String, PackageCompanionRecord>,
-    proof: &SplitProof,
-) -> Result<(), DatasetError> {
-    let mut components: BTreeMap<&str, ComponentSummary<'_>> = BTreeMap::new();
-    for row in &exchange.examples {
-        let record = companion
-            .get(&row.example_id)
-            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-        let summary = components
-            .entry(record.component_id.as_str())
-            .or_insert_with(|| ComponentSummary {
-                members: BTreeSet::new(),
-                split: row.split,
-                synthetic: false,
-                min_source_group_id: row.source_group_id.as_str(),
-                min_example_id: row.example_id.as_str(),
-            });
-        if summary.split != row.split {
-            return Err(DatasetError::SplitLeakage);
-        }
-        summary.members.insert(row.example_id.as_str());
-        summary.synthetic |= record.synthetic;
-        if row.source_group_id.as_str() < summary.min_source_group_id {
-            summary.min_source_group_id = row.source_group_id.as_str();
-        }
-        if row.example_id.as_str() < summary.min_example_id {
-            summary.min_example_id = row.example_id.as_str();
-        }
-    }
-    let synthetic_forced = proof.forced_constraints.synthetic_components_to_train;
-    let mut eligible: Vec<(u64, &ComponentSummary<'_>)> = components
-        .iter()
-        .filter(|(_, component)| !component.synthetic)
-        .map(|(_, component)| {
-            let key = canonical_member_key(&component.members);
-            let priority = fnv1a_component_priority(&proof.policy_version, &proof.seed, &key);
-            (priority, component)
-        })
-        .collect();
-    eligible.sort_by(|left, right| {
-        left.0
-            .cmp(&right.0)
-            .then_with(|| left.1.min_source_group_id.cmp(right.1.min_source_group_id))
-            .then_with(|| left.1.min_example_id.cmp(right.1.min_example_id))
-    });
-    let actual_train = proof.actual_group_counts[&Split::Train];
-    let actual_calibration = proof.actual_group_counts[&Split::Calibration];
-    let expected_train_eligible = actual_train - synthetic_forced;
-    let mut train_seen = 0u64;
-    let mut calibration_seen = 0u64;
-    let mut test_seen = 0u64;
-    for (_, component) in &eligible {
-        match component.split {
-            Split::Train => {
-                if calibration_seen > 0 || test_seen > 0 {
-                    return Err(DatasetError::InvalidInput(
-                        "split_allocation_order_mismatch",
-                    ));
-                }
-                train_seen += 1;
-            }
-            Split::Calibration => {
-                if train_seen < expected_train_eligible || test_seen > 0 {
-                    return Err(DatasetError::InvalidInput(
-                        "split_allocation_order_mismatch",
-                    ));
-                }
-                calibration_seen += 1;
-            }
-            Split::Test => test_seen += 1,
-        }
-    }
-    if train_seen != expected_train_eligible || calibration_seen != actual_calibration {
-        return Err(DatasetError::InvalidInput(
-            "split_allocation_order_mismatch",
-        ));
-    }
-    Ok(())
-}
-
-struct ComponentSummary<'a> {
-    members: BTreeSet<&'a str>,
-    split: Split,
-    synthetic: bool,
-    min_source_group_id: &'a str,
-    min_example_id: &'a str,
 }
 
 /// Build the exact in-memory file map for a full dataset package.
@@ -1861,7 +1687,6 @@ pub fn build_full_package_files(
     conflict_resolutions: &[ConflictResolutionRecord],
     original_files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
-    let summary = manifest.validate_contents(original_files)?;
     if manifest.package_kind != crate::PackageKind::Full {
         return Err(DatasetError::InvalidInput(
             "package_writer_requires_full_package",
@@ -1872,64 +1697,42 @@ pub fn build_full_package_files(
             "split_proof_package_kind_mismatch",
         ));
     }
-    if !summary.oversized_file_ids.is_empty() {
-        return Err(DatasetError::InvalidInput("per_file_size_limit_exceeded"));
-    }
-    if original_files
-        .keys()
-        .any(|path| RESERVED_ROOT_ARTIFACTS.contains(&path.as_str()))
-    {
-        return Err(DatasetError::InvalidInput("reserved_package_artifact_path"));
-    }
+    let annotations_json = annotations_to_json_string(
+        &manifest.ontology_version,
+        annotations,
+        conflict_resolutions,
+    );
+    let companion_json = companion_metadata_to_json_string(companion);
+    let content_manifest_json = content_manifest.to_json_string();
+    let exchange_json = exchange.to_json_string();
+    let mut proof = split_proof.clone();
+    proof.exchange_sha256 = sha256_hex(exchange_json.as_bytes());
+    proof.metadata_sha256 = sha256_hex(companion_json.as_bytes());
+    proof.adjudication_sha256 = sha256_hex(annotations_json.as_bytes());
+    proof.content_manifest_sha256 = sha256_hex(content_manifest_json.as_bytes());
     validate_package_records(
         manifest,
         annotations,
         companion,
         content_manifest,
         exchange,
-        split_proof,
+        &proof,
         conflict_resolutions,
-    )?;
-    validate_package_near_duplicates(
-        manifest,
-        content_manifest,
-        companion,
-        exchange,
         original_files,
     )?;
-    if split_proof.ontology_version != manifest.ontology_version {
-        return Err(DatasetError::InvalidInput(
-            "split_proof_ontology_version_mismatch",
-        ));
-    }
-    if split_proof.immutable_version != format!("split-proof/{}", manifest.package_version) {
-        return Err(DatasetError::InvalidInput("immutable_version_mismatch"));
-    }
-
-    let annotations = annotations_to_json_string(
-        &manifest.ontology_version,
-        annotations,
-        conflict_resolutions,
-    );
-    let companion = companion_metadata_to_json_string(companion);
-    let content_manifest = content_manifest.to_json_string();
-    let exchange = exchange.to_json_string();
-    let mut proof = split_proof.clone();
-    proof.exchange_sha256 = sha256_hex(exchange.as_bytes());
-    proof.metadata_sha256 = sha256_hex(companion.as_bytes());
-    proof.adjudication_sha256 = sha256_hex(annotations.as_bytes());
-    proof.content_manifest_sha256 = sha256_hex(content_manifest.as_bytes());
-    proof.validate()?;
 
     let mut files = original_files.clone();
     files.insert("manifest.json".to_owned(), manifest.to_json_bytes());
-    files.insert("annotations.json".to_owned(), annotations.into_bytes());
-    files.insert("companion_metadata.json".to_owned(), companion.into_bytes());
+    files.insert("annotations.json".to_owned(), annotations_json.into_bytes());
+    files.insert(
+        "companion_metadata.json".to_owned(),
+        companion_json.into_bytes(),
+    );
     files.insert(
         "content_manifest.json".to_owned(),
-        content_manifest.into_bytes(),
+        content_manifest_json.into_bytes(),
     );
-    files.insert("exchange.json".to_owned(), exchange.into_bytes());
+    files.insert("exchange.json".to_owned(), exchange_json.into_bytes());
     files.insert(
         "split_proof.json".to_owned(),
         proof.to_json_string().into_bytes(),
@@ -1983,8 +1786,11 @@ pub fn write_package_files(
 /// Read all regular files below a package root without following symlinks.
 ///
 /// Paths are returned as canonical `/`-separated package-relative names.
-/// All seven root artifacts must be present; semantic JSON validation remains
-/// a separate independent reader step.
+/// All seven root artifacts must be present. Only root JSON artifacts are read
+/// before the manifest/exchange/content coverage/subset preflight succeeds;
+/// declared original content bytes are read last so development-only checks
+/// never read or hash content first. Full semantic validation remains the
+/// independent reader step after this file adapter returns.
 pub fn read_package_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
     let root_meta = fs::symlink_metadata(root)
         .map_err(|_| DatasetError::InvalidInput("missing_package_root"))?;
@@ -1994,7 +1800,7 @@ pub fn read_package_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, Data
     if !root_meta.is_dir() {
         return Err(DatasetError::InvalidInput("missing_package_root"));
     }
-    let mut files = BTreeMap::new();
+    let mut file_paths: BTreeSet<String> = BTreeSet::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
         let entries = fs::read_dir(&directory)
@@ -2031,15 +1837,30 @@ pub fn read_package_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, Data
             if !is_safe_package_path(&relative) {
                 return Err(DatasetError::InvalidInput("unsafe_package_path"));
             }
-            let bytes =
-                fs::read(&path).map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
-            files.insert(relative, bytes);
+            file_paths.insert(relative);
         }
     }
     for required in RESERVED_ROOT_ARTIFACTS {
-        if !files.contains_key(required) {
+        if !file_paths.contains(required) {
             return Err(DatasetError::InvalidInput("missing_package_artifact"));
         }
+    }
+
+    let mut files = BTreeMap::new();
+    for artifact in PackageDigestManifest::REQUIRED_ARTIFACTS {
+        let bytes = fs::read(root.join(artifact))
+            .map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+        files.insert(artifact.to_owned(), bytes);
+    }
+    let declared_paths =
+        crate::reader::preflight_package_metadata_paths(&files, &file_paths)?;
+    let digests_bytes = fs::read(root.join("digests.json"))
+        .map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+    files.insert("digests.json".to_owned(), digests_bytes);
+    for path in declared_paths {
+        let bytes =
+            fs::read(root.join(&path)).map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+        files.insert(path, bytes);
     }
     Ok(files)
 }

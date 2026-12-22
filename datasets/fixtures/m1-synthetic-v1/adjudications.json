@@ -1,8 +1,6 @@
 {
   "syn-adj-001": {
     "adjudication_id": "syn-adj-001",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for a copying_positive text pair: both files contain the marked shared paragraph authored for this fixture. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -25,8 +23,6 @@
   },
   "syn-adj-002": {
     "adjudication_id": "syn-adj-002",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for a copying_positive code pair: both files contain the marked shared function authored for this fixture. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -49,8 +45,6 @@
   },
   "syn-adj-003": {
     "adjudication_id": "syn-adj-003",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for a copying_positive Chinese text pair; spans use UTF-8 byte offsets. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -73,8 +67,6 @@
   },
   "syn-adj-004": {
     "adjudication_id": "syn-adj-004",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: both sides complete the same provided starter template, so the shared skeleton is not copying. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -97,8 +89,6 @@
   },
   "syn-adj-005": {
     "adjudication_id": "syn-adj-005",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: both sides contain the same provided starter code skeleton with different student implementations. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -121,8 +111,6 @@
   },
   "syn-adj-006": {
     "adjudication_id": "syn-adj-006",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: both sides include the same standard course report boilerplate while their observations differ. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -145,8 +133,6 @@
   },
   "syn-adj-007": {
     "adjudication_id": "syn-adj-007",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: both sides share standard imports and a common argparse CLI boilerplate while their main logic differs. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -169,8 +155,6 @@
   },
   "syn-adj-008": {
     "adjudication_id": "syn-adj-008",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: both sides quote the same supplied synthetic reading with attribution or clear reference to it. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -193,8 +177,6 @@
   },
   "syn-adj-009": {
     "adjudication_id": "syn-adj-009",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: both sides use the same synthetic licensed reference module with the licence notice retained. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -217,8 +199,6 @@
   },
   "syn-adj-010": {
     "adjudication_id": "syn-adj-010",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: a current text reuses a paragraph from a prior-year archive that was authorized for reuse. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -241,8 +221,6 @@
   },
   "syn-adj-011": {
     "adjudication_id": "syn-adj-011",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: a current code sample reuses an authorized prior-year helper. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -265,8 +243,6 @@
   },
   "syn-adj-012": {
     "adjudication_id": "syn-adj-012",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for shared_source_negative: both sides contain a dataclass block emitted by the same code generator. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -289,8 +265,6 @@
   },
   "syn-adj-013": {
     "adjudication_id": "syn-adj-013",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for permitted_collaboration_negative: both permitted group members include the same jointly authored section. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -313,8 +287,6 @@
   },
   "syn-adj-014": {
     "adjudication_id": "syn-adj-014",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for permitted_collaboration_negative: both permitted pair members share the same jointly written module. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -337,8 +309,6 @@
   },
   "syn-adj-015": {
     "adjudication_id": "syn-adj-015",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for unrelated_negative: the two English texts concern different topics and share no passage. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -361,8 +331,6 @@
   },
   "syn-adj-016": {
     "adjudication_id": "syn-adj-016",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for unrelated_negative: the two code samples implement different functions and share no code block. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -385,8 +353,6 @@
   },
   "syn-adj-017": {
     "adjudication_id": "syn-adj-017",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation for unrelated_negative: the two Chinese texts concern different topics and share no passage. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -409,8 +375,6 @@
   },
   "syn-adj-018": {
     "adjudication_id": "syn-adj-018",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation kept as uncertain: the shared wording is a generic overlapping sentence with no clear source, so it is neither a positive nor a negative. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [
@@ -433,8 +397,6 @@
   },
   "syn-adj-019": {
     "adjudication_id": "syn-adj-019",
-    "adjudicator": "synthetic-fixture-generator",
-    "adjudicated_on": "2026-12-21",
     "definition_version": "homework-ontology/1",
     "rationale": "Synthetic development-only annotation kept as uncertain: the shared short idiom is ambiguous and cannot be classified as copying or an allowed source. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.",
     "supporting_spans": [

@@ -14,16 +14,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::evaluation::{
     CALIBRATION_PACKAGE_ROWS, CODE_PAIR_EXAMPLE, CountingResolver, DEVELOPMENT_SUBSET_ID,
-    DEVELOPMENT_SUBSET_VERSION, EXACT_DUPLICATE_EXAMPLE, EvaluationFixture,
-    ExpectedEvidenceMetrics, FixtureRunOptions, HARD_NEGATIVE_EXAMPLE, MULTIBYTE_EXAMPLE,
-    REVERSED_PAIR_EXAMPLE, RealEvaluationView, RealMetricView, SyntheticFixture,
+    DEVELOPMENT_SUBSET_SCHEMA_VERSION, DEVELOPMENT_SUBSET_VERSION, EXACT_DUPLICATE_EXAMPLE,
+    EvaluationFixture, ExpectedEvidenceMetrics, FixtureRunOptions, HARD_NEGATIVE_EXAMPLE,
+    MULTIBYTE_EXAMPLE, REVERSED_PAIR_EXAMPLE, RealEvaluationView, RealMetricView, SyntheticFixture,
     all_eligible_pair_ids, build_bundle_with_splits, build_package_parts, build_prepared,
     build_resolver_with, calibration_package_files, canonical_package_fixture,
-    evaluate_fixture_real, evaluation_fixture, evaluation_fixture_with, evaluation_options,
-    expected_evidence_metrics, fresh_package_projection, generate_calibration_files,
-    historical_annotation_record, mismatched_file, package_build_parts, prepare_fixture_run,
-    real_evaluation_view, reference_for,
-    run_lexical, run_lexical_with_reference, run_real_evaluation, submissions_for,
+    component_id_for, evaluate_fixture_real, evaluation_fixture, evaluation_fixture_with,
+    evaluation_options, expected_evidence_metrics, fresh_package_projection,
+    generate_calibration_files, historical_annotation_record, mismatched_file, package_build_parts,
+    prepare_fixture_run, real_evaluation_view, reference_for, run_lexical,
+    run_lexical_with_reference, run_real_evaluation, submissions_for,
     try_run_lexical_with_reference,
 };
 use common::{RUN_ASSIGNMENT, RUN_COHORT, encode, sha256_hex};
@@ -42,10 +42,11 @@ use homework_core::{
 };
 use homework_datasets::{
     AuthorizedContentResolver, ConflictResolutionRecord, DatasetError, EvaluationBundle,
-    Label as DatasetLabel, PACKAGE_PROJECTION_VERSION, PackageKind, PackageProjectionMode,
+    HeldOutUnitKind, Label as DatasetLabel, LeakageUnit, LeakageUnitKind,
+    PACKAGE_PROJECTION_VERSION, PackageDigestManifest, PackageKind, PackageProjectionMode,
     ProjectedPackage, Side as ExchangeSide, Split, build_development_subset_files,
-    decode_package_files, project_decoded_package, project_development_package_files,
-    project_package_files,
+    build_full_package_files, decode_package_files, project_decoded_package,
+    project_development_package_files, project_package_files,
 };
 
 fn project_with_resolver<'a, R: AuthorizedContentResolver>(
@@ -362,22 +363,36 @@ fn canonical_package_projection_preserves_identity_and_runs_real_evaluator() {
     let decoded_full = decode_package_files(&fixture.full_package_files)
         .expect("canonical full package must decode and verify");
     assert_eq!(decoded_full.manifest.package_kind, PackageKind::Full);
+    assert_eq!(
+        decoded_full.manifest.schema_version,
+        homework_datasets::PACKAGE_SCHEMA_VERSION
+    );
+    assert_eq!(decoded_full.split_proof.held_out_unit_kind, None);
+    assert_eq!(decoded_full.split_proof.held_out_example_ids, None);
     assert!(
         decoded_full
-            .split_proof
-            .counts_by_split
-            .contains_key(&Split::Test)
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Test)
     );
     assert_eq!(
         fixture.decoded_package.manifest.package_kind,
         PackageKind::DevelopmentSubset
     );
+    assert_eq!(
+        fixture.decoded_package.manifest.schema_version,
+        DEVELOPMENT_SUBSET_SCHEMA_VERSION
+    );
+    assert_eq!(fixture.decoded_package.split_proof.held_out_unit_kind, None);
+    assert_eq!(fixture.decoded_package.split_proof.held_out_example_ids, None);
     assert!(
-        !fixture
+        fixture
             .decoded_package
-            .split_proof
-            .counts_by_split
-            .contains_key(&Split::Test)
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.split != Split::Test)
     );
     assert_eq!(
         fixture
@@ -387,6 +402,79 @@ fn canonical_package_projection_preserves_identity_and_runs_real_evaluator() {
             .as_deref(),
         Some(decoded_full.digests.package_sha256.as_str())
     );
+    let expected_source_proof_sha256 =
+        sha256_hex(&fixture.full_package_files["split_proof.json"]);
+    assert_eq!(
+        fixture
+            .decoded_package
+            .split_proof
+            .source_split_proof_sha256
+            .as_deref(),
+        Some(expected_source_proof_sha256.as_str())
+    );
+
+    let full_text = |name: &str| -> &str {
+        std::str::from_utf8(&fixture.full_package_files[name]).expect("canonical UTF-8 artifact")
+    };
+    let subset_text = |name: &str| -> &str {
+        std::str::from_utf8(&fixture.package_files[name]).expect("canonical UTF-8 artifact")
+    };
+    let full_manifest = full_text("manifest.json");
+    let subset_manifest = subset_text("manifest.json");
+    assert!(full_manifest.contains("\"schema_version\":\"3\""));
+    assert!(subset_manifest.contains("\"schema_version\":\"2\""));
+    for manifest_text in [full_manifest, subset_manifest] {
+        assert!(!manifest_text.contains("scope_id"));
+        assert!(!manifest_text.contains("cross_cohort_authorized"));
+    }
+    for annotations_text in [full_text("annotations.json"), subset_text("annotations.json")] {
+        for removed in [
+            "\"adjudicator\":",
+            "\"adjudicated_on\":",
+            "\"resolving_adjudicator\":",
+            "\"resolved_on\":",
+        ] {
+            assert!(
+                !annotations_text.contains(removed),
+                "annotations must not persist removed field `{removed}`"
+            );
+        }
+    }
+    let full_companion = full_text("companion_metadata.json");
+    assert!(!full_companion.contains("generation_provenance"));
+    assert!(full_companion.contains("\"leakage_units\":[]"));
+    assert!(!subset_text("companion_metadata.json").contains("generation_provenance"));
+    let full_proof = full_text("split_proof.json");
+    let subset_proof = subset_text("split_proof.json");
+    assert!(full_proof.contains("\"held_out_unit_kind\":null"));
+    assert!(full_proof.contains("\"held_out_example_ids\":null"));
+    assert!(subset_proof.contains("\"held_out_unit_kind\":null"));
+    assert!(!subset_proof.contains("held_out_example_ids"));
+    for removed in [
+        "counts_by_split",
+        "unit_assignments",
+        "target_group_counts",
+        "actual_group_counts",
+        "target_example_counts",
+        "group_count_deviations",
+        "forced_constraints",
+        "hard_negative_class_counts",
+        "calibration_fit_component_ids",
+        "calibration_check_component_ids",
+        "blocked_or_unsupported_strata",
+        "zero_crossing_verified",
+        "near_duplicate_edges_crossing_splits",
+        "synthetic_train_only_verified",
+    ] {
+        assert!(
+            !full_proof.contains(removed),
+            "full proof must not persist removed field `{removed}`"
+        );
+        assert!(
+            !subset_proof.contains(removed),
+            "subset proof must not persist removed field `{removed}`"
+        );
+    }
 
     let explicit = project_decoded_package(
         &fixture.package_files,
@@ -696,8 +784,6 @@ fn development_subset_retains_conflict_history_and_core_evaluates_final_decision
                 prior_adjudication_ids,
                 resolved_adjudication_id: final_annotation_id,
                 resolved_label: final_annotation.label,
-                resolving_adjudicator: final_annotation.adjudicator.clone(),
-                resolved_on: final_annotation.adjudicated_on.clone(),
                 definition_version: final_annotation.definition_version.clone(),
                 rationale: final_annotation.rationale.clone(),
             });
@@ -755,14 +841,6 @@ fn development_subset_retains_conflict_history_and_core_evaluates_final_decision
     assert_eq!(final_annotation.label, DatasetLabel::CopyingPositive);
     assert_eq!(final_annotation.group_id.as_deref(), Some(CONFLICT_GROUP));
     assert_eq!(final_annotation.supporting_spans.len(), 2);
-    assert_eq!(
-        retained_resolution.resolving_adjudicator,
-        final_annotation.adjudicator
-    );
-    assert_eq!(
-        retained_resolution.resolved_on,
-        final_annotation.adjudicated_on
-    );
     assert_eq!(
         retained_resolution.definition_version,
         final_annotation.definition_version
@@ -861,18 +939,26 @@ fn development_subset_retains_conflict_history_and_core_evaluates_final_decision
             .iter()
             .any(|row| row.example_id.as_str() == entry.example_id.as_str())
     }));
-    assert!(
-        !decoded_subset
-            .split_proof
-            .counts_by_split
-            .contains_key(&Split::Test)
+    assert_eq!(
+        decoded_subset.manifest.schema_version,
+        DEVELOPMENT_SUBSET_SCHEMA_VERSION
     );
-    assert!(
-        !decoded_subset
-            .split_proof
-            .unit_assignments
-            .contains_key(&Split::Test)
+    assert_eq!(
+        decoded_subset.split_proof.held_out_example_ids,
+        None
     );
+    assert_eq!(decoded_subset.split_proof.held_out_unit_kind, None);
+    let subset_proof_text = std::str::from_utf8(&fixture.package_files["split_proof.json"])
+        .expect("canonical subset proof UTF-8");
+    assert!(!subset_proof_text.contains("held_out_example_ids"));
+    assert!(!subset_proof_text.contains("unit_assignments"));
+    assert!(!subset_proof_text.contains("counts_by_split"));
+    let subset_annotations_text =
+        std::str::from_utf8(&fixture.package_files["annotations.json"]).expect("annotations UTF-8");
+    assert!(!subset_annotations_text.contains("\"adjudicator\":"));
+    assert!(!subset_annotations_text.contains("\"adjudicated_on\":"));
+    assert!(!subset_annotations_text.contains("\"resolving_adjudicator\":"));
+    assert!(!subset_annotations_text.contains("\"resolved_on\":"));
 
     let bundle = &fixture.bundle;
     let projected_final = bundle
@@ -959,7 +1045,8 @@ fn development_subset_retains_conflict_history_and_core_evaluates_final_decision
 #[test]
 fn development_subset_fails_closed_when_conflict_history_requires_withheld_test_adjudication() {
     const CONFLICT_GROUP: &str = "group-withheld-test-history";
-    const PRIOR_HISTORY: &str = "syn2-adj-history-withheld-group";
+    const PRIOR_WITHHELD_LEFT: &str = "syn2-adj-history-withheld-left";
+    const PRIOR_WITHHELD_RIGHT: &str = "syn2-adj-history-withheld-right";
     let synthetic = SyntheticFixture::load();
     let mut parts = package_build_parts(
         &synthetic,
@@ -989,38 +1076,46 @@ fn development_subset_fails_closed_when_conflict_history_requires_withheld_test_
         .expect("test example has companion metadata")
         .adjudication_id
         .clone();
-    let test_label = {
-        let annotation = parts
-            .annotations
-            .get_mut(&test_annotation_id)
-            .expect("test example has an adjudication");
-        annotation.group_id = Some(CONFLICT_GROUP.to_owned());
-        annotation.label
-    };
+    let test_annotation = parts
+        .annotations
+        .get(&test_annotation_id)
+        .expect("test example has an adjudication")
+        .clone();
     assert_eq!(
-        test_label,
+        test_annotation.label,
         DatasetLabel::CopyingPositive,
         "withheld test prior must use the fixture's test-row label"
     );
     parts.annotations.insert(
-        PRIOR_HISTORY.to_owned(),
+        PRIOR_WITHHELD_LEFT.to_owned(),
         historical_annotation_record(
-            &final_annotation,
-            PRIOR_HISTORY,
+            &test_annotation,
+            PRIOR_WITHHELD_LEFT,
             DatasetLabel::UnrelatedNegative,
             Some(CONFLICT_GROUP),
-            final_annotation.supporting_spans.clone(),
+            test_annotation.supporting_spans.clone(),
         ),
     );
-    let mut prior_adjudication_ids = vec![test_annotation_id.clone(), PRIOR_HISTORY.to_owned()];
+    parts.annotations.insert(
+        PRIOR_WITHHELD_RIGHT.to_owned(),
+        historical_annotation_record(
+            &test_annotation,
+            PRIOR_WITHHELD_RIGHT,
+            DatasetLabel::SharedSourceNegative,
+            Some(CONFLICT_GROUP),
+            test_annotation.supporting_spans.clone(),
+        ),
+    );
+    let mut prior_adjudication_ids = vec![
+        PRIOR_WITHHELD_LEFT.to_owned(),
+        PRIOR_WITHHELD_RIGHT.to_owned(),
+    ];
     prior_adjudication_ids.sort();
     parts.conflict_resolutions.push(ConflictResolutionRecord {
         conflict_key: format!("group:{CONFLICT_GROUP}"),
         prior_adjudication_ids,
         resolved_adjudication_id: final_annotation_id.clone(),
         resolved_label: final_annotation.label,
-        resolving_adjudicator: final_annotation.adjudicator.clone(),
-        resolved_on: final_annotation.adjudicated_on.clone(),
         definition_version: final_annotation.definition_version.clone(),
         rationale: final_annotation.rationale.clone(),
     });
@@ -1037,7 +1132,15 @@ fn development_subset_fails_closed_when_conflict_history_requires_withheld_test_
     );
     assert_eq!(decoded_full.conflict_resolutions.len(), 1);
     assert!(
-        decoded_full.annotations.contains_key(&test_annotation_id),
+        decoded_full
+            .annotations
+            .contains_key(PRIOR_WITHHELD_LEFT),
+        "withheld test adjudication is required history in the full package"
+    );
+    assert!(
+        decoded_full
+            .annotations
+            .contains_key(PRIOR_WITHHELD_RIGHT),
         "withheld test adjudication is required history in the full package"
     );
 
@@ -1060,6 +1163,8 @@ fn development_subset_fails_closed_when_conflict_history_requires_withheld_test_
     let test_example = synthetic.example(CODE_PAIR_EXAMPLE);
     let withheld_values = [
         test_annotation_id.as_str(),
+        PRIOR_WITHHELD_LEFT,
+        PRIOR_WITHHELD_RIGHT,
         test_example.left_id.as_str(),
         test_example.right_id.as_str(),
     ];
@@ -1132,7 +1237,7 @@ fn development_package_isolation_rejects_test_rows_before_resolver() {
 
     assert!(
         project_development_package_files(full_files).is_err(),
-        "development-only projection must reject test rows and test proof keys"
+        "development-only projection must reject full packages and test rows"
     );
     assert!(
         project_decoded_package(
@@ -1141,7 +1246,7 @@ fn development_package_isolation_rejects_test_rows_before_resolver() {
             PackageProjectionMode::DevelopmentOnly
         )
         .is_err(),
-        "decoded development-only projection must reject test rows and test proof keys"
+        "decoded development-only projection must reject full packages and test rows"
     );
     let development = project_development_package_files(subset_files)
         .expect("development_subset package must project in development-only mode");
@@ -1166,7 +1271,7 @@ fn development_package_isolation_rejects_test_rows_before_resolver() {
         &manifest,
         &mut included,
         Split::Train,
-        "evaluation_test_split_rejected",
+        "evaluation_full_package_rejected",
     );
 
     let mut development = development;
@@ -1257,30 +1362,6 @@ fn preflight_rejections_do_not_call_resolver() {
         &cohort_mismatch.prepared,
         &cohort_mismatch.output,
         &cohort_mismatch.bundle,
-        &mut resolver,
-        Split::Train,
-        None,
-        "evaluation_scope_mismatch",
-    );
-
-    let cross_cohort_authorized = evaluation_fixture_with(
-        &[REVERSED_PAIR_EXAMPLE],
-        &[],
-        &FixtureRunOptions::exhaustive(),
-        false,
-        |parts| {
-            parts.manifest.scope.cross_cohort_authorized = true;
-        },
-    );
-    let mut resolver = CountingResolver::new(
-        fresh_package_projection(&cross_cohort_authorized)
-            .into_parts()
-            .1,
-    );
-    expect_preflight_projection_error(
-        &cross_cohort_authorized.prepared,
-        &cross_cohort_authorized.output,
-        &cross_cohort_authorized.bundle,
         &mut resolver,
         Split::Train,
         None,
@@ -2301,7 +2382,7 @@ fn split_contamination_rejects_off_split_and_test_submissions_before_resolver() 
         &train_manifest,
         &mut included,
         Split::Train,
-        "evaluation_test_split_rejected",
+        "evaluation_full_package_rejected",
     );
 
     let mut development = project_development_package_files(&test_package.subset_files)
@@ -2351,7 +2432,7 @@ fn split_contamination_rejects_off_split_and_test_submissions_before_resolver() 
         &mut resolver,
         Split::Train,
         None,
-        "evaluation_test_split_rejected",
+        "evaluation_full_package_rejected",
     );
 }
 
@@ -3475,4 +3556,342 @@ fn real_evaluator_fails_closed_on_scope_and_split_mismatch() {
 
     assert_eq!(RUN_ASSIGNMENT, "assignment-1");
     assert_eq!(RUN_COHORT, "cohort-1");
+}
+
+#[test]
+fn active_component_recomputation_merges_author_and_supplemental_units() {
+    let synthetic = SyntheticFixture::load();
+    let mut parts = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (EXACT_DUPLICATE_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Train),
+        ],
+        &[],
+    );
+    let shared_author = "active-shared-author";
+    let reversed_left = synthetic.example(REVERSED_PAIR_EXAMPLE).left_id.clone();
+    parts
+        .manifest
+        .submissions
+        .iter_mut()
+        .find(|submission| submission.submission_id == reversed_left)
+        .expect("reversed left submission exists")
+        .author_key = Some(shared_author.to_owned());
+    parts
+        .companion
+        .get_mut(REVERSED_PAIR_EXAMPLE)
+        .expect("reversed companion exists")
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::CopyingCluster,
+        id: "active-copying-cluster".to_owned(),
+    }];
+    parts
+        .companion
+        .get_mut(EXACT_DUPLICATE_EXAMPLE)
+        .expect("exact duplicate companion exists")
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::Author,
+        id: shared_author.to_owned(),
+    }];
+    parts
+        .companion
+        .get_mut(CODE_PAIR_EXAMPLE)
+        .expect("code companion exists")
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::CopyingCluster,
+        id: "active-copying-cluster".to_owned(),
+    }];
+
+    // Stale single-example component IDs are rejected by active recomputation.
+    let stale = build_full_package_files(
+        &parts.manifest,
+        &parts.annotations,
+        &parts.companion,
+        &parts.content_manifest,
+        &parts.exchange,
+        &parts.split_proof,
+        &parts.conflict_resolutions,
+        &parts.original_files,
+    )
+    .expect_err("stale component IDs must be rejected");
+    match stale {
+        DatasetError::SplitLeakage => {}
+        DatasetError::InvalidInput(reason) => assert!(
+            reason.contains("component") || reason.contains("leak") || reason.contains("split"),
+            "stale component ID rejection must name component/leakage validation, got `{reason}`"
+        ),
+        other => panic!("stale component ID rejection must be typed, got {other:?}"),
+    }
+
+    let full_files =
+        build_package_parts(&parts).expect("active component recomputation must seal package");
+    let decoded = decode_package_files(&full_files)
+        .expect("recomputed-component package must decode and validate");
+    let expected_component_id = component_id_for(&[
+        REVERSED_PAIR_EXAMPLE,
+        EXACT_DUPLICATE_EXAMPLE,
+        CODE_PAIR_EXAMPLE,
+    ]);
+    assert_ne!(
+        expected_component_id,
+        component_id_for(&[REVERSED_PAIR_EXAMPLE])
+    );
+    for example_id in [
+        REVERSED_PAIR_EXAMPLE,
+        EXACT_DUPLICATE_EXAMPLE,
+        CODE_PAIR_EXAMPLE,
+    ] {
+        let record = decoded
+            .companion
+            .get(example_id)
+            .expect("selected example companion retained");
+        assert_eq!(
+            record.component_id, expected_component_id,
+            "example `{example_id}` must carry the recomputed active component ID"
+        );
+    }
+    assert_eq!(
+        decoded
+            .companion
+            .get(EXACT_DUPLICATE_EXAMPLE)
+            .expect("exact duplicate companion")
+            .leakage_units,
+        vec![LeakageUnit {
+            kind: LeakageUnitKind::Author,
+            id: shared_author.to_owned(),
+        }],
+        "supplemental Author units remain stored without duplicating automatic author_key units"
+    );
+    let companion_text =
+        std::str::from_utf8(&full_files["companion_metadata.json"]).expect("companion UTF-8");
+    assert!(
+        companion_text.contains("\"leakage_units\":[]"),
+        "plain examples persist empty supplemental units"
+    );
+    assert!(companion_text.contains(shared_author));
+
+    // A supplemental unit that merges examples across splits is still SplitLeakage.
+    let mut cross_split = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    let cross_unit = LeakageUnit {
+        kind: LeakageUnitKind::CopyingCluster,
+        id: "cross-split-cluster".to_owned(),
+    };
+    for example_id in [REVERSED_PAIR_EXAMPLE, CODE_PAIR_EXAMPLE] {
+        cross_split
+            .companion
+            .get_mut(example_id)
+            .expect("selected companion exists")
+            .leakage_units = vec![cross_unit.clone()];
+    }
+    let cross_error = build_package_parts(&cross_split)
+        .expect_err("active cross-split component must fail with SplitLeakage");
+    assert_eq!(cross_error, DatasetError::SplitLeakage);
+
+    // Persisted NearDuplicateCluster supplemental units are never trusted.
+    let mut invalid_unit =
+        package_build_parts(&synthetic, &[(REVERSED_PAIR_EXAMPLE, Split::Train)], &[]);
+    invalid_unit
+        .companion
+        .get_mut(REVERSED_PAIR_EXAMPLE)
+        .expect("selected companion exists")
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::NearDuplicateCluster,
+        id: "persisted-near-duplicate".to_owned(),
+    }];
+    let invalid_error = build_package_parts(&invalid_unit)
+        .expect_err("persisted NearDuplicateCluster must be rejected");
+    assert!(matches!(invalid_error, DatasetError::InvalidInput(_)));
+}
+
+#[test]
+fn lean_proof_held_out_inputs_and_subset_omission() {
+    let synthetic = SyntheticFixture::load();
+    let mut parts = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    parts.split_proof.held_out_unit_kind = Some(HeldOutUnitKind::Time);
+    parts.split_proof.held_out_example_ids = Some(vec![CODE_PAIR_EXAMPLE.to_owned()]);
+    parts
+        .companion
+        .get_mut(REVERSED_PAIR_EXAMPLE)
+        .expect("train companion exists")
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::SharedSourceTemplate,
+        id: "visible-extra-template".to_owned(),
+    }];
+    parts
+        .companion
+        .get_mut(CODE_PAIR_EXAMPLE)
+        .expect("test companion exists")
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::CopyingCluster,
+        id: "test-only-leakage-unit".to_owned(),
+    }];
+
+    let full_files =
+        build_package_parts(&parts).expect("held-out constrained full package must seal");
+    let decoded_full = decode_package_files(&full_files)
+        .expect("held-out constrained full package must decode");
+    assert_eq!(decoded_full.manifest.schema_version, "3");
+    assert_eq!(
+        decoded_full.split_proof.held_out_unit_kind,
+        Some(HeldOutUnitKind::Time)
+    );
+    assert_eq!(
+        decoded_full.split_proof.held_out_example_ids,
+        Some(vec![CODE_PAIR_EXAMPLE.to_owned()])
+    );
+    let full_proof_text =
+        std::str::from_utf8(&full_files["split_proof.json"]).expect("full proof UTF-8");
+    assert!(full_proof_text.contains("\"held_out_unit_kind\":\"Time\""));
+    assert!(
+        full_proof_text.contains(&format!("\"held_out_example_ids\":[\"{CODE_PAIR_EXAMPLE}\"]"))
+    );
+    let full_companion_text =
+        std::str::from_utf8(&full_files["companion_metadata.json"]).expect("full companion UTF-8");
+    assert!(full_companion_text.contains("test-only-leakage-unit"));
+
+    let legacy_manifest = std::str::from_utf8(&full_files["manifest.json"])
+        .expect("full manifest UTF-8")
+        .replace("\"schema_version\":\"3\"", "\"schema_version\":\"1\"");
+    let mut legacy_files = full_files.clone();
+    legacy_files.insert("manifest.json".to_owned(), legacy_manifest.into_bytes());
+    legacy_files.remove("digests.json");
+    let legacy_digest = PackageDigestManifest::from_artifact_bytes(
+        &decoded_full.manifest.package_id,
+        &decoded_full.manifest.package_version,
+        &legacy_files,
+    )
+    .expect("legacy-schema package fixture must carry recomputed digests");
+    legacy_files.insert(
+        "digests.json".to_owned(),
+        legacy_digest.to_json_string().into_bytes(),
+    );
+    let legacy_error =
+        decode_package_files(&legacy_files).expect_err("old package schema version must reject");
+    assert_eq!(
+        legacy_error,
+        DatasetError::InvalidInput("invalid_package_schema_version")
+    );
+
+    let subset_files = build_development_subset_files(
+        &full_files,
+        DEVELOPMENT_SUBSET_ID,
+        DEVELOPMENT_SUBSET_VERSION,
+    )
+    .expect("development subset must retain visible rows and retained held-out kind");
+    let decoded_subset = decode_package_files(&subset_files)
+        .expect("development subset with retained held-out kind must decode");
+    assert_eq!(
+        decoded_subset.manifest.schema_version,
+        DEVELOPMENT_SUBSET_SCHEMA_VERSION
+    );
+    assert_eq!(
+        decoded_subset.split_proof.held_out_unit_kind,
+        Some(HeldOutUnitKind::Time)
+    );
+    assert_eq!(decoded_subset.split_proof.held_out_example_ids, None);
+    let subset_proof_text =
+        std::str::from_utf8(&subset_files["split_proof.json"]).expect("subset proof UTF-8");
+    assert!(subset_proof_text.contains("\"held_out_unit_kind\":\"Time\""));
+    assert!(!subset_proof_text.contains("held_out_example_ids"));
+    let subset_companion_text = std::str::from_utf8(&subset_files["companion_metadata.json"])
+        .expect("subset companion UTF-8");
+    assert!(subset_companion_text.contains("visible-extra-template"));
+    assert!(
+        !subset_companion_text.contains("test-only-leakage-unit"),
+        "subset must carry only visible supplemental leakage units"
+    );
+    assert!(
+        !subset_companion_text.contains(CODE_PAIR_EXAMPLE),
+        "subset companion must omit test rows"
+    );
+    assert!(
+        subset_files
+            .values()
+            .all(|bytes| !std::str::from_utf8(bytes)
+                .map(|text| text.contains("test-only-leakage-unit"))
+                .unwrap_or(false)),
+        "no subset artifact may reference a withheld test leakage unit"
+    );
+    let projected = project_development_package_files(&subset_files)
+        .expect("subset with retained held-out kind must project");
+    assert_eq!(
+        projected.bundle().split_proof.held_out_unit_kind,
+        Some(HeldOutUnitKind::Time)
+    );
+    assert_eq!(projected.bundle().split_proof.held_out_example_ids, None);
+
+    let mut kind_without_ids = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    kind_without_ids.split_proof.held_out_unit_kind = Some(HeldOutUnitKind::Time);
+    kind_without_ids.split_proof.held_out_example_ids = None;
+    assert!(
+        build_package_parts(&kind_without_ids).is_err(),
+        "held_out kind without trigger IDs must reject"
+    );
+
+    let mut ids_without_kind = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    ids_without_kind.split_proof.held_out_unit_kind = None;
+    ids_without_kind.split_proof.held_out_example_ids = Some(vec![CODE_PAIR_EXAMPLE.to_owned()]);
+    assert!(
+        build_package_parts(&ids_without_kind).is_err(),
+        "held-out trigger IDs without unit kind must reject"
+    );
+
+    let mut unknown_trigger = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    unknown_trigger.split_proof.held_out_unit_kind = Some(HeldOutUnitKind::Offering);
+    unknown_trigger.split_proof.held_out_example_ids = Some(vec!["syn2-ex-unknown".to_owned()]);
+    let unknown_error = build_package_parts(&unknown_trigger)
+        .expect_err("unknown held-out trigger example must reject");
+    assert!(matches!(unknown_error, DatasetError::InvalidInput(_)));
+
+    let mut synthetic_trigger = package_build_parts(
+        &synthetic,
+        &[
+            (REVERSED_PAIR_EXAMPLE, Split::Train),
+            (CODE_PAIR_EXAMPLE, Split::Test),
+        ],
+        &[],
+    );
+    synthetic_trigger.split_proof.held_out_unit_kind = Some(HeldOutUnitKind::Time);
+    synthetic_trigger.split_proof.held_out_example_ids =
+        Some(vec![REVERSED_PAIR_EXAMPLE.to_owned()]);
+    let synthetic_error = build_package_parts(&synthetic_trigger)
+        .expect_err("synthetic component with held-out trigger must fail with SplitLeakage");
+    assert_eq!(synthetic_error, DatasetError::SplitLeakage);
 }

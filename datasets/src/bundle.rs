@@ -10,12 +10,11 @@ use crate::sha256::sha256_hex;
 use crate::validation::component_id_for_members;
 use crate::validation::{
     is_lower_sha256_hex, is_present, is_sha256_hex, require_present, validate_adjudication,
-    validate_component_partition_proof, validate_group_label, validate_pair_label, validate_scope,
+    validate_component_partition, validate_group_label, validate_pair_label, validate_scope,
 };
 use crate::{
     Adjudication, CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange,
-    EvaluationArtifactDigests, ExampleMetadata, ForcedConstraints, HardNegativeClass, LeakageUnit,
-    PackageKind, Side, Split,
+    EvaluationArtifactDigests, ExampleMetadata, LeakageUnitKind, PackageKind, Side, Split,
 };
 
 /// Version and digest domain of the adapter-produced linked projection identity.
@@ -176,50 +175,33 @@ pub struct PackageProjection {
 
 /// Hash-sealed proof carried alongside the exchange, never inside its rows.
 ///
-/// `counts_by_split` counts examples. `unit_assignments` lists the independent
-/// leakage units assigned to each split. The boolean and edge-count fields are
-/// recorded verification results; a valid proof requires the zero-crossing and
-/// synthetic-train-only checks to have passed and zero crossing
-/// near-duplicate edges.
+/// Only split configuration, held-out inputs, artifact digests, and source
+/// binding are persisted. Full proofs carry `held_out_example_ids` (absent
+/// field, not `null`, on a `development_subset`); all component, allocation,
+/// calibration, per-class, and verification statistics are recomputed in
+/// memory from actual payload and split inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitProof {
     pub policy_version: String,
     pub seed: String,
     pub ontology_version: String,
     pub near_duplicate_version: String,
-    pub counts_by_split: BTreeMap<Split, u64>,
-    pub unit_assignments: BTreeMap<Split, Vec<LeakageUnit>>,
-    pub target_group_counts: BTreeMap<Split, u64>,
-    pub actual_group_counts: BTreeMap<Split, u64>,
-    pub target_example_counts: BTreeMap<Split, u64>,
-    pub group_count_deviations: BTreeMap<Split, i64>,
-    pub forced_constraints: ForcedConstraints,
-    pub hard_negative_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>>,
-    pub calibration_fit_component_ids: Vec<String>,
-    pub calibration_check_component_ids: Vec<String>,
-    pub calibration_fit_group_count: u64,
-    pub calibration_check_group_count: u64,
-    pub calibration_fit_example_count: u64,
-    pub calibration_check_example_count: u64,
-    pub blocked_or_unsupported_strata: Vec<String>,
-    pub zero_crossing_verified: bool,
-    pub near_duplicate_edges_crossing_splits: u64,
-    pub synthetic_train_only_verified: bool,
     pub held_out_unit_kind: Option<HeldOutUnitKind>,
+    pub held_out_example_ids: Option<Vec<String>>,
+    pub immutable_version: String,
+    pub package_kind: crate::PackageKind,
     pub exchange_sha256: String,
     pub metadata_sha256: String,
     pub adjudication_sha256: String,
     pub content_manifest_sha256: String,
-    pub immutable_version: String,
-    pub package_kind: crate::PackageKind,
     pub source_package_sha256: Option<String>,
     pub source_split_proof_sha256: Option<String>,
 }
 
 impl SplitProof {
-    /// Validate the proof's own required fields and recorded verification
-    /// outcomes. Digest matching against serialized artifacts is the caller's
-    /// content-addressing responsibility.
+    /// Validate the proof's own retained fields. Digest matching against
+    /// serialized artifacts and known-ID/component checks against the exchange
+    /// are the caller's content-addressing/replay responsibility.
     pub fn validate(&self) -> Result<(), DatasetError> {
         require_present(&self.policy_version, "missing_policy_version")?;
         if self.policy_version != crate::GROUPED_SPLIT_POLICY_VERSION {
@@ -231,49 +213,7 @@ impl SplitProof {
             return Err(DatasetError::InvalidInput("invalid_near_duplicate_version"));
         }
         require_present(&self.immutable_version, "missing_immutable_version")?;
-        let included_splits: &[Split] = match self.package_kind {
-            crate::PackageKind::Full => &[Split::Train, Split::Calibration, Split::Test],
-            crate::PackageKind::DevelopmentSubset => &[Split::Train, Split::Calibration],
-        };
-        let has_exact_split_keys = |keys: BTreeSet<Split>| {
-            keys == included_splits.iter().copied().collect::<BTreeSet<_>>()
-        };
-        for keys in [
-            self.counts_by_split.keys().copied().collect(),
-            self.target_group_counts.keys().copied().collect(),
-            self.actual_group_counts.keys().copied().collect(),
-            self.target_example_counts.keys().copied().collect(),
-        ] {
-            if !has_exact_split_keys(keys) {
-                return Err(DatasetError::InvalidInput("split_proof_key_mismatch"));
-            }
-        }
-        if self
-            .group_count_deviations
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            != included_splits.iter().copied().collect::<BTreeSet<_>>()
-        {
-            return Err(DatasetError::InvalidInput("split_proof_key_mismatch"));
-        }
-        if self
-            .unit_assignments
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            != included_splits.iter().copied().collect::<BTreeSet<_>>()
-        {
-            return Err(DatasetError::InvalidInput("split_proof_key_mismatch"));
-        }
-        let valid_source_hash = |value: &Option<String>| {
-            value.as_deref().is_some_and(|digest| {
-                is_sha256_hex(digest)
-                    && digest
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
-        };
+
         match self.package_kind {
             crate::PackageKind::Full => {
                 if self.source_package_sha256.is_some() || self.source_split_proof_sha256.is_some()
@@ -282,48 +222,47 @@ impl SplitProof {
                         "full_package_source_hash_present",
                     ));
                 }
+                match (&self.held_out_unit_kind, &self.held_out_example_ids) {
+                    (None, None) => {}
+                    (Some(_), None) => {
+                        return Err(DatasetError::InvalidInput(
+                            "held_out_kind_without_example_ids",
+                        ));
+                    }
+                    (None, Some(_)) => {
+                        return Err(DatasetError::InvalidInput(
+                            "held_out_example_ids_without_kind",
+                        ));
+                    }
+                    (Some(_), Some(ids)) => {
+                        if ids.is_empty() {
+                            return Err(DatasetError::InvalidInput("empty_held_out_example_ids"));
+                        }
+                        if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                            return Err(DatasetError::InvalidInput(
+                                "held_out_example_ids_not_sorted",
+                            ));
+                        }
+                        for id in ids {
+                            require_present(id, "empty_held_out_example_id")?;
+                        }
+                    }
+                }
             }
             crate::PackageKind::DevelopmentSubset => {
-                if !valid_source_hash(&self.source_package_sha256)
-                    || !valid_source_hash(&self.source_split_proof_sha256)
-                {
+                if self.held_out_example_ids.is_some() {
+                    return Err(DatasetError::InvalidInput(
+                        "held_out_example_ids_in_development_subset",
+                    ));
+                }
+                let Some(source_package) = self.source_package_sha256.as_deref() else {
                     return Err(DatasetError::InvalidInput("invalid_package_source_hashes"));
-                }
-                let has_test_key = self.counts_by_split.contains_key(&Split::Test)
-                    || self.target_group_counts.contains_key(&Split::Test)
-                    || self.actual_group_counts.contains_key(&Split::Test)
-                    || self.target_example_counts.contains_key(&Split::Test)
-                    || self.group_count_deviations.contains_key(&Split::Test)
-                    || self.unit_assignments.contains_key(&Split::Test)
-                    || self
-                        .hard_negative_class_counts
-                        .values()
-                        .any(|counts| counts.contains_key(&Split::Test));
-                if has_test_key {
-                    return Err(DatasetError::InvalidInput(
-                        "test_proof_key_in_development_subset",
-                    ));
-                }
-            }
-        }
-        for class in HardNegativeClass::ALL {
-            let counts =
-                self.hard_negative_class_counts
-                    .get(&class)
-                    .ok_or(DatasetError::InvalidInput(
-                        "missing_hard_negative_class_counts",
-                    ))?;
-            for split in [Split::Train, Split::Calibration, Split::Test] {
-                if self.package_kind == crate::PackageKind::DevelopmentSubset
-                    && split == Split::Test
-                {
-                    continue;
-                }
-                if !counts.contains_key(&split) {
-                    return Err(DatasetError::InvalidInput(
-                        "missing_hard_negative_split_count",
-                    ));
-                }
+                };
+                let Some(source_proof) = self.source_split_proof_sha256.as_deref() else {
+                    return Err(DatasetError::InvalidInput("invalid_package_source_hashes"));
+                };
+                require_lower_sha256(source_package, "invalid_package_source_hashes")?;
+                require_lower_sha256(source_proof, "invalid_package_source_hashes")?;
             }
         }
 
@@ -341,109 +280,6 @@ impl SplitProof {
                 "invalid_content_manifest_sha256",
             ));
         }
-
-        for split in included_splits {
-            let target = self.target_group_counts[split];
-            let actual = self.actual_group_counts[split];
-            let deviation = self.group_count_deviations[split];
-            if deviation != actual as i64 - target as i64 {
-                return Err(DatasetError::InvalidInput("group_count_deviation_mismatch"));
-            }
-            if self.counts_by_split[split] == 0 && self.package_kind == crate::PackageKind::Full {
-                return Err(DatasetError::SplitLeakage);
-            }
-        }
-        if self.actual_group_counts[&included_splits[0]] == 0
-            || self.actual_group_counts[&included_splits[1]] == 0
-        {
-            return Err(DatasetError::SplitLeakage);
-        }
-        if self.calibration_fit_group_count != self.calibration_fit_component_ids.len() as u64
-            || self.calibration_check_group_count
-                != self.calibration_check_component_ids.len() as u64
-        {
-            return Err(DatasetError::InvalidInput(
-                "calibration_component_count_mismatch",
-            ));
-        }
-        let calibration_ids_overlap = self
-            .calibration_fit_component_ids
-            .iter()
-            .any(|id| self.calibration_check_component_ids.contains(id));
-        if calibration_ids_overlap {
-            return Err(DatasetError::InvalidInput("calibration_component_overlap"));
-        }
-        let mut calibration_ids_seen = BTreeSet::new();
-        for id in self
-            .calibration_fit_component_ids
-            .iter()
-            .chain(self.calibration_check_component_ids.iter())
-        {
-            if !is_component_id(id) {
-                return Err(DatasetError::InvalidInput("invalid_component_id"));
-            }
-            if !calibration_ids_seen.insert(id.as_str()) {
-                return Err(DatasetError::InvalidInput(
-                    "duplicate_calibration_component",
-                ));
-            }
-        }
-        if self.calibration_fit_group_count != self.calibration_check_group_count
-            && self.calibration_fit_group_count != self.calibration_check_group_count + 1
-        {
-            return Err(DatasetError::InvalidInput(
-                "calibration_component_count_mismatch",
-            ));
-        }
-        match self.held_out_unit_kind {
-            Some(_) if self.forced_constraints.held_out_components_to_test == 0 => {
-                return Err(DatasetError::InvalidInput(
-                    "held_out_kind_without_held_out_components",
-                ));
-            }
-            None if self.forced_constraints.held_out_components_to_test != 0 => {
-                return Err(DatasetError::InvalidInput(
-                    "held_out_components_without_kind",
-                ));
-            }
-            _ => {}
-        }
-
-        if !self.zero_crossing_verified {
-            return Err(DatasetError::InvalidInput("zero_crossing_not_verified"));
-        }
-        if self.near_duplicate_edges_crossing_splits != 0 {
-            return Err(DatasetError::InvalidInput(
-                "near_duplicate_edges_cross_splits",
-            ));
-        }
-        if !self.synthetic_train_only_verified {
-            return Err(DatasetError::InvalidInput(
-                "synthetic_train_only_not_verified",
-            ));
-        }
-
-        let mut assigned: BTreeMap<&LeakageUnit, Split> = BTreeMap::new();
-        for (split, units) in &self.unit_assignments {
-            if !included_splits.contains(split) {
-                return Err(DatasetError::InvalidInput("unexpected_split_proof_key"));
-            }
-            if units.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err(DatasetError::InvalidInput("unit_assignments_not_sorted"));
-            }
-            for unit in units {
-                require_present(&unit.id, "empty_leakage_unit_id")?;
-                match assigned.get(unit) {
-                    Some(existing) if existing != split => {
-                        return Err(DatasetError::SplitLeakage);
-                    }
-                    Some(_) => {}
-                    None => {
-                        assigned.insert(unit, *split);
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -453,10 +289,79 @@ impl SplitProof {
     }
 }
 
+pub(crate) fn validate_supplemental_leakage_units(
+    units: &[crate::LeakageUnit],
+) -> Result<(), DatasetError> {
+    if units.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(DatasetError::InvalidInput("leakage_units_not_sorted"));
+    }
+    for unit in units {
+        require_present(&unit.id, "empty_leakage_unit_id")?;
+        if !matches!(
+            unit.kind,
+            LeakageUnitKind::Author
+                | LeakageUnitKind::CopyingCluster
+                | LeakageUnitKind::SharedSourceTemplate
+        ) {
+            return Err(DatasetError::InvalidInput(
+                "derived_leakage_unit_in_metadata",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_component_id(value: &str) -> bool {
     value
         .strip_prefix("component-")
         .is_some_and(is_lower_sha256_hex)
+}
+
+fn canonical_component_member_key(members: &BTreeSet<&str>) -> String {
+    let mut sorted: Vec<&str> = members.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut key = String::new();
+    for id in sorted {
+        key.push_str(&id.len().to_string());
+        key.push(':');
+        key.push_str(id);
+        key.push('|');
+    }
+    key
+}
+
+fn component_priority(policy_version: &str, seed: &str, canonical_key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for bytes in [
+        b"homework-datasets/split/components/v1".as_slice(),
+        &[0],
+        policy_version.as_bytes(),
+        &[0xff],
+        seed.as_bytes(),
+        &[0xfe],
+        canonical_key.as_bytes(),
+    ] {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn register_shared_relationship<'a, K: Ord>(
+    links: &mut BTreeMap<K, &'a str>,
+    key: K,
+    component_id: &'a str,
+) -> Result<(), DatasetError> {
+    match links.get(&key) {
+        Some(existing) if *existing != component_id => Err(DatasetError::SplitLeakage),
+        Some(_) => Ok(()),
+        None => {
+            links.insert(key, component_id);
+            Ok(())
+        }
+    }
 }
 
 /// Offline, hash-sealed evaluation bundle for B-controlled evaluation.
@@ -487,7 +392,10 @@ impl EvaluationBundle {
     /// Validate relational invariants that can be checked from the bundle
     /// alone: every row has metadata and strata, every adjudication resolves,
     /// gold spans resolve to manifest content and hashes, cohorts are covered
-    /// by the authorization, and the split proof agrees with the exchange.
+    /// by the declared scope, components stay within one split and calibration
+    /// part, and proof versions plus full held-out trigger inputs agree with
+    /// the exchange. All allocation and per-class statistics are derived from
+    /// actual payload in memory rather than read from the proof.
     ///
     /// Digest recomputation over serialized artifacts and verification of the
     /// actual raw bytes remain the responsibility of the assembly layer.
@@ -607,14 +515,12 @@ impl EvaluationBundle {
             }
             *actual_counts.entry(row.split).or_insert(0) += 1;
 
-            let left_cohort = left_cohorts
-                .get(row.example_id.as_str())
-                .ok_or(DatasetError::InvalidInput("missing_content_reference"))?;
-            let right_cohort = right_cohorts
-                .get(row.example_id.as_str())
-                .ok_or(DatasetError::InvalidInput("missing_content_reference"))?;
-            if left_cohort != right_cohort && !self.scope.cross_cohort_authorized {
-                return Err(DatasetError::Unauthorized);
+            if !left_cohorts.contains_key(row.example_id.as_str())
+                || !right_cohorts.contains_key(row.example_id.as_str())
+            {
+                return Err(DatasetError::InvalidInput(
+                    "missing_content_reference",
+                ));
             }
 
             if let Some(existing) =
@@ -639,6 +545,7 @@ impl EvaluationBundle {
             if !is_component_id(&metadata.component_id) {
                 return Err(DatasetError::InvalidInput("invalid_component_id"));
             }
+            validate_supplemental_leakage_units(&metadata.leakage_units)?;
             if metadata.synthetic && row.split != Split::Train {
                 return Err(DatasetError::SplitLeakage);
             }
@@ -721,23 +628,67 @@ impl EvaluationBundle {
                 "calibration_partition_key_mismatch",
             ));
         }
-        validate_component_partition_proof(
-            self.exchange.examples.iter().map(|row| {
-                (
-                    row.split,
-                    self.metadata
-                        .get(&row.example_id)
-                        .map(|metadata| metadata.component_id.as_str())
-                        .unwrap_or(""),
-                    if row.split == Split::Calibration {
-                        self.calibration_partition.get(&row.example_id).copied()
-                    } else {
-                        None
-                    },
-                )
-            }),
-            &self.split_proof,
-        )?;
+        validate_component_partition(self.exchange.examples.iter().map(|row| {
+            (
+                row.split,
+                self.metadata
+                    .get(&row.example_id)
+                    .map(|metadata| metadata.component_id.as_str())
+                    .unwrap_or(""),
+                if row.split == Split::Calibration {
+                    self.calibration_partition.get(&row.example_id).copied()
+                } else {
+                    None
+                },
+            )
+        }))?;
+        let mut row_splits: BTreeMap<&str, Split> = BTreeMap::new();
+        let mut row_source_groups: BTreeMap<&str, &str> = BTreeMap::new();
+        for row in &self.exchange.examples {
+            row_splits.insert(row.example_id.as_str(), row.split);
+            row_source_groups.insert(row.example_id.as_str(), row.source_group_id.as_str());
+        }
+        let mut calibration_components: Vec<(&str, u64, &str, &str)> = Vec::new();
+        for (component_id, members) in &component_members {
+            let is_calibration = members
+                .iter()
+                .any(|id| row_splits.get(id).copied() == Some(Split::Calibration));
+            if !is_calibration {
+                continue;
+            }
+            let priority = component_priority(
+                &self.policy_version,
+                &self.seed,
+                &canonical_component_member_key(members),
+            );
+            let min_source_group = members
+                .iter()
+                .filter_map(|id| row_source_groups.get(id).copied())
+                .min()
+                .unwrap_or("");
+            let min_example = members.iter().copied().min().unwrap_or("");
+            calibration_components.push((*component_id, priority, min_source_group, min_example));
+        }
+        calibration_components.sort_by_key(|entry| (entry.1, entry.2, entry.3));
+        let fit_count = (calibration_components.len() as u64).div_ceil(2);
+        for (position, (component_id, _, _, _)) in calibration_components.iter().enumerate() {
+            let expected = if (position as u64) < fit_count {
+                CalibrationPart::Fit
+            } else {
+                CalibrationPart::Check
+            };
+            let Some(members) = component_members.get(*component_id) else {
+                continue;
+            };
+            if members
+                .iter()
+                .any(|member| self.calibration_partition.get(*member).copied() != Some(expected))
+            {
+                return Err(DatasetError::InvalidInput(
+                    "calibration_partition_mismatch",
+                ));
+            }
+        }
         if self
             .content_manifest
             .entries
@@ -747,50 +698,96 @@ impl EvaluationBundle {
             return Err(DatasetError::InvalidInput("orphan_content_reference"));
         }
 
-        let expected_splits: &[Split] =
-            if self.split_proof.package_kind == PackageKind::DevelopmentSubset {
-                &[Split::Train, Split::Calibration]
-            } else {
-                &[Split::Train, Split::Calibration, Split::Test]
-            };
-        for &split in expected_splits {
-            let expected = self
-                .split_proof
-                .counts_by_split
-                .get(&split)
-                .copied()
-                .unwrap_or(0);
-            if expected != actual_counts[&split] {
-                return Err(DatasetError::InvalidInput("split_proof_count_mismatch"));
-            }
-        }
-        let mut expected_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
-            HardNegativeClass::ALL
-                .into_iter()
-                .map(|class| {
-                    (
-                        class,
-                        expected_splits.iter().map(|split| (*split, 0)).collect(),
-                    )
-                })
-                .collect();
+        // Visible relationship endpoints must belong to one component: shared
+        // submission ids, source groups, annotation groups, supplemental typed
+        // leakage units, and equal content hashes. This catches split/partition
+        // leaks that claim distinct component ids without full replay.
+        let mut submission_components: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut source_group_components: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut annotation_group_components: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut leakage_unit_components: BTreeMap<(LeakageUnitKind, &str), &str> =
+            BTreeMap::new();
+        let mut content_hash_components: BTreeMap<&str, &str> = BTreeMap::new();
         for row in &self.exchange.examples {
-            if let Some(class) = self
+            let metadata = self
                 .metadata
                 .get(&row.example_id)
-                .and_then(|metadata| metadata.hard_negative_class)
+                .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+            let component_id = metadata.component_id.as_str();
+            for submission in [row.left_id.as_str(), row.right_id.as_str()] {
+                register_shared_relationship(
+                    &mut submission_components,
+                    submission,
+                    component_id,
+                )?;
+            }
+            register_shared_relationship(
+                &mut source_group_components,
+                row.source_group_id.as_str(),
+                component_id,
+            )?;
+            for unit in &metadata.leakage_units {
+                register_shared_relationship(
+                    &mut leakage_unit_components,
+                    (unit.kind, unit.id.as_str()),
+                    component_id,
+                )?;
+            }
+            let adjudication = self
+                .adjudications
+                .get(&metadata.adjudication_id)
+                .ok_or(DatasetError::InvalidInput("missing_adjudication"))?;
+            if let Some(group_id) = adjudication
+                .group_id
+                .as_deref()
+                .filter(|group_id| is_present(group_id))
             {
-                *expected_class_counts
-                    .get_mut(&class)
-                    .expect("all classes initialized")
-                    .get_mut(&row.split)
-                    .expect("all expected splits initialized") += 1;
+                register_shared_relationship(
+                    &mut annotation_group_components,
+                    group_id,
+                    component_id,
+                )?;
             }
         }
-        if self.split_proof.hard_negative_class_counts != expected_class_counts {
-            return Err(DatasetError::InvalidInput(
-                "hard_negative_class_count_mismatch",
-            ));
+        for entry in &self.content_manifest.entries {
+            let metadata = self
+                .metadata
+                .get(&entry.example_id)
+                .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+            register_shared_relationship(
+                &mut content_hash_components,
+                entry.content_sha256.as_str(),
+                metadata.component_id.as_str(),
+            )?;
+        }
+
+        for split in [Split::Train, Split::Calibration] {
+            if actual_counts.get(&split).copied().unwrap_or(0) == 0 {
+                return Err(DatasetError::SplitLeakage);
+            }
+        }
+        if self.split_proof.package_kind == PackageKind::Full
+            && actual_counts.get(&Split::Test).copied().unwrap_or(0) == 0
+        {
+            return Err(DatasetError::SplitLeakage);
+        }
+        if let Some(held_out_example_ids) = &self.split_proof.held_out_example_ids {
+            let split_by_example: BTreeMap<&str, Split> = self
+                .exchange
+                .examples
+                .iter()
+                .map(|row| (row.example_id.as_str(), row.split))
+                .collect();
+            for example_id in held_out_example_ids {
+                let split = split_by_example
+                    .get(example_id.as_str())
+                    .ok_or(DatasetError::InvalidInput(
+                        "unknown_held_out_example_id",
+                    ))?;
+                if *split != Split::Test {
+                    return Err(DatasetError::SplitLeakage);
+                }
+            }
         }
         Ok(())
     }
@@ -913,7 +910,7 @@ impl EvaluationBundle {
     }
 
     /// Compute SHA-256 over the entire canonical bundle
-    /// (`homework-datasets/canonical-json/v1`), including authorization,
+    /// (`homework-datasets/canonical-json/v1`), including scope,
     /// ontology/policy/seed, exchange, metadata, adjudications, strata, split
     /// proof, and content manifest.
     pub fn compute_bundle_sha256(&self) -> String {

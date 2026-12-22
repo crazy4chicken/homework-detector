@@ -1,76 +1,11 @@
 {
-  "fixture_id": "m1-synthetic-development",
+  "schema_version": "2",
   "fixture_version": "1.0.0",
-  "fixture_directory": "m1-synthetic-v1",
-  "status": "development-only",
-  "synthetic": true,
-  "real_content": false,
-  "synthetic_scope_note": "Pure synthetic development-only fixture; not real data and not M1/M2 acceptance evidence.",
-  "generation_provenance": {
-    "generator_name": "homework-datasets/m1-synthetic-fixture-generator/1",
-    "generator_source": "datasets/src/bin/generate-m1-fixture.rs",
-    "generator_source_sha256": "1c7ca01afdb05856a6d8b7c035da3b92eab9514cca9309dfe27833fb2cfe0fda",
-    "command": "cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture -- --write",
-    "deterministic": true,
-    "seed": "not_applicable_deterministic_procedural_generator",
-    "generated_on": "2026-12-21",
-    "method": "Every synthetic submission body, identifier, label, rationale, supporting span, and hash was produced procedurally by the generator source named above. No real student submissions, author identities, identity mappings, or external texts were used."
-  },
   "ontology_version": "homework-ontology/1",
-  "label_values": ["copying_positive", "shared_source_negative", "permitted_collaboration_negative", "unrelated_negative", "uncertain"],
-  "hard_negative_values": ["StarterFileOrTemplate", "CommonLibraryOrBoilerplate", "CitedOrLicensedMaterial", "PermittedGroupWork", "PriorYearAuthorizedReuse", "GeneratedCode"],
-  "splits_present": ["train"],
-  "synthetic_split_rule": "All rows are synthetic and pinned to train; no calibration or test rows exist in this fixture (REQ-031).",
-  "usage_restrictions": [
-    "development-only: debug and development measurement only",
-    "never sole evidence of effectiveness and not for formal evaluation claims",
-    "not calibration and not test data",
-    "contains no locked-test content, locked-test labels, locked-test gold spans, or resolver access",
-    "no real student data, identity mappings, or external texts"
-  ],
-  "contents": {
-    "exchange": "exchange.json",
-    "companion_metadata": "companion_metadata.json",
-    "adjudications": "adjudications.json",
-    "content_manifest": "content_manifest.json",
-    "content_root": "content",
-    "readme": "README.md"
-  },
-  "counts": {
-    "total_examples": 19,
-    "total_submissions": 38,
-    "total_content_files": 38,
-    "examples_by_label": {
-      "copying_positive": 3,
-      "permitted_collaboration_negative": 2,
-      "shared_source_negative": 9,
-      "uncertain": 2,
-      "unrelated_negative": 3
-    },
-    "examples_by_hard_negative_class": {
-      "CitedOrLicensedMaterial": 2,
-      "CommonLibraryOrBoilerplate": 2,
-      "GeneratedCode": 1,
-      "PermittedGroupWork": 2,
-      "PriorYearAuthorizedReuse": 2,
-      "StarterFileOrTemplate": 2,
-      "none": 8
-    },
-    "examples_by_modality": {
-      "code": 9,
-      "text": 10
-    },
-    "examples_by_language": {
-      "en": 17,
-      "zh-CN": 2
-    }
-  },
   "artifact_sha256": {
-    "exchange.json": "e2df7286631cc0f83800262e9c010df24fe7cd95f57710612c4579892cd8774c",
+    "adjudications.json": "0a5564be432ea37837970379a42c777901bdbc94c834f862638420927357e42b",
     "companion_metadata.json": "0ed4e7b40779a41ebb327df8f17d148052992cf274c953a5b8e801b2768ecccf",
-    "adjudications.json": "8f82f4025dbda94cc9466c6fec9680605ad8bcbe9db3b7357a1c30a12c2e1044",
     "content_manifest.json": "84d68291f78f66d4c6ce2005cb904c33c726911bcc05671f92fb4bf5fb28215c",
-    "checksum_note": "SHA-256 over the exact bytes of this fixture file; all content is synthetic."
-  },
-  "artifact_hash_verification": "Recompute SHA-256 over the exact bytes of each named file to verify this manifest; the manifest does not contain its own hash."
+    "exchange.json": "e2df7286631cc0f83800262e9c010df24fe7cd95f57710612c4579892cd8774c"
+  }
 }

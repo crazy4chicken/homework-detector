@@ -195,10 +195,6 @@ def build_development_fixture() -> dict[str, Any]:
         "schema": FIXTURE_SCHEMA,
         "fixture_id": FIXTURE_ID,
         "synthetic": True,
-        "description": (
-            "Deterministic synthetic development fixture. No real student content, "
-            "no locked-test data, no authorized dataset claim."
-        ),
         "tolerance": dict(TOLERANCE),
         "submissions": {
             submission_id: {"media_type": media_type, "text": text}
@@ -210,9 +206,5 @@ def build_development_fixture() -> dict[str, Any]:
         "assignments": assignments,
         "calibration_parts": calibration_parts,
         "evidence": evidence,
-        "split_proof": {
-            "kind": "synthetic-fixture",
-            "note": "not a real custody record; synthetic development fixture only",
-        },
         "expected": {},
     }

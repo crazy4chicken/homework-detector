@@ -61,6 +61,9 @@ def run_encoder_smoke(
     encoder: HashingEncoder | None = None,
 ) -> dict[str, Any]:
     """Run structural encoder smoke on pilot files; return structural summary."""
+    from .development_package import preflight_development_subset
+
+    preflight = preflight_development_subset(resolver)
     if encoder is None:
         directory = Path(artifact_dir) if artifact_dir is not None else None
         if directory is None:
@@ -68,7 +71,7 @@ def run_encoder_smoke(
 
             directory = default_artifact_dir()
         encoder = load_encoder(directory / "encoder.json")
-    file_ids = resolver.file_ids()
+    file_ids = preflight.visible_file_ids
     chunks: list[Chunk] = []
     files_read = 0
     for file_id in file_ids:

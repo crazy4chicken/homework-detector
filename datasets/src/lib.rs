@@ -29,14 +29,15 @@ pub use bundle::{
     PACKAGE_PROJECTION_VERSION, PackageProjection, PackageProofBinding, SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
-pub use fixture::{DevelopmentFixture, FixtureManifest, GenerationProvenance};
+pub use fixture::{DevelopmentFixture, FixtureManifest, FixtureMetadata};
 pub use ingestor::DefaultDatasetIngestor;
 pub use near_duplicate::{
     NearDuplicateEdge, NearDuplicateResult, detect_near_duplicates, normalized_stripped_sequence,
 };
 pub use package::{
-    ConflictResolutionRecord, MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES,
-    PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
+    ConflictResolutionRecord, DEVELOPMENT_SUBSET_SCHEMA_VERSION, MAX_DECODED_BYTES_PER_FILE,
+    MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES, PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord,
+    PackageCompanionRecord, PackageDigestManifest,
     PackageFileReference, PackageManifest, PackageSubmission, PackageSummary,
     annotations_to_json_string, build_full_package_files, companion_metadata_to_json_string,
     read_package_files, validate_annotations_and_companion,
@@ -97,10 +98,8 @@ impl PackageKind {
 /// Assignment/cohort data scope for ingesting labeled examples (REQ-006, REQ-046).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatasetScope {
-    pub scope_id: String,
     pub assignment_id: String,
     pub cohort_ids: Vec<String>,
-    pub cross_cohort_authorized: bool,
 }
 
 /// Exact label ontology (REQ-027).
@@ -202,8 +201,6 @@ pub struct SupportingSpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adjudication {
     pub adjudication_id: String,
-    pub adjudicator: String,
-    pub adjudicated_on: String,
     pub definition_version: String,
     pub rationale: String,
     pub supporting_spans: Vec<SupportingSpan>,
@@ -291,6 +288,7 @@ pub struct ExampleMetadata {
     pub synthetic: bool,
     pub adjudication_id: String,
     pub component_id: String,
+    pub leakage_units: Vec<LeakageUnit>,
 }
 
 /// Typed split result carrying the exchange, applied policy provenance, and

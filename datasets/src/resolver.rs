@@ -1,8 +1,8 @@
 //! Authorized immutable-content resolver port and reference adapters.
 //!
-//! The resolver is an evaluation-workspace component. It verifies active scope,
-//! immutable content hashes, byte lengths, UTF-8, and requested ranges before
-//! returning exact raw bytes or excerpts.
+//! The resolver is an evaluation-workspace component. It verifies the active
+//! assignment/cohort grouping scope, immutable content hashes, byte lengths,
+//! UTF-8, and requested ranges before returning exact raw bytes or excerpts.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,7 +33,7 @@ pub struct ContentRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedContent {
     pub bytes: Vec<u8>,
-    pub scope_id: String,
+    pub assignment_id: String,
     pub example_id: String,
     pub side: Side,
     pub file_id: String,
@@ -52,7 +52,7 @@ pub enum AccessDecision {
 /// Access-log entry recording request identifiers and decision metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentAccessLogEntry {
-    pub scope_id: String,
+    pub assignment_id: String,
     pub example_id: String,
     pub side: Side,
     pub file_id: String,
@@ -64,10 +64,10 @@ pub struct ContentAccessLogEntry {
 
 /// Port for authorized immutable content resolution.
 ///
-/// Implementations verify the active authorization scope, the immutable
-/// content hash, byte length, UTF-8, and the requested offsets; return only the
-/// requested bytes or excerpt with verified provenance; and record every
-/// access with request identifiers and decision metadata.
+/// Implementations verify the active assignment/cohort grouping scope, the
+/// immutable content hash, byte length, UTF-8, and the requested offsets;
+/// return only the requested bytes or excerpt with verified provenance; and
+/// record every access with request identifiers and decision metadata.
 pub trait AuthorizedContentResolver {
     fn resolve(
         &mut self,
@@ -208,6 +208,44 @@ impl PackageAuthorizedContentResolver {
         allow_test: bool,
     ) -> Result<Self, DatasetError> {
         let scope = &decoded.manifest.scope;
+        if !allow_test {
+            if decoded.manifest.package_kind != PackageKind::DevelopmentSubset {
+                return Err(DatasetError::InvalidInput(
+                    "full_package_in_development_projection",
+                ));
+            }
+            if decoded
+                .exchange
+                .examples
+                .iter()
+                .any(|row| row.split == Split::Test)
+            {
+                return Err(DatasetError::InvalidInput(
+                    "test_split_in_development_projection",
+                ));
+            }
+            if decoded.split_proof.held_out_example_ids.is_some() {
+                return Err(DatasetError::InvalidInput(
+                    "held_out_example_ids_in_development_projection",
+                ));
+            }
+            let visible_ids: BTreeSet<&str> = decoded
+                .exchange
+                .examples
+                .iter()
+                .map(|row| row.example_id.as_str())
+                .collect();
+            if decoded
+                .content_manifest
+                .entries
+                .iter()
+                .any(|entry| !visible_ids.contains(entry.example_id.as_str()))
+            {
+                return Err(DatasetError::InvalidInput(
+                    "test_content_reference_in_development_projection",
+                ));
+            }
+        }
         let allow_test = allow_test && decoded.manifest.package_kind == PackageKind::Full;
         let cohorts: BTreeSet<&str> = scope.cohort_ids.iter().map(String::as_str).collect();
         let submissions: BTreeMap<&str, &PackageSubmission> = decoded
@@ -235,9 +273,6 @@ impl PackageAuthorizedContentResolver {
                 {
                     return Err(DatasetError::Unauthorized);
                 }
-            }
-            if left.cohort_id != right.cohort_id && !scope.cross_cohort_authorized {
-                return Err(DatasetError::Unauthorized);
             }
             let mut stored_files = Vec::new();
             for entry in decoded
@@ -351,9 +386,6 @@ fn resolve_inner(
     {
         return Err(DatasetError::Unauthorized);
     }
-    if example.left_cohort_id != example.right_cohort_id && !authorization.cross_cohort_authorized {
-        return Err(DatasetError::Unauthorized);
-    }
 
     let file = example
         .files
@@ -382,7 +414,7 @@ fn resolve_inner(
     let end = end_byte as usize;
     Ok(ResolvedContent {
         bytes: file.bytes[start..end].to_vec(),
-        scope_id: authorization.scope_id.clone(),
+        assignment_id: authorization.assignment_id.clone(),
         example_id: example.example_id.clone(),
         side: file.side,
         file_id: file.file_id.clone(),
@@ -434,9 +466,6 @@ fn resolve_package_inner(
     {
         return Err(DatasetError::Unauthorized);
     }
-    if example.left_cohort_id != example.right_cohort_id && !authorization.cross_cohort_authorized {
-        return Err(DatasetError::Unauthorized);
-    }
 
     let expected_submission = match request.side {
         Side::Left => example.left_id.as_str(),
@@ -476,7 +505,7 @@ fn resolve_package_inner(
     let end = end_byte as usize;
     Ok(ResolvedContent {
         bytes: file.bytes[start..end].to_vec(),
-        scope_id: authorization.scope_id.clone(),
+        assignment_id: authorization.assignment_id.clone(),
         example_id: request.example_id.clone(),
         side: file.side,
         file_id: file.file_id.clone(),
@@ -522,7 +551,7 @@ impl InMemoryAuthorizedContentResolver {
             Err(error) => (AccessDecision::Denied, denial_reason(error)),
         };
         self.access_log.push(ContentAccessLogEntry {
-            scope_id: authorization.scope_id.clone(),
+            assignment_id: authorization.assignment_id.clone(),
             example_id: request.example_id.clone(),
             side: request.side,
             file_id: request.file_id.clone(),
@@ -552,7 +581,7 @@ impl AuthorizedContentResolver for PackageAuthorizedContentResolver {
             Err(error) => (AccessDecision::Denied, denial_reason(error)),
         };
         self.access_log.push(ContentAccessLogEntry {
-            scope_id: authorization.scope_id.clone(),
+            assignment_id: authorization.assignment_id.clone(),
             example_id: request.example_id.clone(),
             side: request.side,
             file_id: request.file_id.clone(),

@@ -1,10 +1,10 @@
-# M0-B2 Technical Note — Authorization Scope and Offline Content Resolver
+# M0-B2 Technical Note — Package Grouping Keys and Offline Content Resolver
 
-Technical note for the B-owned offline content resolver and repository data boundary, complementing the [M0-B1 technical note](M0-B1-authorized-data-custody-and-evaluation-protocol.md). Canonical requirements: [datasets.spec.md](../datasets.spec.md) and [architecture.spec.md](../../architecture.spec.md). Runtime authorization and scope controls remain owned by those specs; this note records technical resolver and repository facts only.
+Technical note for the B-owned offline content resolver and repository data boundary, complementing the [M0-B1 technical note](M0-B1-authorized-data-custody-and-evaluation-protocol.md). Canonical requirements: [datasets.spec.md](../datasets.spec.md) and [architecture.spec.md](../../architecture.spec.md). Package grouping-key rules and resolver checks remain owned by those specs; this note records technical resolver and repository facts only.
 
-## 1. Runtime scope and repository data boundary
+## 1. Grouping keys and repository data boundary
 
-- `DatasetScope` is enforced at runtime: `assignment_id`, covered `cohort_ids`, and `cross_cohort_authorized` are checked; requests without matching scope or with uncovered cohorts are refused with typed reason codes and no raw content. Cross-cohort access requires `cross_cohort_authorized = true` and full cohort coverage. No approval actor, grant, retention-expiry, or revocation field is part of the scope.
+- `DatasetScope` declares exact assignment and cohort grouping keys (`assignment_id`, covered `cohort_ids`) and is not an authorization mechanism. There is no `cross_cohort_authorized` flag and no standalone redundant `scope_id`. Requests whose example, row, or file assignment/cohort keys are not covered by the declared grouping keys are refused with typed reason codes and no raw content. No approval actor, grant, retention-expiry, or revocation field is part of the scope.
 - All datasets, samples, fixtures, splits, excerpts, and evidence are public data and may be committed to the repository and redistributed without approval, ledger, grant, custody, retention, or deletion gates. Credentials, tokens, and secrets are never committed.
 - Packages and records use opaque submission IDs and optional author keys; credentials, tokens, and secrets are never included. Identifiers and author keys are never model features and may be used only for grouping, stratification, calibration scope, or audit.
 - Errors carry stable typed reason codes and never expose secrets, tokens, credentials, stack traces, or internal diagnostics.
@@ -12,9 +12,10 @@ Technical note for the B-owned offline content resolver and repository data boun
 
 ## 2. Offline content resolver checks
 
-The B-controlled `AuthorizedContentResolver` is distinct from A's standalone read-only Python M1 pilot resolver. Before returning bytes it verifies:
+The B-owned offline content resolver is distinct from A's standalone read-only Python M1 pilot resolver. Before returning bytes it verifies:
 
-- active `DatasetScope` scope (assignment, cohort coverage, cross-cohort flag);
+- active declared assignment/cohort grouping keys cover the requested package row and file (cohorts and assignment are exact grouping keys, not authorization; there is no cross-cohort authorization flag);
+- the lean package schema and versions defined in [datasets.spec.md](../datasets.spec.md), rejecting unknown or old keys and versions (including null) with no fallback;
 - the file-aware example/side/file reference and expected `content_sha256` against immutable raw bytes;
 - UTF-8 validity of returned content;
 - path safety: only package-relative canonical paths; absolute paths, `..` traversal, symlink escapes, unknown files, and out-of-scope files are rejected;

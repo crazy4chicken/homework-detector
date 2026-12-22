@@ -14,16 +14,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const FIXTURE_ID: &str = "m1-synthetic-development-v2";
 const FIXTURE_VERSION: &str = "1.0.0";
 const FIXTURE_DIRECTORY: &str = "m1-synthetic-v2";
 const ONTOLOGY_VERSION: &str = "homework-ontology/1";
-const DECISION_DATE: &str = "2026-12-21";
-const ADJUDICATOR: &str = "synthetic-fixture-generator";
-const GENERATOR_NAME: &str = "homework-datasets/m1-synthetic-fixture-generator-v2/1";
-const GENERATOR_SOURCE_RELATIVE: &str = "datasets/src/bin/generate-m1-fixture-v2.rs";
-const CHECKSUM_NOTE: &str =
-    "SHA-256 over the exact bytes of this fixture file; all content is synthetic.";
+const SCHEMA_VERSION: &str = "2";
 
 struct Scenario {
     label: &'static str,
@@ -1015,14 +1009,6 @@ fn render_adjudications(entries: &[AdjudicationOut]) -> String {
             json_string(&entry.adjudication_id)
         ));
         output.push_str(&format!(
-            "    \"adjudicator\": {},\n",
-            json_string(ADJUDICATOR)
-        ));
-        output.push_str(&format!(
-            "    \"adjudicated_on\": {},\n",
-            json_string(DECISION_DATE)
-        ));
-        output.push_str(&format!(
             "    \"definition_version\": {},\n",
             json_string(ONTOLOGY_VERSION)
         ));
@@ -1146,109 +1132,6 @@ fn render_strata(scenarios: &[Scenario]) -> String {
     output
 }
 
-fn render_string_counts(counts: &BTreeMap<&str, usize>) -> String {
-    let mut output = String::new();
-    for (index, (key, value)) in counts.iter().enumerate() {
-        output.push_str(&json_string(key));
-        output.push_str(": ");
-        output.push_str(&value.to_string());
-        if index + 1 < counts.len() {
-            output.push(',');
-        }
-        output.push('\n');
-    }
-    output
-}
-
-fn add_count(counts: &mut BTreeMap<&'static str, usize>, key: &'static str) {
-    *counts.entry(key).or_insert(0) += 1;
-}
-
-fn push_count_object(output: &mut String, name: &str, counts: &BTreeMap<&str, usize>) {
-    output.push_str(&format!("    \"{name}\": {{\n"));
-    for line in render_string_counts(counts).lines() {
-        output.push_str("      ");
-        output.push_str(line);
-        output.push('\n');
-    }
-    output.push_str("    },\n");
-}
-
-fn render_readme() -> &'static str {
-    r##"# m1-synthetic-v2 —— 扩展的纯合成开发夹具
-
-状态：**仅用于开发，全部内容均为合成内容**。本补充夹具扩展了纯合成开发夹具，并非真实数据，也不能作为 M1/M2 验收证据。它不会替换或修改 `m1-synthetic-v1`。
-
-每一行均为 `synthetic = true` 且 `split = train`。其中不包含真实提交，没有校准行或测试行，不包含锁定测试内容，也不提供解析器访问权限。不得将其作为有效性的唯一证据，不得报告为正式评估结果，也不得用于校准或阈值拟合。本夹具仅用于通过 `uv` 独立进行模型开发和调试，以及仅限开发阶段的结构检查。
-
-## 相对于 m1-synthetic-v1 的新增内容
-
-- 22 个新示例 / 44 个原创合成内容文件。
-- 模态：文本、代码，以及 Markdown 与代码混合的示例。
-- 语言：英语（`en`）、西班牙语（`es`）、简体中文（`zh-CN`）和日语（`ja`）。
-- 边界情形：共享段落靠近末尾的长文本、长代码文件、极短的单句示例和微型函数示例、全文完全重复的一对示例，以及共享片段中包含多字节 UTF-8 标点或表情符号的示例。
-- 为每个示例提供完整的合成 `strata.json` 标签（`modality`、`language`、`length_regime`、`cohort_size_regime`、`group_size_regime`、`assignment_family`）。这些标签是开发者为覆盖不同切片键而选择的，并不代表真实的 cohort 属性。
-
-## 文件
-
-- `manifest.json` —— 标识、生成来源、计数和哈希。
-- `exchange.json` —— 仅包含保持不变的六字段 exchange 行：`example_id`、`left_id`、`right_id`、`label`、`split`、`source_group_id`。
-- `companion_metadata.json` —— 以 `example_id` 为键的映射，包含 `hard_negative_class`（或 `null`）、`synthetic` 和 `adjudication_id`。
-- `adjudications.json` —— 以 `adjudication_id` 为键的合成标注，包含带有原始 UTF-8 字节偏移的 gold 风格支撑片段。裁决者是生成器而非人工。
-- `content_manifest.json` —— 列出生成文件及其路径、媒体类型、语言、内容 SHA-256、字节长度和 `synthetic = true`。
-- `strata.json` —— 以 `example_id` 为键的逐示例合成切片标签。
-- `content/` —— 原始的合成文本、代码和混合 Markdown 文件。
-
-## 使用模型 `uv` 工作流加载
-
-在 `model/` 目录下执行 `uv sync --locked` 后运行：
-
-```python
-import json
-from pathlib import Path
-
-from homework_model import CompanionMetadata, DatasetExample, HardNegativeClass, Label, Split
-
-fixture = Path("../datasets/fixtures/m1-synthetic-v2")
-rows = json.loads((fixture / "exchange.json").read_text(encoding="utf-8"))["examples"]
-examples = [
-    DatasetExample(
-        example_id=row["example_id"],
-        left_id=row["left_id"],
-        right_id=row["right_id"],
-        label=Label(row["label"]),
-        split=Split(row["split"]),
-        source_group_id=row["source_group_id"],
-    )
-    for row in rows
-]
-raw_meta = json.loads((fixture / "companion_metadata.json").read_text(encoding="utf-8"))
-companion = {
-    key: CompanionMetadata(
-        hard_negative_class=(
-            HardNegativeClass(value["hard_negative_class"])
-            if value["hard_negative_class"] is not None
-            else None
-        ),
-        synthetic=value["synthetic"],
-        adjudication_id=value["adjudication_id"],
-    )
-    for key, value in raw_meta.items()
-}
-strata = json.loads((fixture / "strata.json").read_text(encoding="utf-8"))
-```
-
-## 重新生成与检查
-
-在仓库根目录执行：
-
-```text
-cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --write
-cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --check
-```
-"##
-}
-
 fn expected_fixture_files() -> BTreeMap<String, String> {
     let mut generated: BTreeMap<String, String> = BTreeMap::new();
     let scenarios = scenarios();
@@ -1256,14 +1139,6 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
     let mut metadata = Vec::new();
     let mut adjudications = Vec::new();
     let mut file_entries = Vec::new();
-    let mut label_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut hard_negative_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut modality_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut language_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut length_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut cohort_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut group_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut family_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
     for (index, scenario) in scenarios.iter().enumerate() {
         let number = index + 1;
@@ -1358,17 +1233,6 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
             byte_length: scenario.right.len(),
         });
 
-        add_count(&mut label_counts, scenario.label);
-        add_count(
-            &mut hard_negative_counts,
-            scenario.hard_negative.unwrap_or("none"),
-        );
-        add_count(&mut modality_counts, scenario.modality);
-        add_count(&mut language_counts, scenario.language);
-        add_count(&mut length_counts, scenario.length_regime);
-        add_count(&mut cohort_counts, scenario.cohort_size_regime);
-        add_count(&mut group_counts, scenario.group_size_regime);
-        add_count(&mut family_counts, scenario.assignment_family);
     }
 
     let exchange = render_exchange(&rows);
@@ -1383,153 +1247,41 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
     let content_manifest_sha = sha256_hex(content_manifest.as_bytes());
     let strata_sha = sha256_hex(strata.as_bytes());
 
-    let source_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("bin")
-        .join("generate-m1-fixture-v2.rs");
-    let source_bytes = fs::read(&source_path).expect("v2 generator source must be readable");
-    // Hash a canonical LF representation so a checkout with CRLF line endings
-    // can still verify the same fixture.
-    let source_text =
-        String::from_utf8(source_bytes).expect("v2 generator source must be UTF-8 text");
-    let source_sha = sha256_hex(source_text.replace("\r\n", "\n").as_bytes());
-
     let mut manifest = String::from("{\n");
-    manifest.push_str(&format!("  \"fixture_id\": {},\n", json_string(FIXTURE_ID)));
+    manifest.push_str(&format!(
+        "  \"schema_version\": {},\n",
+        json_string(SCHEMA_VERSION)
+    ));
     manifest.push_str(&format!(
         "  \"fixture_version\": {},\n",
         json_string(FIXTURE_VERSION)
     ));
     manifest.push_str(&format!(
-        "  \"fixture_directory\": {},\n",
-        json_string(FIXTURE_DIRECTORY)
-    ));
-    manifest.push_str("  \"status\": \"development-only\",\n");
-    manifest.push_str("  \"synthetic\": true,\n");
-    manifest.push_str("  \"real_content\": false,\n");
-    manifest.push_str("  \"synthetic_scope_note\": \"Pure synthetic development-only fixture; not real data and not M1/M2 acceptance evidence.\",\n");
-    manifest.push_str("  \"relationship_to_v1\": \"Independent supplementary synthetic development fixture; does not replace or modify m1-synthetic-v1.\",\n");
-    manifest.push_str("  \"generation_provenance\": {\n");
-    manifest.push_str(&format!(
-        "    \"generator_name\": {},\n",
-        json_string(GENERATOR_NAME)
-    ));
-    manifest.push_str(&format!(
-        "    \"generator_source\": {},\n",
-        json_string(GENERATOR_SOURCE_RELATIVE)
-    ));
-    manifest.push_str(&format!(
-        "    \"generator_source_sha256\": {},\n",
-        json_string(&source_sha)
-    ));
-    manifest.push_str("    \"command\": \"cargo run --manifest-path datasets/Cargo.toml --bin generate-m1-fixture-v2 -- --write\",\n");
-    manifest.push_str("    \"deterministic\": true,\n");
-    manifest.push_str("    \"seed\": \"not_applicable_deterministic_procedural_generator\",\n");
-    manifest.push_str(&format!(
-        "    \"generated_on\": {},\n",
-        json_string(DECISION_DATE)
-    ));
-    manifest.push_str("    \"method\": \"Every synthetic submission body, identifier, label, rationale, supporting span, strata tag, and hash was produced procedurally by the generator source named above. No real student submissions, author identities, identity mappings, or external texts were used.\"\n");
-    manifest.push_str("  },\n");
-    manifest.push_str(&format!(
         "  \"ontology_version\": {},\n",
         json_string(ONTOLOGY_VERSION)
     ));
-    manifest.push_str("  \"label_values\": [\"copying_positive\", \"shared_source_negative\", \"permitted_collaboration_negative\", \"unrelated_negative\", \"uncertain\"],\n");
-    manifest.push_str("  \"hard_negative_values\": [\"StarterFileOrTemplate\", \"CommonLibraryOrBoilerplate\", \"CitedOrLicensedMaterial\", \"PermittedGroupWork\", \"PriorYearAuthorizedReuse\", \"GeneratedCode\"],\n");
-    manifest.push_str("  \"splits_present\": [\"train\"],\n");
-    manifest.push_str("  \"synthetic_split_rule\": \"All rows are synthetic and pinned to train; no calibration or test rows exist in this fixture (REQ-031).\",\n");
-    manifest.push_str("  \"coverage_features\": [\n");
-    manifest.push_str("    \"22 supplementary synthetic examples covering text, code, and mixed Markdown-with-code\",\n");
-    manifest.push_str("    \"languages en, es, zh-CN, ja\",\n");
-    manifest.push_str("    \"long text and long code boundary examples\",\n");
-    manifest.push_str("    \"very short single-sentence and tiny-function boundary examples\",\n");
-    manifest.push_str("    \"exact-duplicate full-content boundary example\",\n");
-    manifest.push_str("    \"UTF-8 multibyte punctuation and emoji inside a shared span\",\n");
-    manifest.push_str("    \"per-example synthetic ExampleStratum tags in strata.json\"\n");
-    manifest.push_str("  ],\n");
-    manifest.push_str("  \"usage_restrictions\": [\n");
-    manifest.push_str("    \"development-only: debug and development measurement only\",\n");
-    manifest.push_str(
-        "    \"never sole evidence of effectiveness and not for formal evaluation claims\",\n",
-    );
-    manifest.push_str("    \"not calibration and not test data\",\n");
-    manifest.push_str("    \"contains no locked-test content, locked-test labels, locked-test gold spans, or resolver access\",\n");
-    manifest.push_str("    \"no real student data, identity mappings, or external texts\"\n");
-    manifest.push_str("  ],\n");
-    manifest.push_str("  \"contents\": {\n");
-    manifest.push_str("    \"exchange\": \"exchange.json\",\n");
-    manifest.push_str("    \"companion_metadata\": \"companion_metadata.json\",\n");
-    manifest.push_str("    \"adjudications\": \"adjudications.json\",\n");
-    manifest.push_str("    \"content_manifest\": \"content_manifest.json\",\n");
-    manifest.push_str("    \"strata\": \"strata.json\",\n");
-    manifest.push_str("    \"content_root\": \"content\",\n");
-    manifest.push_str("    \"readme\": \"README.md\"\n");
-    manifest.push_str("  },\n");
-    manifest.push_str("  \"counts\": {\n");
-    manifest.push_str(&format!("    \"total_examples\": {},\n", rows.len()));
-    manifest.push_str(&format!(
-        "    \"total_submissions\": {},\n",
-        file_entries.len()
-    ));
-    manifest.push_str(&format!(
-        "    \"total_content_files\": {},\n",
-        file_entries.len()
-    ));
-    push_count_object(&mut manifest, "examples_by_label", &label_counts);
-    push_count_object(
-        &mut manifest,
-        "examples_by_hard_negative_class",
-        &hard_negative_counts,
-    );
-    push_count_object(&mut manifest, "examples_by_modality", &modality_counts);
-    push_count_object(&mut manifest, "examples_by_language", &language_counts);
-    push_count_object(&mut manifest, "examples_by_length_regime", &length_counts);
-    push_count_object(
-        &mut manifest,
-        "examples_by_cohort_size_regime",
-        &cohort_counts,
-    );
-    push_count_object(
-        &mut manifest,
-        "examples_by_group_size_regime",
-        &group_counts,
-    );
-    push_count_object(
-        &mut manifest,
-        "examples_by_assignment_family",
-        &family_counts,
-    );
-    manifest.pop();
-    manifest.pop();
-    manifest.push_str("\n  },\n");
     manifest.push_str("  \"artifact_sha256\": {\n");
     manifest.push_str(&format!(
-        "    \"exchange.json\": {},\n",
-        json_string(&exchange_sha)
+        "    \"adjudications.json\": {},\n",
+        json_string(&adjudications_sha)
     ));
     manifest.push_str(&format!(
         "    \"companion_metadata.json\": {},\n",
         json_string(&companion_sha)
     ));
     manifest.push_str(&format!(
-        "    \"adjudications.json\": {},\n",
-        json_string(&adjudications_sha)
-    ));
-    manifest.push_str(&format!(
         "    \"content_manifest.json\": {},\n",
         json_string(&content_manifest_sha)
     ));
     manifest.push_str(&format!(
-        "    \"strata.json\": {},\n",
-        json_string(&strata_sha)
+        "    \"exchange.json\": {},\n",
+        json_string(&exchange_sha)
     ));
     manifest.push_str(&format!(
-        "    \"checksum_note\": {}\n",
-        json_string(CHECKSUM_NOTE)
+        "    \"strata.json\": {}\n",
+        json_string(&strata_sha)
     ));
-    manifest.push_str("  },\n");
-    manifest.push_str("  \"artifact_hash_verification\": \"Recompute SHA-256 over the exact bytes of each named file to verify this manifest; the manifest does not contain its own hash.\"\n");
+    manifest.push_str("  }\n");
     manifest.push_str("}\n");
 
     generated.insert("manifest.json".to_owned(), manifest);
@@ -1538,7 +1290,6 @@ fn expected_fixture_files() -> BTreeMap<String, String> {
     generated.insert("adjudications.json".to_owned(), adjudication_text);
     generated.insert("content_manifest.json".to_owned(), content_manifest);
     generated.insert("strata.json".to_owned(), strata);
-    generated.insert("README.md".to_owned(), render_readme().to_owned());
     generated
 }
 
@@ -1673,7 +1424,7 @@ mod tests {
     #[test]
     fn committed_fixture_matches_deterministic_generator() {
         let expected = expected_fixture_files();
-        assert_eq!(expected.len(), 51);
+        assert_eq!(expected.len(), 50);
         assert!(expected.contains_key("manifest.json"));
         assert!(expected.contains_key("strata.json"));
         check_fixture(&expected, &output_directory())

@@ -34,13 +34,13 @@ use homework_datasets::{
     Adjudication, AuthorizedContentResolver, CalibrationPart, ConflictResolutionRecord,
     ContentAccessLogEntry, ContentManifest, ContentManifestEntry, ContentRequest, DatasetError,
     DatasetScope, DatasetSplitExchange, DecodedPackage, EvaluationBundle, ExampleStratum,
-    ForcedConstraints,
-    GenerationProvenance, HardNegativeClass, InMemoryAuthorizedContentResolver, Label, LeakageUnit,
-    LeakageUnitKind, NEAR_DUPLICATE_VERSION, PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord,
-    PackageCompanionRecord, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
-    ProjectedPackage, ResolvedContent, Side, Split, SplitExample, SplitProof, StoredContentFile,
-    StoredExampleContent, SupportingSpan, build_development_subset_files, build_full_package_files,
-    decode_package_files, project_development_package_files, project_package_files,
+    HardNegativeClass, InMemoryAuthorizedContentResolver, Label, LeakageUnit, LeakageUnitKind,
+    NEAR_DUPLICATE_VERSION, PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord,
+    PackageFileReference, PackageKind, PackageManifest, PackageSubmission, ProjectedPackage,
+    ResolvedContent, Side, Split, SplitExample, SplitProof, StoredContentFile,
+    StoredExampleContent, SupportingSpan, build_development_subset_files,
+    build_full_package_files, decode_package_files, detect_near_duplicates,
+    project_development_package_files, project_package_files,
 };
 
 use super::{
@@ -49,15 +49,15 @@ use super::{
 };
 
 pub const FIXTURE_RELATIVE_DIR: &str = "../datasets/fixtures/m1-synthetic-v2";
-pub const FIXTURE_ID: &str = "m1-synthetic-development-v2";
+pub const FIXTURE_VERSION: &str = "1.0.0";
 pub const BUNDLE_ID: &str = "m1-synthetic-evaluation-bundle";
-pub const BUNDLE_SCOPE_ID: &str = "m1-synthetic-evaluation-scope-v1";
 pub const SPLIT_POLICY_VERSION: &str = "grouped-split/1";
 pub const SPLIT_SEED: &str = "m1-synthetic-development-seed-v1";
 pub const PACKAGE_ID: &str = "m1-synthetic-development-package";
 pub const PACKAGE_VERSION: &str = "1.0.0";
 pub const DEVELOPMENT_SUBSET_ID: &str = "m1-synthetic-development-subset";
 pub const DEVELOPMENT_SUBSET_VERSION: &str = "1.0.1";
+pub const DEVELOPMENT_SUBSET_SCHEMA_VERSION: &str = "2";
 
 /// Convenience example ids exercised by boundary tests.
 pub const REVERSED_PAIR_EXAMPLE: &str = "syn2-ex-001";
@@ -116,8 +116,6 @@ fn parse_py_adjudication(value: &Bound<'_, PyAny>) -> PyResult<Adjudication> {
     }
     Ok(Adjudication {
         adjudication_id: json_string(value, "adjudication_id")?,
-        adjudicator: json_string(value, "adjudicator")?,
-        adjudicated_on: json_string(value, "adjudicated_on")?,
         definition_version: json_string(value, "definition_version")?,
         rationale: json_string(value, "rationale")?,
         supporting_spans,
@@ -159,7 +157,6 @@ pub struct SyntheticExample {
     pub adjudication_id: String,
     pub adjudication: Adjudication,
     pub stratum: ExampleStratum,
-    pub component_id: String,
     pub left_files: Vec<SyntheticFile>,
     pub right_files: Vec<SyntheticFile>,
 }
@@ -198,8 +195,40 @@ impl SyntheticFixture {
             let adjudications = loads.call1((adjudications_text.as_str(),))?;
             let exchange = loads.call1((exchange_text.as_str(),))?;
 
-            assert_eq!(json_string(&manifest, "fixture_id")?, FIXTURE_ID);
+            assert_eq!(
+                json_string(&manifest, "schema_version")?,
+                "2",
+                "fixture manifest must use the lean fixture schema version"
+            );
+            assert_eq!(
+                json_string(&manifest, "fixture_version")?,
+                FIXTURE_VERSION
+            );
             let ontology_version = json_string(&manifest, "ontology_version")?;
+            let artifact_hashes = manifest.get_item("artifact_sha256")?;
+            let mut declared_artifacts = BTreeSet::new();
+            for (key, _) in artifact_hashes.cast::<PyDict>()?.iter() {
+                declared_artifacts.insert(key.extract::<String>()?);
+            }
+            assert_eq!(
+                declared_artifacts.len(),
+                5,
+                "fixture manifest artifact_sha256 must cover exactly the non-manifest JSON artifacts"
+            );
+            for (name, text) in [
+                ("exchange.json", exchange_text.as_str()),
+                ("companion_metadata.json", companion_text.as_str()),
+                ("adjudications.json", adjudications_text.as_str()),
+                ("content_manifest.json", content_manifest_text.as_str()),
+                ("strata.json", strata_text.as_str()),
+            ] {
+                let declared = json_string(&artifact_hashes, name)?;
+                assert_eq!(
+                    sha256_hex(text.as_bytes()),
+                    declared,
+                    "fixture artifact hash mismatch for `{name}`"
+                );
+            }
 
             let mut submissions: BTreeMap<String, SyntheticSubmission> = BTreeMap::new();
             for entry in content_manifest.get_item("files")?.try_iter()? {
@@ -312,7 +341,6 @@ impl SyntheticFixture {
                     adjudication_id,
                     adjudication,
                     stratum,
-                    component_id: component_id_for(&[example_id.as_str()]),
                     left_files: left_submission.files.clone(),
                     right_files: right_submission.files.clone(),
                 };
@@ -459,50 +487,9 @@ fn assigned_split_priorities(
         .collect()
 }
 
-/// Split target counts produced by the package split-proof apportionment:
-/// largest remainder with weights train/calibration/test = 70/15/15 and ties
-/// resolved by lower split index.
-fn apportioned_split_counts(total: u64) -> BTreeMap<Split, u64> {
-    let weights = [
-        (Split::Train, 70u64),
-        (Split::Calibration, 15u64),
-        (Split::Test, 15u64),
-    ];
-    let mut counts = BTreeMap::new();
-    let mut remainders = Vec::with_capacity(weights.len());
-    let mut used = 0u64;
-    for (index, (split, weight)) in weights.iter().enumerate() {
-        let numerator = total * weight;
-        let floor = numerator / 100;
-        used += floor;
-        counts.insert(*split, floor);
-        remainders.push((numerator % 100, index, *split));
-    }
-    remainders.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    for (_, _, split) in remainders.into_iter().take((total - used) as usize) {
-        *counts.get_mut(&split).expect("all splits initialized") += 1;
-    }
-    counts
-}
-
 // ---------------------------------------------------------------------------
 // Real datasets EvaluationBundle construction
 // ---------------------------------------------------------------------------
-
-/// Deterministic, valid synthetic generation provenance for public fixture
-/// examples used when building canonical package files.
-pub fn synthetic_generation_provenance() -> GenerationProvenance {
-    GenerationProvenance {
-        generator_name: "m1-synthetic-v2-fixture".to_owned(),
-        generator_source: "datasets/fixtures/m1-synthetic-v2".to_owned(),
-        generator_source_sha256: sha256_hex(b"datasets/fixtures/m1-synthetic-v2"),
-        command: "fixture-builder".to_owned(),
-        deterministic: true,
-        seed: Some(SPLIT_SEED.to_owned()),
-        generated_on: "2026-12-22".to_owned(),
-        method: "committed synthetic development fixture".to_owned(),
-    }
-}
 
 fn media_type_name(media_type: MediaType) -> &'static str {
     match media_type {
@@ -513,6 +500,7 @@ fn media_type_name(media_type: MediaType) -> &'static str {
 }
 
 /// Mutable typed inputs for one canonical full package build.
+#[derive(Clone)]
 pub struct PackageBuildParts {
     pub manifest: PackageManifest,
     pub annotations: BTreeMap<String, PackageAnnotationRecord>,
@@ -543,6 +531,267 @@ pub fn historical_annotation_record(
     }
 }
 
+/// Active leakage-graph component identifiers recomputed from the actual
+/// package payload relations.
+///
+/// Implements the same graph as package validation: shared submission IDs,
+/// shared `source_group_id`, shared non-null confirmed annotation `group_id`
+/// resolved through companion `adjudication_id`, shared effective typed
+/// leakage units (supplemental companion `leakage_units` union automatic
+/// `Author(author_key)` units in one typed Author namespace), equal content
+/// SHA-256 among referenced files, and near-duplicate edges recomputed from raw
+/// content.
+pub fn recompute_active_component_ids(
+    parts: &PackageBuildParts,
+) -> Result<BTreeMap<String, String>, DatasetError> {
+    fn find(parent: &mut [usize], item: usize) -> usize {
+        if parent[item] != item {
+            let root = find(parent, parent[item]);
+            parent[item] = root;
+        }
+        parent[item]
+    }
+    fn union(parent: &mut [usize], left: usize, right: usize) {
+        let left_root = find(parent, left);
+        let right_root = find(parent, right);
+        if left_root != right_root {
+            parent[right_root] = left_root;
+        }
+    }
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum Token {
+        Submission(String),
+        SourceGroup(String),
+        AnnotationGroup(String),
+        Unit(LeakageUnit),
+        ContentHash(String),
+    }
+
+    let submissions: BTreeMap<&str, &PackageSubmission> = parts
+        .manifest
+        .submissions
+        .iter()
+        .map(|submission| (submission.submission_id.as_str(), submission))
+        .collect();
+    let paths_by_file_id: BTreeMap<&str, &str> = parts
+        .manifest
+        .submissions
+        .iter()
+        .flat_map(|submission| {
+            submission
+                .files
+                .iter()
+                .map(|file| (file.file_id.as_str(), file.path.as_str()))
+        })
+        .collect();
+    let rows = &parts.exchange.examples;
+    let mut parent: Vec<usize> = (0..rows.len()).collect();
+    let mut index_by_id: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut first_by_token: BTreeMap<Token, usize> = BTreeMap::new();
+
+    for (index, row) in rows.iter().enumerate() {
+        index_by_id.insert(row.example_id.as_str(), index);
+        let companion = parts
+            .companion
+            .get(&row.example_id)
+            .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
+        let annotation = parts
+            .annotations
+            .get(&companion.adjudication_id)
+            .ok_or(DatasetError::InvalidInput("missing_annotation_record"))?;
+        let mut tokens = vec![
+            Token::Submission(row.left_id.clone()),
+            Token::Submission(row.right_id.clone()),
+            Token::SourceGroup(row.source_group_id.clone()),
+        ];
+        if let Some(group_id) = annotation.group_id.as_deref()
+            && !group_id.is_empty()
+        {
+            tokens.push(Token::AnnotationGroup(group_id.to_owned()));
+        }
+        for unit in &companion.leakage_units {
+            tokens.push(Token::Unit(unit.clone()));
+        }
+        for side_id in [row.left_id.as_str(), row.right_id.as_str()] {
+            let submission = submissions
+                .get(side_id)
+                .ok_or(DatasetError::InvalidInput("unknown_exchange_submission"))?;
+            if let Some(author_key) = submission.author_key.as_deref()
+                && !author_key.is_empty()
+            {
+                tokens.push(Token::Unit(LeakageUnit {
+                    kind: LeakageUnitKind::Author,
+                    id: author_key.to_owned(),
+                }));
+            }
+        }
+        for entry in &parts.content_manifest.entries {
+            if entry.example_id == row.example_id {
+                tokens.push(Token::ContentHash(entry.content_sha256.clone()));
+            }
+        }
+        for token in tokens {
+            match first_by_token.get(&token) {
+                Some(&first) => union(&mut parent, index, first),
+                None => {
+                    first_by_token.insert(token, index);
+                }
+            }
+        }
+    }
+
+    let mut documents: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for row in rows {
+        let mut files = Vec::new();
+        for entry in &parts.content_manifest.entries {
+            if entry.example_id != row.example_id {
+                continue;
+            }
+            let path = paths_by_file_id
+                .get(entry.file_id.as_str())
+                .ok_or(DatasetError::InvalidInput("unknown_content_file"))?;
+            let bytes = parts
+                .original_files
+                .get(*path)
+                .ok_or(DatasetError::InvalidInput("missing_package_file"))?;
+            files.push(bytes.clone());
+        }
+        if files.is_empty() {
+            return Err(DatasetError::InvalidInput("missing_example_files"));
+        }
+        documents.insert(row.example_id.clone(), files);
+    }
+    let near_duplicates = detect_near_duplicates(&documents)?;
+    for edge in &near_duplicates.edges {
+        let left = index_by_id
+            .get(edge.left_example_id.as_str())
+            .copied()
+            .ok_or(DatasetError::InvalidInput("unknown_near_duplicate_example"))?;
+        let right = index_by_id
+            .get(edge.right_example_id.as_str())
+            .copied()
+            .ok_or(DatasetError::InvalidInput("unknown_near_duplicate_example"))?;
+        union(&mut parent, left, right);
+    }
+
+    let mut members_by_root: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let root = find(&mut parent, index);
+        members_by_root
+            .entry(root)
+            .or_default()
+            .insert(row.example_id.clone());
+    }
+    let mut component_by_example = BTreeMap::new();
+    for members in members_by_root.values() {
+        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+        let component_id = component_id_for(&member_refs);
+        for example_id in members {
+            component_by_example.insert(example_id.clone(), component_id.clone());
+        }
+    }
+    Ok(component_by_example)
+}
+
+fn canonical_component_key(members: &BTreeSet<String>) -> String {
+    let mut key = String::new();
+    for id in members {
+        key.push_str(&id.len().to_string());
+        key.push(':');
+        key.push_str(id);
+        key.push('|');
+    }
+    key
+}
+
+/// Recompute the canonical calibration fit/check partition from the active
+/// component memberships and their canonical eligible order.
+pub fn recompute_active_calibration_parts(
+    parts: &PackageBuildParts,
+    component_by_example: &BTreeMap<String, String>,
+) -> BTreeMap<String, Option<CalibrationPart>> {
+    let rows_by_example: BTreeMap<&str, &SplitExample> = parts
+        .exchange
+        .examples
+        .iter()
+        .map(|row| (row.example_id.as_str(), row))
+        .collect();
+    let mut members_by_component: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for row in &parts.exchange.examples {
+        if let Some(component_id) = component_by_example.get(&row.example_id) {
+            members_by_component
+                .entry(component_id.as_str())
+                .or_default()
+                .insert(row.example_id.clone());
+        }
+    }
+    let mut calibration_components: Vec<(u64, String, String, String)> = Vec::new();
+    for (component_id, members) in &members_by_component {
+        let mut source_groups: Vec<&str> = Vec::new();
+        let mut all_calibration = true;
+        for example_id in members {
+            let Some(row) = rows_by_example.get(example_id.as_str()) else {
+                all_calibration = false;
+                break;
+            };
+            if row.split != Split::Calibration {
+                all_calibration = false;
+                break;
+            }
+            source_groups.push(row.source_group_id.as_str());
+        }
+        if !all_calibration {
+            continue;
+        }
+        let min_source_group_id = source_groups.into_iter().min().unwrap_or("").to_owned();
+        let min_example_id = members.iter().next().cloned().unwrap_or_default();
+        let priority = fnv1a_component_priority(
+            &parts.split_proof.policy_version,
+            &parts.split_proof.seed,
+            &canonical_component_key(members),
+        );
+        calibration_components.push((
+            priority,
+            min_source_group_id,
+            min_example_id,
+            (*component_id).to_owned(),
+        ));
+    }
+    calibration_components.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    let fit_count = calibration_components.len().div_ceil(2);
+    let mut parts_by_component = BTreeMap::new();
+    for (position, component) in calibration_components.iter().enumerate() {
+        parts_by_component.insert(
+            component.3.clone(),
+            if position < fit_count {
+                CalibrationPart::Fit
+            } else {
+                CalibrationPart::Check
+            },
+        );
+    }
+    parts
+        .exchange
+        .examples
+        .iter()
+        .map(|row| {
+            let part = if row.split == Split::Calibration {
+                component_by_example
+                    .get(&row.example_id)
+                    .and_then(|component_id| parts_by_component.get(component_id).copied())
+            } else {
+                None
+            };
+            (row.example_id.clone(), part)
+        })
+        .collect()
+}
+
 /// Build canonical full-package file bytes over selected public synthetic
 /// examples using the real package writer. `rows` assigns each selected
 /// example to a split; all three split names are represented in the full proof.
@@ -568,14 +817,29 @@ pub fn build_full_package_files_with(
     build_package_parts(&parts).expect("canonical synthetic package must build and validate")
 }
 
-/// Seal typed package inputs through the real canonical package writer.
+/// Seal typed package inputs through the real canonical package writer after
+/// actively recomputing each example's leakage component from the actual
+/// payload relations (including configured supplemental leakage units and
+/// side submission author keys).
 pub fn build_package_parts(
     parts: &PackageBuildParts,
 ) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
+    let component_ids = recompute_active_component_ids(parts)?;
+    let calibration_parts = recompute_active_calibration_parts(parts, &component_ids);
+    let mut companion = parts.companion.clone();
+    for (example_id, record) in companion.iter_mut() {
+        if let Some(component_id) = component_ids.get(example_id) {
+            record.component_id = component_id.clone();
+        }
+        record.calibration_part = calibration_parts
+            .get(example_id)
+            .copied()
+            .flatten();
+    }
     build_full_package_files(
         &parts.manifest,
         &parts.annotations,
-        &parts.companion,
+        &companion,
         &parts.content_manifest,
         &parts.exchange,
         &parts.split_proof,
@@ -731,28 +995,6 @@ pub fn package_build_parts(
     let mut companion = BTreeMap::new();
     let mut annotations = BTreeMap::new();
     let mut entries = Vec::new();
-    let mut unsupported_tags = BTreeSet::new();
-    let mut component_ids_by_split: BTreeMap<Split, BTreeSet<String>> = BTreeMap::from([
-        (Split::Train, BTreeSet::new()),
-        (Split::Calibration, BTreeSet::new()),
-        (Split::Test, BTreeSet::new()),
-    ]);
-    let mut synthetic_components: BTreeSet<String> = BTreeSet::new();
-    let mut hard_negative_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
-        HardNegativeClass::ALL
-            .into_iter()
-            .map(|class| {
-                (
-                    class,
-                    BTreeMap::from([(Split::Train, 0), (Split::Calibration, 0), (Split::Test, 0)]),
-                )
-            })
-            .collect();
-    let mut calibration_fit_components = Vec::new();
-    let mut calibration_check_components = Vec::new();
-    let mut calibration_fit_examples = 0u64;
-    let mut calibration_check_examples = 0u64;
-    let mut calibration_index = 0usize;
 
     for example in &selected {
         let row_split = *split_by_id
@@ -774,50 +1016,18 @@ pub fn package_build_parts(
         });
 
         let synthetic = example.synthetic && row_split == Split::Train;
-        if synthetic {
-            synthetic_components.insert(example.component_id.clone());
-        }
-        let calibration_part = if row_split == Split::Calibration {
-            let part = if calibration_index % 2 == 0 {
-                CalibrationPart::Fit
-            } else {
-                CalibrationPart::Check
-            };
-            calibration_index += 1;
-            Some(part)
-        } else {
-            None
-        };
-        match calibration_part {
-            Some(CalibrationPart::Fit) => {
-                calibration_fit_components.push(example.component_id.clone());
-                calibration_fit_examples += 1;
-            }
-            Some(CalibrationPart::Check) => {
-                calibration_check_components.push(example.component_id.clone());
-                calibration_check_examples += 1;
-            }
-            None => {}
-        }
         companion.insert(
             example.example_id.clone(),
             PackageCompanionRecord {
                 hard_negative_class: example.hard_negative_class,
                 synthetic,
                 adjudication_id: example.adjudication_id.clone(),
-                component_id: example.component_id.clone(),
+                component_id: component_id_for(&[example.example_id.as_str()]),
+                leakage_units: Vec::new(),
                 stratum: example.stratum.clone(),
-                calibration_part,
-                generation_provenance: synthetic.then(synthetic_generation_provenance),
+                calibration_part: None,
             },
         );
-        if let Some(class) = example.hard_negative_class {
-            *hard_negative_counts
-                .get_mut(&class)
-                .expect("all classes initialized")
-                .get_mut(&row_split)
-                .expect("all splits initialized") += 1;
-        }
 
         let mut supporting_spans = example.adjudication.supporting_spans.clone();
         if reversed_row {
@@ -848,21 +1058,12 @@ pub fn package_build_parts(
                 group_id: example.adjudication.group_id.clone(),
                 label: example.label,
                 hard_negative_class: example.hard_negative_class,
-                adjudicator: example.adjudication.adjudicator.clone(),
-                adjudicated_on: example.adjudication.adjudicated_on.clone(),
                 definition_version: example.adjudication.definition_version.clone(),
                 rationale: example.adjudication.rationale.clone(),
                 supporting_spans,
             },
         );
 
-        for tag in example.stratum.unsupported_tags() {
-            unsupported_tags.insert(tag.to_owned());
-        }
-        component_ids_by_split
-            .get_mut(&row_split)
-            .expect("all splits initialized")
-            .insert(example.component_id.clone());
         for side in [Side::Left, Side::Right] {
             for file in exchange_side_files(example, reversed_row, side) {
                 entries.push(ContentManifestEntry {
@@ -884,104 +1085,24 @@ pub fn package_build_parts(
         ))
     });
 
-    let counts_by_split = BTreeMap::from([
-        (
-            Split::Train,
-            exchange_rows
-                .iter()
-                .filter(|row| row.split == Split::Train)
-                .count() as u64,
-        ),
-        (
-            Split::Calibration,
-            exchange_rows
-                .iter()
-                .filter(|row| row.split == Split::Calibration)
-                .count() as u64,
-        ),
-        (
-            Split::Test,
-            exchange_rows
-                .iter()
-                .filter(|row| row.split == Split::Test)
-                .count() as u64,
-        ),
-    ]);
-    let group_counts: BTreeMap<Split, u64> = component_ids_by_split
-        .iter()
-        .map(|(split, ids)| (*split, ids.len() as u64))
-        .collect();
-    let total_components: u64 = group_counts.values().sum();
-    let total_examples: u64 = counts_by_split.values().sum();
-    let target_group_counts = apportioned_split_counts(total_components);
-    let target_example_counts = apportioned_split_counts(total_examples);
-    let deviations: BTreeMap<Split, i64> = [Split::Train, Split::Calibration, Split::Test]
-        .into_iter()
-        .map(|split| {
-            (
-                split,
-                group_counts[&split] as i64 - target_group_counts[&split] as i64,
-            )
-        })
-        .collect();
-    let unit_assignments: BTreeMap<Split, Vec<LeakageUnit>> = component_ids_by_split
-        .iter()
-        .map(|(split, ids)| {
-            (
-                *split,
-                ids.iter()
-                    .map(|id| LeakageUnit {
-                        kind: LeakageUnitKind::NearDuplicateCluster,
-                        id: id.clone(),
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    calibration_fit_components.sort();
-    calibration_fit_components.dedup();
-    calibration_check_components.sort();
-    calibration_check_components.dedup();
-    let calibration_fit_groups = calibration_fit_components.len() as u64;
-    let calibration_check_groups = calibration_check_components.len() as u64;
     let split_proof = SplitProof {
         policy_version: SPLIT_POLICY_VERSION.to_owned(),
         seed: SPLIT_SEED.to_owned(),
         ontology_version: fixture.ontology_version.clone(),
         near_duplicate_version: NEAR_DUPLICATE_VERSION.to_owned(),
-        counts_by_split,
-        unit_assignments,
-        target_group_counts,
-        actual_group_counts: group_counts,
-        target_example_counts,
-        group_count_deviations: deviations,
-        forced_constraints: ForcedConstraints {
-            synthetic_components_to_train: synthetic_components.len() as u64,
-            held_out_components_to_test: 0,
-        },
-        hard_negative_class_counts: hard_negative_counts,
-        calibration_fit_component_ids: calibration_fit_components,
-        calibration_check_component_ids: calibration_check_components,
-        calibration_fit_group_count: calibration_fit_groups,
-        calibration_check_group_count: calibration_check_groups,
-        calibration_fit_example_count: calibration_fit_examples,
-        calibration_check_example_count: calibration_check_examples,
-        blocked_or_unsupported_strata: unsupported_tags.into_iter().collect(),
-        zero_crossing_verified: true,
-        near_duplicate_edges_crossing_splits: 0,
-        synthetic_train_only_verified: true,
         held_out_unit_kind: None,
+        held_out_example_ids: None,
+        immutable_version: format!("split-proof/{PACKAGE_VERSION}"),
+        package_kind: PackageKind::Full,
         exchange_sha256: "0".repeat(64),
         metadata_sha256: "0".repeat(64),
         adjudication_sha256: "0".repeat(64),
         content_manifest_sha256: "0".repeat(64),
-        immutable_version: format!("split-proof/{PACKAGE_VERSION}"),
-        package_kind: PackageKind::Full,
         source_package_sha256: None,
         source_split_proof_sha256: None,
     };
 
-    PackageBuildParts {
+    let mut parts = PackageBuildParts {
         manifest: PackageManifest {
             package_id: PACKAGE_ID.to_owned(),
             package_version: PACKAGE_VERSION.to_owned(),
@@ -989,10 +1110,8 @@ pub fn package_build_parts(
             package_kind: PackageKind::Full,
             ontology_version: fixture.ontology_version.clone(),
             scope: DatasetScope {
-                scope_id: BUNDLE_SCOPE_ID.to_owned(),
                 assignment_id: RUN_ASSIGNMENT.to_owned(),
                 cohort_ids: vec![RUN_COHORT.to_owned()],
-                cross_cohort_authorized: false,
             },
             submissions,
         },
@@ -1005,7 +1124,20 @@ pub fn package_build_parts(
         split_proof,
         conflict_resolutions: Vec::new(),
         original_files,
+    };
+    let component_ids = recompute_active_component_ids(&parts)
+        .expect("committed synthetic fixture components must recompute");
+    let calibration_parts = recompute_active_calibration_parts(&parts, &component_ids);
+    for (example_id, record) in parts.companion.iter_mut() {
+        if let Some(component_id) = component_ids.get(example_id) {
+            record.component_id = component_id.clone();
+        }
+        record.calibration_part = calibration_parts
+            .get(example_id)
+            .copied()
+            .flatten();
     }
+    parts
 }
 
 /// Canonical full package files, a development subset built through the real
@@ -1048,8 +1180,16 @@ pub fn canonical_package_fixture_with(
         .expect("canonical development subset package must decode and verify");
     assert_eq!(decoded_full.manifest.package_kind, PackageKind::Full);
     assert_eq!(
+        decoded_full.manifest.schema_version,
+        PACKAGE_SCHEMA_VERSION
+    );
+    assert_eq!(
         decoded_subset.manifest.package_kind,
         PackageKind::DevelopmentSubset
+    );
+    assert_eq!(
+        decoded_subset.manifest.schema_version,
+        DEVELOPMENT_SUBSET_SCHEMA_VERSION
     );
     assert_eq!(
         decoded_subset.split_proof.source_package_sha256.as_deref(),
@@ -2154,9 +2294,11 @@ pub fn generate_calibration_files(
     }
 }
 
-/// Calibration package rows: enough positive/negative train rows for the real
-/// trainer plus calibration fit/check rows with both classes. All are public
-/// synthetic development examples, none are test rows.
+/// Calibration package rows: a replay-valid `grouped-split/1` allocation over
+/// public synthetic development examples. Fourteen synthetic `train` rows
+/// exercise both classes, three eligible `calibration` components put both
+/// classes in the fit partition with a non-empty check partition, and three
+/// eligible `test` rows complete the full package. No rows are fabricated.
 pub const CALIBRATION_PACKAGE_ROWS: &[(&str, Split)] = &[
     ("syn2-ex-001", Split::Train),
     ("syn2-ex-002", Split::Train),
@@ -2165,11 +2307,19 @@ pub const CALIBRATION_PACKAGE_ROWS: &[(&str, Split)] = &[
     ("syn2-ex-005", Split::Train),
     ("syn2-ex-006", Split::Train),
     ("syn2-ex-007", Split::Train),
-    ("syn2-ex-008", Split::Train),
+    ("syn2-ex-008", Split::Calibration),
+    ("syn2-ex-009", Split::Test),
+    ("syn2-ex-010", Split::Test),
+    ("syn2-ex-011", Split::Train),
+    ("syn2-ex-012", Split::Train),
+    ("syn2-ex-013", Split::Train),
+    ("syn2-ex-014", Split::Train),
+    ("syn2-ex-015", Split::Train),
+    ("syn2-ex-016", Split::Train),
+    ("syn2-ex-018", Split::Test),
     ("syn2-ex-020", Split::Calibration),
-    ("syn2-ex-021", Split::Calibration),
+    ("syn2-ex-021", Split::Train),
     ("syn2-ex-022", Split::Calibration),
-    ("syn2-ex-015", Split::Calibration),
 ];
 
 /// Build the canonical development-subset package files used to generate real

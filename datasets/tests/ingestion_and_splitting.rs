@@ -16,18 +16,14 @@ fn sha256_hex() -> String {
 
 fn authorization() -> DatasetScope {
     DatasetScope {
-        scope_id: "fixture-authorization-1".to_owned(),
         assignment_id: "fixture-assignment".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned(), "cohort-b".to_owned()],
-        cross_cohort_authorized: false,
     }
 }
 
 fn adjudication(id: &str) -> Adjudication {
     Adjudication {
         adjudication_id: id.to_owned(),
-        adjudicator: "fixture-adjudicator".to_owned(),
-        adjudicated_on: "2026-12-21".to_owned(),
         definition_version: ONTOLOGY.to_owned(),
         rationale: "Synthetic test fixture adjudication.".to_owned(),
         supporting_spans: vec![SupportingSpan {
@@ -214,20 +210,6 @@ fn rejects_missing_or_blank_adjudication_fields_with_typed_codes() {
         Err(DatasetError::InvalidInput("missing_adjudication_id"))
     );
 
-    let mut missing_adjudicator = base.clone();
-    missing_adjudicator.adjudication.adjudicator.clear();
-    assert_eq!(
-        ingest_result(vec![missing_adjudicator]),
-        Err(DatasetError::InvalidInput("missing_adjudicator"))
-    );
-
-    let mut missing_date = base.clone();
-    missing_date.adjudication.adjudicated_on = "  ".to_owned();
-    assert_eq!(
-        ingest_result(vec![missing_date]),
-        Err(DatasetError::InvalidInput("missing_adjudicated_on"))
-    );
-
     let mut missing_definition = base.clone();
     missing_definition.adjudication.definition_version.clear();
     assert_eq!(
@@ -311,25 +293,11 @@ fn rejects_unauthorized_and_out_of_scope_cohorts() {
     );
 
     let mut cross = example("cross", "left-c", "right-c", Label::CopyingPositive);
+    cross.left_cohort_id = "cohort-a".to_owned();
     cross.right_cohort_id = "cohort-b".to_owned();
-    assert_eq!(
-        ingest_result(vec![cross.clone()]),
-        Err(DatasetError::Unauthorized)
-    );
-
-    let mut cross_authorization = authorization();
-    cross_authorization.cross_cohort_authorized = true;
-    assert!(
-        DefaultDatasetIngestor
-            .ingest(
-                &cross_authorization,
-                IngestionBatch {
-                    ontology_version: ONTOLOGY.to_owned(),
-                    examples: vec![cross],
-                }
-            )
-            .is_ok()
-    );
+    // Cross-cohort pairs are grouping keys, not authorization: both side
+    // cohorts are covered by scope.cohort_ids, so the pair is accepted.
+    assert!(ingest_result(vec![cross]).is_ok());
 
     let mut same_other_cohort = example("same-b", "left-b", "right-b", Label::CopyingPositive);
     same_other_cohort.left_cohort_id = "cohort-b".to_owned();
@@ -337,8 +305,7 @@ fn rejects_unauthorized_and_out_of_scope_cohorts() {
     assert!(ingest_result(vec![same_other_cohort]).is_ok());
 
     for mutate in [
-        (|value: &mut DatasetScope| value.scope_id.clear()) as fn(&mut DatasetScope),
-        |value: &mut DatasetScope| value.assignment_id.clear(),
+        (|value: &mut DatasetScope| value.assignment_id.clear()) as fn(&mut DatasetScope),
         |value: &mut DatasetScope| value.cohort_ids.clear(),
         |value: &mut DatasetScope| value.cohort_ids.push(" ".to_owned()),
     ] {
@@ -551,6 +518,7 @@ fn assigns_whole_units_and_preserves_exchange_and_companion_metadata() {
                 synthetic: original.synthetic,
                 adjudication_id: original.adjudication.adjudication_id.clone(),
                 component_id: metadata.component_id.clone(),
+                leakage_units: original.leakage_units.clone(),
             }
         );
         assert!(metadata.component_id.starts_with("component-"));
@@ -663,6 +631,28 @@ fn bridges_all_declared_leakage_units_and_submissions_transitively() {
     assert_eq!(
         observed_splits,
         BTreeSet::from([Split::Train, Split::Calibration, Split::Test])
+    );
+    assert_eq!(
+        result.metadata_for("e3").unwrap().leakage_units,
+        vec![
+            LeakageUnit {
+                kind: LeakageUnitKind::Author,
+                id: "author-1".to_owned(),
+            },
+            LeakageUnit {
+                kind: LeakageUnitKind::CopyingCluster,
+                id: "copy-cluster-1".to_owned(),
+            },
+        ]
+    );
+    // NearDuplicateCluster units are derived from raw content, never persisted
+    // in companion metadata.
+    assert_eq!(
+        result.metadata_for("e4").unwrap().leakage_units,
+        vec![LeakageUnit {
+            kind: LeakageUnitKind::CopyingCluster,
+            id: "copy-cluster-1".to_owned(),
+        }]
     );
     assert_zero_crossing(&examples, &result);
 }
@@ -975,6 +965,10 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
     assert_eq!(plan.forced_constraints.synthetic_components_to_train, 1);
     assert_eq!(plan.forced_constraints.held_out_components_to_test, 1);
     assert_eq!(plan.held_out_unit_kind, Some(HeldOutUnitKind::Offering));
+    assert_eq!(
+        plan.held_out_example_ids,
+        Some(vec!["forced-ex-1".to_owned()])
+    );
     assert!(plan.actual_group_counts.values().all(|count| *count > 0));
     let explicit_input = HeldOutInput {
         unit_kind: HeldOutUnitKind::Offering,
@@ -1012,6 +1006,78 @@ fn split_plan_forces_synthetic_to_train_and_held_out_to_test_and_rejects_conflic
         &BTreeSet::from(["forced-ex-0".to_owned()]),
     );
     assert_eq!(conflict, Err(DatasetError::SplitLeakage));
+}
+
+#[test]
+fn shared_confirmed_annotation_group_joins_components() {
+    let mut examples: Vec<LabeledExample> = (0..8)
+        .map(|index| {
+            example(
+                &format!("group-join-ex-{index}"),
+                &format!("group-join-left-{index}"),
+                &format!("group-join-right-{index}"),
+                Label::CopyingPositive,
+            )
+        })
+        .collect();
+    examples[0].adjudication.group_id = Some("shared-confirmed-group".to_owned());
+    examples[4].adjudication.group_id = Some("shared-confirmed-group".to_owned());
+
+    let dataset = ingest_ok(examples);
+    let result = assign_ok(&dataset, "seed-group-join");
+    let split_by_example = splits_by_example(&result);
+    assert_eq!(
+        split_by_example["group-join-ex-0"],
+        split_by_example["group-join-ex-4"]
+    );
+    assert_eq!(
+        result
+            .metadata_for("group-join-ex-0")
+            .unwrap()
+            .component_id,
+        result
+            .metadata_for("group-join-ex-4")
+            .unwrap()
+            .component_id
+    );
+}
+
+#[test]
+fn unknown_held_out_example_ids_fail_closed() {
+    let examples: Vec<LabeledExample> = (0..10)
+        .map(|index| {
+            example(
+                &format!("held-out-ex-{index}"),
+                &format!("held-out-left-{index}"),
+                &format!("held-out-right-{index}"),
+                Label::UnrelatedNegative,
+            )
+        })
+        .collect();
+    let dataset = ingest_ok(examples);
+    let unknown = BTreeSet::from(["not-a-known-example".to_owned()]);
+    assert_eq!(
+        DeterministicGroupedSplitter.assign_splits_with_plan(
+            &dataset,
+            &policy("seed-unknown-held-out"),
+            &BTreeMap::new(),
+            &unknown,
+        ),
+        Err(DatasetError::InvalidInput("unknown_held_out_example_id"))
+    );
+    let explicit_input = HeldOutInput {
+        unit_kind: HeldOutUnitKind::Time,
+        example_ids: unknown,
+    };
+    assert_eq!(
+        DeterministicGroupedSplitter.assign_splits_with_plan_and_held_out_input(
+            &dataset,
+            &policy("seed-unknown-held-out"),
+            &BTreeMap::new(),
+            &explicit_input,
+        ),
+        Err(DatasetError::InvalidInput("unknown_held_out_example_id"))
+    );
 }
 
 #[test]

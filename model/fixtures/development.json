@@ -241,7 +241,6 @@
       "synthetic": true
     }
   },
-  "description": "Deterministic synthetic development fixture. No real student content, no locked-test data, no authorized dataset claim.",
   "evidence": {
     "gold_spans": {
       "e01": [
@@ -685,10 +684,6 @@
   },
   "fixture_id": "synthetic-development-v1",
   "schema": "homework-model.debug-fixture/1",
-  "split_proof": {
-    "kind": "synthetic-fixture",
-    "note": "not a real custody record; synthetic development fixture only"
-  },
   "strata": {
     "c01": {
       "assignment_family": "programming",

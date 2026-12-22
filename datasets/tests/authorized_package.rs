@@ -2,17 +2,20 @@
 use std::fs;
 
 use homework_datasets::{
-    AuthorizedContentResolver, ByteRange, CalibrationPart, ConflictResolutionRecord,
-    ContentManifest, ContentManifestEntry, ContentRequest, DatasetError, DatasetScope,
-    DatasetSplitExchange, ExampleStratum, HardNegativeClass, Label, MAX_DECODED_BYTES_PER_FILE,
+    Adjudication, AuthorizedContentResolver, ByteRange, CalibrationPart,
+    ConflictResolutionRecord, ContentManifest, ContentManifestEntry, ContentRequest,
+    DatasetError, DatasetScope, DatasetSplitExchange, DeterministicGroupedSplitter,
+    ExampleStratum, HardNegativeClass, HeldOutInput, HeldOutUnitKind, IngestedDataset, Label,
+    LabeledExample, LeakageUnit, LeakageUnitKind, MAX_DECODED_BYTES_PER_FILE,
     PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest, PackageFileReference,
     PackageKind, PackageManifest, PackageProjectionMode, PackageSubmission, Side, Split,
-    SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
+    SplitExample, SplitPolicy, SplitProof, SupportingSpan, annotations_to_json_string,
     build_development_subset_files, build_full_package_files, companion_metadata_to_json_string,
     decode_annotations_json, decode_companion_metadata_json, decode_content_manifest_json,
-    decode_exchange_json, decode_full_package_files, decode_package_files, decode_package_manifest,
-    decode_split_proof_json, project_decoded_package, project_development_package_files,
-    project_package_files, read_package_files, validate_annotations_and_companion,
+    decode_exchange_json, decode_full_package_files, decode_package_files,
+    decode_package_manifest, decode_split_proof_json, project_decoded_package,
+    project_development_package_files, project_package_files, read_package_files,
+    validate_annotations_and_companion, validate_annotations_and_companion_with_resolutions,
     validate_conflict_resolutions, validate_content_manifest, validate_package_records,
     verify_package_digests, write_package_files,
 };
@@ -23,10 +26,8 @@ const SHA_NON_UTF8: &str = "b3d510ef04275ca8e698e5b3cbb0ece3949ef9252f0cdc839e9e
 
 fn authorization() -> DatasetScope {
     DatasetScope {
-        scope_id: "package-auth-1".to_owned(),
         assignment_id: "assignment-1".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned()],
-        cross_cohort_authorized: false,
     }
 }
 
@@ -45,7 +46,7 @@ fn valid_manifest() -> PackageManifest {
     PackageManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
-        schema_version: "1".to_owned(),
+        schema_version: "3".to_owned(),
         package_kind: PackageKind::Full,
         ontology_version: "homework-ontology/1".to_owned(),
         scope: authorization(),
@@ -77,13 +78,27 @@ fn valid_manifest_and_contents_pass_standalone_validation() {
 }
 
 #[test]
-fn manifest_requires_shared_schema_version() {
-    let mut wrong_schema = valid_manifest();
-    wrong_schema.schema_version = "datasets-package/1".to_owned();
+fn manifest_requires_lean_schema_version_and_kind_pairing() {
+    for legacy in ["datasets-package/1", "1", "2", "3.0", ""] {
+        let mut wrong_schema = valid_manifest();
+        wrong_schema.schema_version = legacy.to_owned();
+        let expected = if legacy.is_empty() {
+            DatasetError::InvalidInput("missing_schema_version")
+        } else {
+            DatasetError::InvalidInput("invalid_package_schema_version")
+        };
+        assert_eq!(wrong_schema.validate().unwrap_err(), expected, "{legacy}");
+    }
+    let mut wrong_kind = valid_manifest();
+    wrong_kind.package_kind = PackageKind::DevelopmentSubset;
     assert_eq!(
-        wrong_schema.validate().unwrap_err(),
+        wrong_kind.validate().unwrap_err(),
         DatasetError::InvalidInput("invalid_package_schema_version")
     );
+    let mut subset_manifest = valid_manifest();
+    subset_manifest.package_kind = PackageKind::DevelopmentSubset;
+    subset_manifest.schema_version = "2".to_owned();
+    assert!(subset_manifest.validate().is_ok());
 
     let mut reserved_path = valid_manifest();
     reserved_path.submissions[0].files[0].path = "manifest.json".to_owned();
@@ -316,9 +331,9 @@ fn valid_companion() -> BTreeMap<String, PackageCompanionRecord> {
             component_id:
                 "component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a"
                     .to_owned(),
+            leakage_units: Vec::new(),
             stratum: ExampleStratum::default(),
             calibration_part: Some(CalibrationPart::Fit),
-            generation_provenance: None,
         },
     )])
 }
@@ -333,8 +348,6 @@ fn valid_annotations() -> BTreeMap<String, PackageAnnotationRecord> {
             group_id: None,
             label: Label::CopyingPositive,
             hard_negative_class: None,
-            adjudicator: "annotator-1".to_owned(),
-            adjudicated_on: "2026-12-21".to_owned(),
             definition_version: "homework-ontology/1".to_owned(),
             rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
             supporting_spans: vec![
@@ -428,11 +441,14 @@ fn annotations_companion_gold_spans_and_calibration_partition_validate() {
 fn manifest_json_matches_shared_pilot_package_shape() {
     let manifest = valid_manifest();
     let json = manifest.to_json_string();
-    assert!(json.starts_with("{\"schema_version\":\"1\","));
+    assert!(json.starts_with("{\"schema_version\":\"3\","));
     assert!(json.contains("\"package_version\":\"1.0.0\",\"package_kind\":\"full\","));
     assert!(json.contains("\"package_id\":\"package-fixture-1\""));
-    assert!(json.contains("\"cohort_ids\":[\"cohort-a\"]"));
-    assert!(json.contains("\"cross_cohort_authorized\":false"));
+    assert!(json.contains(
+        "\"scope\":{\"assignment_id\":\"assignment-1\",\"cohort_ids\":[\"cohort-a\"]},"
+    ));
+    assert!(!json.contains("scope_id"));
+    assert!(!json.contains("cross_cohort_authorized"));
     assert!(json.contains("\"submission_id\":\"submission-1\",\"author_key\":\"author-key-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"files\":[{"));
     assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
     assert_eq!(manifest.to_json_bytes(), json.as_bytes());
@@ -515,8 +531,6 @@ fn annotations_json_serializes_sorted_annotations_and_conflict_history() {
         prior_adjudication_ids: vec!["z-old".to_owned(), "a-old".to_owned()],
         resolved_adjudication_id: "adj-1".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-1".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
     };
@@ -529,24 +543,29 @@ fn annotations_json_serializes_sorted_annotations_and_conflict_history() {
     ));
     assert!(json.contains("\"conflict_resolutions\":[{\"conflict_key\":\"a-pair\""));
     assert!(json.contains("\"prior_adjudication_ids\":[\"a-old\",\"z-old\"]"));
-    assert!(
-        json.find("\"conflict_key\":\"a-pair\"").unwrap()
+    assert!(json.find("\"conflict_key\":\"a-pair\"").unwrap()
             < json.find("\"conflict_key\":\"z-pair\"").unwrap()
     );
+    assert!(!json.contains("adjudicator"));
+    assert!(!json.contains("adjudicated_on"));
+    assert!(!json.contains("resolving_adjudicator"));
+    assert!(!json.contains("resolved_on"));
+    assert!(json.contains(
+        "\"adj-1\":{\"adjudication_id\":\"adj-1\",\"left_id\":\"submission-1\",\"right_id\":\"submission-2\",\"group_id\":null,\"label\":\"copying_positive\",\"hard_negative_class\":null,\"definition_version\":\"homework-ontology/1\",\"rationale\":"
+    ));
+    assert!(json.contains(
+        "\"conflict_resolutions\":[{\"conflict_key\":\"a-pair\",\"prior_adjudication_ids\":[\"a-old\",\"z-old\"],\"resolved_adjudication_id\":\"adj-1\",\"resolved_label\":\"copying_positive\",\"definition_version\":\"homework-ontology/1\",\"rationale\":"
+    ));
 }
 
 #[test]
-fn companion_metadata_json_serializes_stratum_and_provenance_fields() {
+fn companion_metadata_json_serializes_lean_fields() {
     let json = companion_metadata_to_json_string(&valid_companion());
     assert!(json.starts_with("{\"ex-1\":{"));
     assert!(json.contains(
-        "\"component_id\":\"component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a\""
+        "\"hard_negative_class\":null,\"synthetic\":false,\"adjudication_id\":\"adj-1\",\"component_id\":\"component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a\",\"leakage_units\":[],\"stratum\":{\"modality\":null,\"language\":null,\"length_regime\":null,\"cohort_size_regime\":null,\"group_size_regime\":null,\"assignment_family\":null},\"calibration_part\":\"fit\""
     ));
-    assert!(json.contains("\"calibration_part\":\"fit\""));
-    assert!(json.contains("\"generation_provenance\":null"));
-    assert!(json.contains(
-        "\"stratum\":{\"modality\":null,\"language\":null,\"length_regime\":null,\"cohort_size_regime\":null,\"group_size_regime\":null,\"assignment_family\":null}"
-    ));
+    assert!(!json.contains("generation_provenance"));
 }
 
 const COMPONENT_EX_1: &str =
@@ -556,6 +575,7 @@ const COMPONENT_EX_2: &str =
 const COMPONENT_EX_3: &str =
     "component-9827eb2165babc350e10ae70fc0a7a6679f462231fe69b39f48ffbf4c16520e5";
 
+#[derive(Clone)]
 struct FullFixture {
     manifest: PackageManifest,
     annotations: BTreeMap<String, PackageAnnotationRecord>,
@@ -564,6 +584,37 @@ struct FullFixture {
     exchange: DatasetSplitExchange,
     proof: SplitProof,
     originals: BTreeMap<String, Vec<u8>>,
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    let mut artifacts: BTreeMap<String, Vec<u8>> = PackageDigestManifest::REQUIRED_ARTIFACTS
+        .iter()
+        .map(|name| ((*name).to_owned(), Vec::new()))
+        .collect();
+    artifacts.insert("content/probe".to_owned(), bytes.to_vec());
+    PackageDigestManifest::from_artifact_bytes("probe", "0", &artifacts)
+        .expect("probe bytes should hash")
+        .entries["content/probe"]
+        .clone()
+}
+
+fn rehash_fixture_proof(
+    fixture: &mut FullFixture,
+    resolutions: &[ConflictResolutionRecord],
+) {
+    fixture.proof.exchange_sha256 = sha256_of(fixture.exchange.to_json_string().as_bytes());
+    fixture.proof.metadata_sha256 =
+        sha256_of(companion_metadata_to_json_string(&fixture.companion).as_bytes());
+    fixture.proof.adjudication_sha256 = sha256_of(
+        annotations_to_json_string(
+            &fixture.manifest.ontology_version,
+            &fixture.annotations,
+            resolutions,
+        )
+        .as_bytes(),
+    );
+    fixture.proof.content_manifest_sha256 =
+        sha256_of(fixture.content_manifest.to_json_string().as_bytes());
 }
 
 fn full_fixture() -> FullFixture {
@@ -665,8 +716,6 @@ fn full_fixture() -> FullFixture {
                 group_id: None,
                 label,
                 hard_negative_class: hard_negative,
-                adjudicator: "annotator-1".to_owned(),
-                adjudicated_on: "2026-12-21".to_owned(),
                 definition_version: "homework-ontology/1".to_owned(),
                 rationale: "Synthetic fixture annotation for package round-trip tests.".to_owned(),
                 supporting_spans: vec![
@@ -694,10 +743,10 @@ fn full_fixture() -> FullFixture {
                 synthetic: false,
                 adjudication_id,
                 component_id: [COMPONENT_EX_1, COMPONENT_EX_2, COMPONENT_EX_3][index].to_owned(),
+                leakage_units: Vec::new(),
                 stratum: ExampleStratum::default(),
                 calibration_part: (splits[index] == Split::Calibration)
                     .then_some(CalibrationPart::Fit),
-                generation_provenance: None,
             },
         );
     }
@@ -705,7 +754,7 @@ fn full_fixture() -> FullFixture {
     let manifest = PackageManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
-        schema_version: "1".to_owned(),
+        schema_version: "3".to_owned(),
         package_kind: PackageKind::Full,
         ontology_version: "homework-ontology/1".to_owned(),
         scope: authorization(),
@@ -717,68 +766,8 @@ fn full_fixture() -> FullFixture {
         seed: "fixture-seed".to_owned(),
         ontology_version: "homework-ontology/1".to_owned(),
         near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
-        counts_by_split: BTreeMap::from([
-            (Split::Train, 1),
-            (Split::Calibration, 1),
-            (Split::Test, 1),
-        ]),
-        unit_assignments: BTreeMap::from([
-            (Split::Train, Vec::new()),
-            (Split::Calibration, Vec::new()),
-            (Split::Test, Vec::new()),
-        ]),
-        target_group_counts: BTreeMap::from([
-            (Split::Train, 2),
-            (Split::Calibration, 1),
-            (Split::Test, 0),
-        ]),
-        actual_group_counts: BTreeMap::from([
-            (Split::Train, 1),
-            (Split::Calibration, 1),
-            (Split::Test, 1),
-        ]),
-        target_example_counts: BTreeMap::from([
-            (Split::Train, 2),
-            (Split::Calibration, 1),
-            (Split::Test, 0),
-        ]),
-        group_count_deviations: BTreeMap::from([
-            (Split::Train, -1),
-            (Split::Calibration, 0),
-            (Split::Test, 1),
-        ]),
-        forced_constraints: Default::default(),
-        hard_negative_class_counts: HardNegativeClass::ALL
-            .into_iter()
-            .map(|class| {
-                (
-                    class,
-                    BTreeMap::from([
-                        (Split::Train, 0),
-                        (
-                            Split::Calibration,
-                            if class == HardNegativeClass::StarterFileOrTemplate {
-                                1
-                            } else {
-                                0
-                            },
-                        ),
-                        (Split::Test, 0),
-                    ]),
-                )
-            })
-            .collect(),
-        calibration_fit_component_ids: vec![COMPONENT_EX_2.to_owned()],
-        calibration_check_component_ids: Vec::new(),
-        calibration_fit_group_count: 1,
-        calibration_check_group_count: 0,
-        calibration_fit_example_count: 1,
-        calibration_check_example_count: 0,
-        blocked_or_unsupported_strata: Vec::new(),
-        zero_crossing_verified: true,
-        near_duplicate_edges_crossing_splits: 0,
-        synthetic_train_only_verified: true,
         held_out_unit_kind: None,
+        held_out_example_ids: None,
         exchange_sha256: "0".repeat(64),
         metadata_sha256: "0".repeat(64),
         adjudication_sha256: "0".repeat(64),
@@ -788,7 +777,7 @@ fn full_fixture() -> FullFixture {
         source_package_sha256: None,
         source_split_proof_sha256: None,
     };
-    FullFixture {
+    let mut fixture = FullFixture {
         manifest,
         annotations,
         companion,
@@ -798,7 +787,9 @@ fn full_fixture() -> FullFixture {
         exchange,
         proof,
         originals,
-    }
+    };
+    rehash_fixture_proof(&mut fixture, &[]);
+    fixture
 }
 
 #[test]
@@ -897,6 +888,22 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
         verified.entries["exchange.json"]
     );
     assert_eq!(decoded_proof.package_kind, PackageKind::Full);
+    assert_eq!(decoded_proof.held_out_unit_kind, None);
+    assert_eq!(decoded_proof.held_out_example_ids, None);
+    assert_eq!(
+        decoded_proof.metadata_sha256,
+        verified.entries["companion_metadata.json"]
+    );
+    assert_eq!(
+        decoded_proof.adjudication_sha256,
+        verified.entries["annotations.json"]
+    );
+    assert_eq!(
+        decoded_proof.content_manifest_sha256,
+        verified.entries["content_manifest.json"]
+    );
+    let proof_json = std::str::from_utf8(&files["split_proof.json"]).unwrap();
+    assert!(proof_json.contains("\"held_out_unit_kind\":null,\"held_out_example_ids\":null,"));
     let decoded_package = decode_full_package_files(&files).unwrap();
     assert_eq!(decoded_package.manifest, manifest);
     assert_eq!(decoded_package.annotations, annotations);
@@ -912,16 +919,19 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
         decoded_subset.manifest.package_kind,
         PackageKind::DevelopmentSubset
     );
+    assert_eq!(decoded_subset.manifest.schema_version, "2");
     assert_eq!(decoded_subset.manifest.package_id, "package-fixture-subset");
+    assert_eq!(decoded_subset.split_proof.held_out_unit_kind, None);
+    assert_eq!(decoded_subset.split_proof.held_out_example_ids, None);
+    let subset_proof_json = std::str::from_utf8(&subset["split_proof.json"]).unwrap();
+    assert!(!subset_proof_json.contains("held_out_example_ids"));
     assert_eq!(
         decoded_subset.split_proof.source_package_sha256,
         Some(verified.package_sha256.clone())
     );
-    assert!(
-        decoded_subset
-            .split_proof
-            .source_split_proof_sha256
-            .is_some()
+    assert_eq!(
+        decoded_subset.split_proof.source_split_proof_sha256,
+        Some(verified.entries["split_proof.json"].clone())
     );
     assert!(
         decoded_subset
@@ -929,6 +939,20 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
             .examples
             .iter()
             .all(|row| row.split != Split::Test)
+    );
+    assert!(
+        decoded_subset
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.example_id != "ex-3")
+    );
+    assert!(
+        decoded_subset
+            .content_manifest
+            .entries
+            .iter()
+            .all(|entry| entry.example_id != "ex-3")
     );
     let compat_root = std::path::Path::new("target/trimmed-resolver-package");
     let _ = fs::remove_dir_all(compat_root);
@@ -1041,19 +1065,7 @@ fn package_writer_writes_fresh_directory_and_round_trips_bytes() {
 fn package_reader_reads_written_files_and_requires_all_root_artifacts() {
     let root = std::path::Path::new("target/test-package-reader");
     let _ = fs::remove_dir_all(root);
-    let mut files = BTreeMap::new();
-    for name in [
-        "manifest.json",
-        "annotations.json",
-        "companion_metadata.json",
-        "content_manifest.json",
-        "exchange.json",
-        "split_proof.json",
-        "digests.json",
-    ] {
-        files.insert(name.to_owned(), format!("synthetic {name}").into_bytes());
-    }
-    files.insert("content/a.txt".to_owned(), b"abc".to_vec());
+    let files = build_fixture_with_resolutions(&full_fixture(), &[]);
     assert_eq!(write_package_files(root, &files), Ok(()));
     assert_eq!(read_package_files(root), Ok(files.clone()));
     fs::remove_file(root.join("digests.json")).unwrap();
@@ -1071,8 +1083,6 @@ fn conflict_resolution_preserves_prior_ids_and_names_the_resolving_record() {
         prior_adjudication_ids: vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()],
         resolved_adjudication_id: "adj-new".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-2".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: "Synthetic conflict resolution fixture.".to_owned(),
     };
@@ -1102,8 +1112,6 @@ fn conflict_resolution_matches_the_resolving_annotation_record() {
         prior_adjudication_ids: vec!["adj-old-1".to_owned(), "adj-old-2".to_owned()],
         resolved_adjudication_id: "adj-1".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-1".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: "Synthetic in-memory annotation for package validator tests.".to_owned(),
     };
@@ -1147,118 +1155,42 @@ fn conflict_resolution_matches_the_resolving_annotation_record() {
     );
 }
 
+fn validate_fixture(
+    fixture: &FullFixture,
+    resolutions: &[ConflictResolutionRecord],
+) -> Result<(), DatasetError> {
+    let mut sealed = fixture.clone();
+    rehash_fixture_proof(&mut sealed, resolutions);
+    validate_package_records(
+        &sealed.manifest,
+        &sealed.annotations,
+        &sealed.companion,
+        &sealed.content_manifest,
+        &sealed.exchange,
+        &sealed.proof,
+        resolutions,
+        &sealed.originals,
+    )
+}
+
+fn assert_graph_rejected(result: Result<(), DatasetError>) {
+    let message = format!("expected graph rejection, got {result:?}");
+    assert!(
+        matches!(
+            result,
+            Err(DatasetError::SplitLeakage)
+                | Err(DatasetError::InvalidInput("component_id_mismatch"))
+                | Err(DatasetError::InvalidInput("split_replay_mismatch"))
+        ),
+        "{message}"
+    );
+}
+
 #[test]
 fn hardened_package_gate_rejects_leakage_proof_scope_conflict_and_annotation_violations() {
     let base = full_fixture();
-    assert_eq!(
-        validate_package_records(
-            &base.manifest,
-            &base.annotations,
-            &base.companion,
-            &base.content_manifest,
-            &base.exchange,
-            &base.proof,
-            &[],
-        ),
-        Ok(())
-    );
-    let mut wrong_counts = full_fixture();
-    wrong_counts
-        .proof
-        .counts_by_split
-        .insert(Split::Calibration, 9);
-    assert_eq!(
-        validate_package_records(
-            &wrong_counts.manifest,
-            &wrong_counts.annotations,
-            &wrong_counts.companion,
-            &wrong_counts.content_manifest,
-            &wrong_counts.exchange,
-            &wrong_counts.proof,
-            &[],
-        )
-        .unwrap_err(),
-        DatasetError::InvalidInput("split_proof_count_mismatch")
-    );
-    let mut wrong_actual_groups = full_fixture();
-    wrong_actual_groups
-        .proof
-        .actual_group_counts
-        .insert(Split::Train, 2);
-    wrong_actual_groups
-        .proof
-        .group_count_deviations
-        .insert(Split::Train, 0);
-    assert_eq!(
-        validate_package_records(
-            &wrong_actual_groups.manifest,
-            &wrong_actual_groups.annotations,
-            &wrong_actual_groups.companion,
-            &wrong_actual_groups.content_manifest,
-            &wrong_actual_groups.exchange,
-            &wrong_actual_groups.proof,
-            &[],
-        )
-        .unwrap_err(),
-        DatasetError::InvalidInput("actual_group_count_mismatch")
-    );
-    let mut wrong_targets = full_fixture();
-    wrong_targets
-        .proof
-        .target_group_counts
-        .insert(Split::Train, 3);
-    wrong_targets
-        .proof
-        .group_count_deviations
-        .insert(Split::Train, -2);
-    assert_eq!(
-        validate_package_records(
-            &wrong_targets.manifest,
-            &wrong_targets.annotations,
-            &wrong_targets.companion,
-            &wrong_targets.content_manifest,
-            &wrong_targets.exchange,
-            &wrong_targets.proof,
-            &[],
-        )
-        .unwrap_err(),
-        DatasetError::InvalidInput("target_group_count_mismatch")
-    );
-    let mut wrong_calibration = full_fixture();
-    wrong_calibration.proof.calibration_fit_component_ids = vec![COMPONENT_EX_3.to_owned()];
-    assert_eq!(
-        validate_package_records(
-            &wrong_calibration.manifest,
-            &wrong_calibration.annotations,
-            &wrong_calibration.companion,
-            &wrong_calibration.content_manifest,
-            &wrong_calibration.exchange,
-            &wrong_calibration.proof,
-            &[],
-        )
-        .unwrap_err(),
-        DatasetError::InvalidInput("calibration_component_mismatch")
-    );
-    let mut wrong_hn = full_fixture();
-    wrong_hn
-        .proof
-        .hard_negative_class_counts
-        .get_mut(&HardNegativeClass::GeneratedCode)
-        .unwrap()
-        .insert(Split::Test, 1);
-    assert_eq!(
-        validate_package_records(
-            &wrong_hn.manifest,
-            &wrong_hn.annotations,
-            &wrong_hn.companion,
-            &wrong_hn.content_manifest,
-            &wrong_hn.exchange,
-            &wrong_hn.proof,
-            &[],
-        )
-        .unwrap_err(),
-        DatasetError::InvalidInput("hard_negative_class_count_mismatch")
-    );
+    assert_eq!(validate_fixture(&base, &[]), Ok(()));
+
     let mut wrong_component = full_fixture();
     wrong_component
         .companion
@@ -1267,16 +1199,7 @@ fn hardened_package_gate_rejects_leakage_proof_scope_conflict_and_annotation_vio
         .component_id =
         "component-0000000000000000000000000000000000000000000000000000000000000000".to_owned();
     assert_eq!(
-        validate_package_records(
-            &wrong_component.manifest,
-            &wrong_component.annotations,
-            &wrong_component.companion,
-            &wrong_component.content_manifest,
-            &wrong_component.exchange,
-            &wrong_component.proof,
-            &[],
-        )
-        .unwrap_err(),
+        validate_fixture(&wrong_component, &[]).unwrap_err(),
         DatasetError::InvalidInput("component_id_mismatch")
     );
     let mut hard_negative_on_positive = full_fixture();
@@ -1291,44 +1214,22 @@ fn hardened_package_gate_rejects_leakage_proof_scope_conflict_and_annotation_vio
         .unwrap()
         .hard_negative_class = Some(HardNegativeClass::GeneratedCode);
     assert_eq!(
-        validate_package_records(
-            &hard_negative_on_positive.manifest,
-            &hard_negative_on_positive.annotations,
-            &hard_negative_on_positive.companion,
-            &hard_negative_on_positive.content_manifest,
-            &hard_negative_on_positive.exchange,
-            &hard_negative_on_positive.proof,
-            &[],
-        )
-        .unwrap_err(),
+        validate_fixture(&hard_negative_on_positive, &[]).unwrap_err(),
         DatasetError::InvalidInput("hard_negative_on_positive_or_uncertain")
     );
     let mut orphan_annotation = full_fixture();
     let mut orphan = orphan_annotation.annotations["adj-1"].clone();
     orphan.adjudication_id = "adj-orphan".to_owned();
     orphan.supporting_spans.clear();
-    orphan.adjudicated_on = "not-a-date".to_owned();
     orphan_annotation
         .annotations
         .insert("adj-orphan".to_owned(), orphan);
     assert!(matches!(
-        validate_package_records(
-            &orphan_annotation.manifest,
-            &orphan_annotation.annotations,
-            &orphan_annotation.companion,
-            &orphan_annotation.content_manifest,
-            &orphan_annotation.exchange,
-            &orphan_annotation.proof,
-            &[],
-        ),
+        validate_fixture(&orphan_annotation, &[]),
         Err(DatasetError::InvalidInput(_))
     ));
+
     let mut unauthorized_cross = full_fixture();
-    unauthorized_cross
-        .manifest
-        .scope
-        .cohort_ids
-        .push("cohort-b".to_owned());
     unauthorized_cross
         .manifest
         .submissions
@@ -1336,135 +1237,134 @@ fn hardened_package_gate_rejects_leakage_proof_scope_conflict_and_annotation_vio
         .find(|submission| submission.submission_id == "submission-2")
         .unwrap()
         .cohort_id = "cohort-b".to_owned();
+    for entry in &mut unauthorized_cross.content_manifest.entries {
+        if entry.example_id == "ex-1" && entry.side == Side::Right {
+            entry.cohort_id = "cohort-b".to_owned();
+        }
+    }
     assert_eq!(
-        validate_package_records(
-            &unauthorized_cross.manifest,
-            &unauthorized_cross.annotations,
-            &unauthorized_cross.companion,
-            &unauthorized_cross.content_manifest,
-            &unauthorized_cross.exchange,
-            &unauthorized_cross.proof,
-            &[],
-        )
-        .unwrap_err(),
+        validate_fixture(&unauthorized_cross, &[]).unwrap_err(),
         DatasetError::Unauthorized
     );
-    unauthorized_cross.manifest.scope.cross_cohort_authorized = true;
-    unauthorized_cross.content_manifest.entries[1].cohort_id = "cohort-b".to_owned();
-    assert_eq!(
-        validate_package_records(
-            &unauthorized_cross.manifest,
-            &unauthorized_cross.annotations,
-            &unauthorized_cross.companion,
-            &unauthorized_cross.content_manifest,
-            &unauthorized_cross.exchange,
-            &unauthorized_cross.proof,
-            &[],
-        ),
-        Ok(())
-    );
+    unauthorized_cross
+        .manifest
+        .scope
+        .cohort_ids
+        .push("cohort-b".to_owned());
+    assert_eq!(validate_fixture(&unauthorized_cross, &[]), Ok(()));
+
     let mut shared_source_group = full_fixture();
-    shared_source_group.exchange.examples[2].source_group_id = "group-1".to_owned();
-    assert_eq!(
-        validate_package_records(
-            &shared_source_group.manifest,
-            &shared_source_group.annotations,
-            &shared_source_group.companion,
-            &shared_source_group.content_manifest,
-            &shared_source_group.exchange,
-            &shared_source_group.proof,
-            &[],
-        )
-        .unwrap_err(),
-        DatasetError::SplitLeakage
-    );
+    shared_source_group.exchange.examples[2].source_group_id =
+        "group-1".to_owned();
+    assert_graph_rejected(validate_fixture(&shared_source_group, &[]));
+
     let mut shared_submission = full_fixture();
     // Re-point ex-3 left side to submission-1's existing file so the manifest
     // content reference remains structurally valid while the submission leaks.
+    let ex3_left_path = shared_submission
+        .manifest
+        .submissions
+        .iter()
+        .find(|submission| submission.submission_id == "submission-5")
+        .unwrap()
+        .files[0]
+        .path
+        .clone();
+    let submission1_sha = shared_submission.manifest.submissions[0].files[0]
+        .content_sha256
+        .clone();
     shared_submission.exchange.examples[2].left_id = "submission-1".to_owned();
     shared_submission
         .annotations
         .get_mut("adj-3")
         .unwrap()
         .left_id = "submission-1".to_owned();
+    let file_1a = shared_submission.manifest.submissions[0].files[0]
+        .file_id
+        .clone();
     for entry in &mut shared_submission.content_manifest.entries {
         if entry.example_id == "ex-3" && entry.side == Side::Left {
-            entry.file_id = "file-1a".to_owned();
-            entry.content_sha256 = SHA_ABC.to_owned();
+            entry.file_id = file_1a.clone();
+            entry.content_sha256 = submission1_sha.clone();
         }
     }
     shared_submission
         .manifest
         .submissions
         .retain(|submission| submission.submission_id != "submission-5");
+    shared_submission.originals.remove(&ex3_left_path);
     shared_submission
         .annotations
         .get_mut("adj-3")
         .unwrap()
         .supporting_spans[0] = SupportingSpan {
         side: Side::Left,
-        file_id: "file-1a".to_owned(),
-        content_sha256: SHA_ABC.to_owned(),
+        file_id: file_1a,
+        content_sha256: submission1_sha,
         start_byte: 0,
         end_byte: 3,
     };
-    assert_eq!(
-        validate_package_records(
-            &shared_submission.manifest,
-            &shared_submission.annotations,
-            &shared_submission.companion,
-            &shared_submission.content_manifest,
-            &shared_submission.exchange,
-            &shared_submission.proof,
-            &[],
-        )
-        .unwrap_err(),
-        DatasetError::SplitLeakage
-    );
+    assert_graph_rejected(validate_fixture(&shared_submission, &[]));
+
     let mut conflicting_pair = full_fixture();
     conflicting_pair.exchange.examples[1].left_id = "submission-1".to_owned();
     conflicting_pair.exchange.examples[1].right_id = "submission-2".to_owned();
-    conflicting_pair.exchange.examples[1].source_group_id = "group-1".to_owned();
-    conflicting_pair
-        .annotations
-        .get_mut("adj-2")
-        .unwrap()
-        .left_id = "submission-1".to_owned();
-    conflicting_pair
-        .annotations
-        .get_mut("adj-2")
-        .unwrap()
-        .right_id = "submission-2".to_owned();
-    assert!(matches!(
-        validate_package_records(
-            &conflicting_pair.manifest,
-            &conflicting_pair.annotations,
-            &conflicting_pair.companion,
-            &conflicting_pair.content_manifest,
-            &conflicting_pair.exchange,
-            &conflicting_pair.proof,
-            &[],
-        ),
-        Err(DatasetError::InvalidInput(_)) | Err(DatasetError::SplitLeakage)
-    ));
+    conflicting_pair.exchange.examples[1].source_group_id =
+        "group-1".to_owned();
+    let first_left = conflicting_pair.annotations["adj-1"].supporting_spans[0].clone();
+    let first_right = conflicting_pair.annotations["adj-1"].supporting_spans[1].clone();
+    for entry in &mut conflicting_pair.content_manifest.entries {
+        if entry.example_id == "ex-2" && entry.side == Side::Left {
+            entry.file_id = first_left.file_id.clone();
+            entry.content_sha256 = first_left.content_sha256.clone();
+        }
+        if entry.example_id == "ex-2" && entry.side == Side::Right {
+            entry.file_id = first_right.file_id.clone();
+            entry.content_sha256 = first_right.content_sha256.clone();
+        }
+    }
+    let second_annotation = conflicting_pair.annotations.get_mut("adj-2").unwrap();
+    second_annotation.left_id = "submission-1".to_owned();
+    second_annotation.right_id = "submission-2".to_owned();
+    second_annotation.supporting_spans = vec![first_left, first_right];
+    assert_eq!(
+        validate_fixture(&conflicting_pair, &[]).unwrap_err(),
+        DatasetError::InvalidInput("conflicting_pair_labels")
+    );
 }
 
-fn rewrite_split_proof_files(
+const ROOT_ARTIFACTS: [&str; 7] = [
+    "manifest.json",
+    "annotations.json",
+    "companion_metadata.json",
+    "content_manifest.json",
+    "exchange.json",
+    "split_proof.json",
+    "digests.json",
+];
+
+fn original_files_from_package_files(
     files: &BTreeMap<String, Vec<u8>>,
-    proof: &SplitProof,
+) -> BTreeMap<String, Vec<u8>> {
+    files
+        .iter()
+        .filter(|(path, _)| !ROOT_ARTIFACTS.contains(&path.as_str()))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect()
+}
+
+fn reseal_package_files(
+    files: &BTreeMap<String, Vec<u8>>,
+    package_id: &str,
+    package_version: &str,
 ) -> BTreeMap<String, Vec<u8>> {
     let mut rewritten: BTreeMap<String, Vec<u8>> = files
         .iter()
         .filter(|(path, _)| path.as_str() != "digests.json")
         .map(|(path, bytes)| (path.clone(), bytes.clone()))
         .collect();
-    rewritten.insert(
-        "split_proof.json".to_owned(),
-        proof.to_json_string().into_bytes(),
-    );
-    let digest =
-        PackageDigestManifest::from_artifact_bytes("package-projection-1", "2.0.0", &rewritten)
-            .expect("rewritten package artifacts should digest");
+    let digest = PackageDigestManifest::from_artifact_bytes(package_id, package_version, &rewritten)
+        .expect("rewritten package artifacts should digest");
     rewritten.insert(
         "digests.json".to_owned(),
         digest.to_json_string().into_bytes(),
@@ -1497,28 +1397,51 @@ fn package_validation_rejects_conflicting_labels_and_partition_proof_mismatch() 
 
     let files = projection_package_files();
     let decoded = decode_package_files(&files).unwrap();
-    let mut wrong_ids = decoded.split_proof.clone();
-    wrong_ids.calibration_fit_component_ids = vec![PROJECTION_COMPONENT_TEST.to_owned()];
+    let originals = original_files_from_package_files(&files);
+    let validate_decoded = |decoded: &homework_datasets::DecodedPackage| {
+        validate_package_records(
+            &decoded.manifest,
+            &decoded.annotations,
+            &decoded.companion,
+            &decoded.content_manifest,
+            &decoded.exchange,
+            &decoded.split_proof,
+            &decoded.conflict_resolutions,
+            &originals,
+        )
+    };
+    assert_eq!(validate_decoded(&decoded), Ok(()));
+
+    let mut wrong_part = decoded.clone();
+    wrong_part
+        .companion
+        .get_mut("ex-cal")
+        .unwrap()
+        .calibration_part = Some(CalibrationPart::Check);
+    assert!(matches!(
+        validate_decoded(&wrong_part),
+        Err(DatasetError::InvalidInput(_)) | Err(DatasetError::SplitLeakage)
+    ));
+    let mut missing_part = decoded.clone();
+    missing_part
+        .companion
+        .get_mut("ex-cal")
+        .unwrap()
+        .calibration_part = None;
     assert_eq!(
-        decode_package_files(&rewrite_split_proof_files(&files, &wrong_ids)).unwrap_err(),
-        DatasetError::InvalidInput("calibration_component_mismatch")
+        validate_decoded(&missing_part).unwrap_err(),
+        DatasetError::InvalidInput("missing_calibration_part")
     );
-    let mut wrong_examples = decoded.split_proof.clone();
-    wrong_examples.calibration_fit_example_count = 0;
+    let mut wrong_component = decoded.clone();
+    wrong_component
+        .companion
+        .get_mut("ex-train")
+        .unwrap()
+        .component_id =
+        "component-0000000000000000000000000000000000000000000000000000000000000000".to_owned();
     assert_eq!(
-        decode_package_files(&rewrite_split_proof_files(&files, &wrong_examples)).unwrap_err(),
-        DatasetError::InvalidInput("calibration_example_count_mismatch")
-    );
-    let mut wrong_groups = decoded.split_proof.clone();
-    wrong_groups
-        .actual_group_counts
-        .insert(Split::Calibration, 2);
-    wrong_groups
-        .group_count_deviations
-        .insert(Split::Calibration, 1);
-    assert_eq!(
-        decode_package_files(&rewrite_split_proof_files(&files, &wrong_groups)).unwrap_err(),
-        DatasetError::InvalidInput("actual_group_count_mismatch")
+        validate_decoded(&wrong_component).unwrap_err(),
+        DatasetError::InvalidInput("component_id_mismatch")
     );
 }
 
@@ -1569,7 +1492,7 @@ fn projection_package_files() -> BTreeMap<String, Vec<u8>> {
     let manifest = PackageManifest {
         package_id: "package-projection-1".to_owned(),
         package_version: "2.0.0".to_owned(),
-        schema_version: "1".to_owned(),
+        schema_version: "3".to_owned(),
         package_kind: PackageKind::Full,
         ontology_version: "homework-ontology/1".to_owned(),
         scope: authorization(),
@@ -1661,8 +1584,6 @@ fn projection_package_files() -> BTreeMap<String, Vec<u8>> {
         group_id: None,
         label,
         hard_negative_class,
-        adjudicator: "annotator-1".to_owned(),
-        adjudicated_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: "Synthetic package projection fixture.".to_owned(),
         supporting_spans: vec![
@@ -1734,12 +1655,12 @@ fn projection_package_files() -> BTreeMap<String, Vec<u8>> {
                 synthetic: false,
                 adjudication_id: "adj-train".to_owned(),
                 component_id: PROJECTION_COMPONENT_TRAIN.to_owned(),
+                leakage_units: Vec::new(),
                 stratum: ExampleStratum {
                     modality: Some("text".to_owned()),
                     ..ExampleStratum::default()
                 },
                 calibration_part: None,
-                generation_provenance: None,
             },
         ),
         (
@@ -1749,9 +1670,9 @@ fn projection_package_files() -> BTreeMap<String, Vec<u8>> {
                 synthetic: false,
                 adjudication_id: "adj-cal".to_owned(),
                 component_id: PROJECTION_COMPONENT_CAL.to_owned(),
+                leakage_units: Vec::new(),
                 stratum: ExampleStratum::default(),
                 calibration_part: Some(CalibrationPart::Fit),
-                generation_provenance: None,
             },
         ),
         (
@@ -1761,9 +1682,9 @@ fn projection_package_files() -> BTreeMap<String, Vec<u8>> {
                 synthetic: false,
                 adjudication_id: "adj-test".to_owned(),
                 component_id: PROJECTION_COMPONENT_TEST.to_owned(),
+                leakage_units: Vec::new(),
                 stratum: ExampleStratum::default(),
                 calibration_part: None,
-                generation_provenance: None,
             },
         ),
     ]);
@@ -1794,69 +1715,13 @@ fn projection_package_files() -> BTreeMap<String, Vec<u8>> {
             ),
         ],
     };
-    let hard_negative_class_counts: BTreeMap<HardNegativeClass, BTreeMap<Split, u64>> =
-        HardNegativeClass::ALL
-            .into_iter()
-            .map(|class| {
-                let mut counts = BTreeMap::from([
-                    (Split::Train, 0u64),
-                    (Split::Calibration, 0u64),
-                    (Split::Test, 0u64),
-                ]);
-                if class == HardNegativeClass::StarterFileOrTemplate {
-                    counts.insert(Split::Train, 1);
-                }
-                (class, counts)
-            })
-            .collect();
     let proof = SplitProof {
         policy_version: "grouped-split/1".to_owned(),
         seed: "projection-seed-7".to_owned(),
         ontology_version: "homework-ontology/1".to_owned(),
         near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
-        counts_by_split: BTreeMap::from([
-            (Split::Train, 1),
-            (Split::Calibration, 1),
-            (Split::Test, 1),
-        ]),
-        unit_assignments: BTreeMap::from([
-            (Split::Train, Vec::new()),
-            (Split::Calibration, Vec::new()),
-            (Split::Test, Vec::new()),
-        ]),
-        target_group_counts: BTreeMap::from([
-            (Split::Train, 2),
-            (Split::Calibration, 1),
-            (Split::Test, 0),
-        ]),
-        actual_group_counts: BTreeMap::from([
-            (Split::Train, 1),
-            (Split::Calibration, 1),
-            (Split::Test, 1),
-        ]),
-        target_example_counts: BTreeMap::from([
-            (Split::Train, 2),
-            (Split::Calibration, 1),
-            (Split::Test, 0),
-        ]),
-        group_count_deviations: BTreeMap::from([
-            (Split::Train, -1),
-            (Split::Calibration, 0),
-            (Split::Test, 1),
-        ]),
-        forced_constraints: Default::default(),
-        hard_negative_class_counts,
-        calibration_fit_component_ids: vec![PROJECTION_COMPONENT_CAL.to_owned()],
-        calibration_check_component_ids: Vec::new(),
-        calibration_fit_group_count: 1,
-        calibration_check_group_count: 0,
-        calibration_fit_example_count: 1,
-        calibration_check_example_count: 0,
-        blocked_or_unsupported_strata: Vec::new(),
-        zero_crossing_verified: true,
-        near_duplicate_edges_crossing_splits: 0,
-        synthetic_train_only_verified: true,
         held_out_unit_kind: None,
+        held_out_example_ids: None,
         exchange_sha256: "0".repeat(64),
         metadata_sha256: "0".repeat(64),
         adjudication_sha256: "0".repeat(64),
@@ -1958,8 +1823,9 @@ fn package_projection_preserves_original_proof_and_verified_resolver() {
         Some(&CalibrationPart::Fit)
     );
     assert!(!bundle.calibration_partition.contains_key("ex-train"));
+    assert!(metadata.leakage_units.is_empty());
     let adjudication = bundle.adjudications.get("adj-train").unwrap();
-    assert_eq!(adjudication.adjudicator, "annotator-1");
+    assert_eq!(adjudication.definition_version, "homework-ontology/1");
     assert_eq!(adjudication.supporting_spans.len(), 2);
 
     let mut via_files = project_package_files(&files).unwrap();
@@ -1978,7 +1844,7 @@ fn package_projection_preserves_original_proof_and_verified_resolver() {
         )
         .unwrap();
     assert_eq!(left.bytes, b"abc");
-    assert_eq!(left.scope_id, auth.scope_id);
+    assert_eq!(left.assignment_id, auth.assignment_id);
     assert_eq!(left.example_id, "ex-train");
     assert_eq!(left.side, Side::Left);
     assert_eq!(left.file_id, "file-train-left");
@@ -2079,33 +1945,32 @@ fn package_projection_preserves_original_proof_and_verified_resolver() {
 }
 
 #[test]
-fn development_projection_rejects_test_rows_and_subset_omits_test_proof_keys() {
+fn development_projection_rejects_full_and_test_rows_and_subset_omits_held_out_ids() {
     let files = projection_package_files();
     assert_eq!(
         project_development_package_files(&files).unwrap_err(),
-        DatasetError::InvalidInput("test_split_in_development_projection")
+        DatasetError::InvalidInput("full_package_in_development_projection")
     );
     let full = decode_package_files(&files).unwrap();
+    assert_eq!(full.manifest.schema_version, "3");
+    assert_eq!(full.split_proof.held_out_unit_kind, None);
+    assert_eq!(full.split_proof.held_out_example_ids, None);
     let subset =
         build_development_subset_files(&files, "package-projection-subset", "2.0.1").unwrap();
     let decoded_subset = decode_package_files(&subset).unwrap();
+    assert_eq!(decoded_subset.manifest.schema_version, "2");
     let proof = &decoded_subset.split_proof;
     assert_eq!(
         decoded_subset.manifest.package_kind,
         PackageKind::DevelopmentSubset
     );
-    assert!(!proof.counts_by_split.contains_key(&Split::Test));
-    assert!(!proof.target_group_counts.contains_key(&Split::Test));
-    assert!(!proof.actual_group_counts.contains_key(&Split::Test));
-    assert!(!proof.target_example_counts.contains_key(&Split::Test));
-    assert!(!proof.group_count_deviations.contains_key(&Split::Test));
-    assert!(!proof.unit_assignments.contains_key(&Split::Test));
-    assert!(
-        proof
-            .hard_negative_class_counts
-            .values()
-            .all(|counts| !counts.contains_key(&Split::Test))
-    );
+    assert_eq!(proof.package_kind, PackageKind::DevelopmentSubset);
+    assert_eq!(proof.held_out_unit_kind, None);
+    assert_eq!(proof.held_out_example_ids, None);
+    let subset_proof_json = std::str::from_utf8(&subset["split_proof.json"]).unwrap();
+    assert!(!subset_proof_json.contains("held_out_example_ids"));
+    assert_eq!(proof.policy_version, "grouped-split/1");
+    assert_eq!(proof.immutable_version, "split-proof/2.0.1");
     assert_eq!(
         proof.source_package_sha256,
         Some(full.digests.package_sha256.clone())
@@ -2127,12 +1992,9 @@ fn development_projection_rejects_test_rows_and_subset_omits_test_proof_keys() {
             .iter()
             .any(|row| row.split == Split::Test)
     );
-    assert!(
-        bundle
-            .split_proof
-            .hard_negative_class_counts
-            .values()
-            .all(|counts| !counts.contains_key(&Split::Test))
+    assert_eq!(
+        bundle.metadata.get("ex-train").unwrap().leakage_units,
+        Vec::new()
     );
     let projection = bundle.package_projection.as_ref().unwrap();
     assert_eq!(
@@ -2163,21 +2025,27 @@ fn development_projection_rejects_test_rows_and_subset_omits_test_proof_keys() {
             .unwrap_err(),
         DatasetError::InvalidInput("unknown_example")
     );
-    let mut test_split_key = decoded_subset.split_proof.clone();
-    test_split_key.counts_by_split.insert(Split::Test, 0);
+    let mut subset_with_held_out = decoded_subset.split_proof.clone();
+    subset_with_held_out.held_out_example_ids = Some(vec!["ex-train".to_owned()]);
     assert_eq!(
-        test_split_key.validate().unwrap_err(),
-        DatasetError::InvalidInput("split_proof_key_mismatch")
+        subset_with_held_out.validate().unwrap_err(),
+        DatasetError::InvalidInput("held_out_example_ids_in_development_subset")
     );
-    let mut bad_proof = decoded_subset.split_proof.clone();
-    bad_proof
-        .hard_negative_class_counts
-        .get_mut(&HardNegativeClass::StarterFileOrTemplate)
-        .unwrap()
-        .insert(Split::Test, 0);
+    let mut wrong_kind_only = decoded_subset.split_proof.clone();
+    wrong_kind_only.package_kind = PackageKind::Full;
+    wrong_kind_only.source_package_sha256 = None;
+    wrong_kind_only.source_split_proof_sha256 = None;
+    wrong_kind_only.held_out_unit_kind = Some(HeldOutUnitKind::Time);
     assert_eq!(
-        bad_proof.validate().unwrap_err(),
-        DatasetError::InvalidInput("test_proof_key_in_development_subset")
+        wrong_kind_only.validate().unwrap_err(),
+        DatasetError::InvalidInput("held_out_kind_without_example_ids")
+    );
+    let mut wrong_ids_only = wrong_kind_only.clone();
+    wrong_ids_only.held_out_unit_kind = None;
+    wrong_ids_only.held_out_example_ids = Some(vec!["ex-train".to_owned()]);
+    assert_eq!(
+        wrong_ids_only.validate().unwrap_err(),
+        DatasetError::InvalidInput("held_out_example_ids_without_kind")
     );
     assert_eq!(
         resolver
@@ -2275,6 +2143,337 @@ fn historical_record(
     record
 }
 
+struct LeanExample {
+    example_id: &'static str,
+    left_id: &'static str,
+    right_id: &'static str,
+    left_content: &'static [u8],
+    right_content: &'static [u8],
+    label: Label,
+    hard_negative: Option<HardNegativeClass>,
+    synthetic: bool,
+    group_id: Option<&'static str>,
+    leakage_units: Vec<LeakageUnit>,
+    left_author_key: Option<&'static str>,
+    right_author_key: Option<&'static str>,
+}
+
+fn lean_example(
+    example_id: &'static str,
+    left_id: &'static str,
+    right_id: &'static str,
+    left_content: &'static [u8],
+    right_content: &'static [u8],
+    label: Label,
+) -> LeanExample {
+    LeanExample {
+        example_id,
+        left_id,
+        right_id,
+        left_content,
+        right_content,
+        label,
+        hard_negative: None,
+        synthetic: false,
+        group_id: None,
+        leakage_units: Vec::new(),
+        left_author_key: None,
+        right_author_key: None,
+    }
+}
+
+fn try_plan_leak_fixture(
+    examples: &[LeanExample],
+    seed: &str,
+    held_out: Option<HeldOutInput>,
+) -> Result<FullFixture, DatasetError> {
+    let mut submissions: Vec<PackageSubmission> = Vec::new();
+    let mut annotations: BTreeMap<String, PackageAnnotationRecord> = BTreeMap::new();
+    let mut content_entries: Vec<ContentManifestEntry> = Vec::new();
+    let mut originals: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut documents: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut dataset_examples: Vec<LabeledExample> = Vec::new();
+    for spec in examples {
+        let example_id = spec.example_id.to_owned();
+        let left_path = format!("content/{example_id}-left.txt");
+        let right_path = format!("content/{example_id}-right.txt");
+        let left_file_id = format!("file-{example_id}-left");
+        let right_file_id = format!("file-{example_id}-right");
+        let left_sha = sha256_of(spec.left_content);
+        let right_sha = sha256_of(spec.right_content);
+        for (submission_id, author_key, file_id, path, bytes, sha) in [
+            (
+                spec.left_id,
+                spec.left_author_key,
+                left_file_id.clone(),
+                left_path.clone(),
+                spec.left_content,
+                left_sha.clone(),
+            ),
+            (
+                spec.right_id,
+                spec.right_author_key,
+                right_file_id.clone(),
+                right_path.clone(),
+                spec.right_content,
+                right_sha.clone(),
+            ),
+        ] {
+            submissions.push(PackageSubmission {
+                submission_id: submission_id.to_owned(),
+                author_key: author_key.map(str::to_owned),
+                cohort_id: "cohort-a".to_owned(),
+                assignment_id: "assignment-1".to_owned(),
+                files: vec![PackageFileReference {
+                    file_id: file_id.clone(),
+                    path: path.clone(),
+                    media_type: "text".to_owned(),
+                    encoding: "utf-8".to_owned(),
+                    byte_length: bytes.len() as u64,
+                    content_sha256: sha.clone(),
+                }],
+            });
+            originals.insert(path.clone(), bytes.to_vec());
+            content_entries.push(ContentManifestEntry {
+                example_id: example_id.clone(),
+                side: if submission_id == spec.left_id {
+                    Side::Left
+                } else {
+                    Side::Right
+                },
+                file_id,
+                cohort_id: "cohort-a".to_owned(),
+                content_sha256: sha,
+                byte_length: bytes.len() as u64,
+            });
+        }
+        let adjudication_id = format!("adj-{example_id}");
+        let supporting_spans = vec![
+            SupportingSpan {
+                side: Side::Left,
+                file_id: left_file_id,
+                content_sha256: left_sha,
+                start_byte: 0,
+                end_byte: spec.left_content.len() as u64,
+            },
+            SupportingSpan {
+                side: Side::Right,
+                file_id: right_file_id,
+                content_sha256: right_sha,
+                start_byte: 0,
+                end_byte: spec.right_content.len() as u64,
+            },
+        ];
+        annotations.insert(
+            adjudication_id.clone(),
+            PackageAnnotationRecord {
+                adjudication_id: adjudication_id.clone(),
+                left_id: spec.left_id.to_owned(),
+                right_id: spec.right_id.to_owned(),
+                group_id: spec.group_id.map(str::to_owned),
+                label: spec.label,
+                hard_negative_class: spec.hard_negative,
+                definition_version: "homework-ontology/1".to_owned(),
+                rationale: "Synthetic lean package fixture annotation.".to_owned(),
+                supporting_spans: supporting_spans.clone(),
+            },
+        );
+        let mut effective_units: BTreeSet<LeakageUnit> =
+            spec.leakage_units.iter().cloned().collect();
+        for author_key in [spec.left_author_key, spec.right_author_key]
+            .into_iter()
+            .flatten()
+        {
+            if !author_key.is_empty() {
+                effective_units.insert(LeakageUnit {
+                    kind: LeakageUnitKind::Author,
+                    id: author_key.to_owned(),
+                });
+            }
+        }
+        dataset_examples.push(LabeledExample {
+            example_id: example_id.clone(),
+            left_id: spec.left_id.to_owned(),
+            right_id: spec.right_id.to_owned(),
+            left_cohort_id: "cohort-a".to_owned(),
+            right_cohort_id: "cohort-a".to_owned(),
+            label: spec.label,
+            hard_negative: spec.hard_negative,
+            adjudication: Adjudication {
+                adjudication_id,
+                definition_version: "homework-ontology/1".to_owned(),
+                rationale: "Synthetic lean package fixture annotation.".to_owned(),
+                supporting_spans,
+                group_id: spec.group_id.map(str::to_owned),
+            },
+            source_group_id: format!("group-{example_id}"),
+            leakage_units: effective_units.into_iter().collect(),
+            synthetic: spec.synthetic,
+        });
+        documents.insert(
+            example_id,
+            vec![spec.left_content.to_vec(), spec.right_content.to_vec()],
+        );
+    }
+    submissions.sort_by(|left, right| left.submission_id.cmp(&right.submission_id));
+    content_entries.sort_by(|left, right| {
+        (&left.example_id, left.side, &left.file_id).cmp(&(
+            &right.example_id,
+            right.side,
+            &right.file_id,
+        ))
+    });
+    let dataset = IngestedDataset {
+        scope: authorization(),
+        ontology_version: "homework-ontology/1".to_owned(),
+        examples: dataset_examples,
+    };
+    let policy = SplitPolicy {
+        policy_version: "grouped-split/1".to_owned(),
+        seed: seed.to_owned(),
+    };
+    let splitter = DeterministicGroupedSplitter;
+    let plan = splitter.assign_splits_with_plan_and_content(
+        &dataset,
+        &policy,
+        &documents,
+        held_out.as_ref(),
+    )?;
+    let mut companion: BTreeMap<String, PackageCompanionRecord> = BTreeMap::new();
+    for spec in examples {
+        let metadata = plan
+            .result
+            .metadata
+            .get(spec.example_id)
+            .ok_or(DatasetError::InvalidInput("missing_example_metadata"))?;
+        let mut persisted_units = spec.leakage_units.clone();
+        persisted_units.sort();
+        persisted_units.dedup();
+        companion.insert(
+            spec.example_id.to_owned(),
+            PackageCompanionRecord {
+                hard_negative_class: metadata.hard_negative_class,
+                synthetic: metadata.synthetic,
+                adjudication_id: metadata.adjudication_id.clone(),
+                component_id: metadata.component_id.clone(),
+                leakage_units: persisted_units,
+                stratum: ExampleStratum::default(),
+                calibration_part: plan
+                    .calibration_partition
+                    .get(spec.example_id)
+                    .copied(),
+            },
+        );
+    }
+    let manifest = PackageManifest {
+        package_id: "package-lean-fixture".to_owned(),
+        package_version: "1.0.0".to_owned(),
+        schema_version: "3".to_owned(),
+        package_kind: PackageKind::Full,
+        ontology_version: "homework-ontology/1".to_owned(),
+        scope: authorization(),
+        submissions,
+    };
+    let mut proof = SplitProof {
+        policy_version: "grouped-split/1".to_owned(),
+        seed: seed.to_owned(),
+        ontology_version: "homework-ontology/1".to_owned(),
+        near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
+        held_out_unit_kind: None,
+        held_out_example_ids: None,
+        exchange_sha256: "0".repeat(64),
+        metadata_sha256: "0".repeat(64),
+        adjudication_sha256: "0".repeat(64),
+        content_manifest_sha256: "0".repeat(64),
+        immutable_version: "split-proof/1.0.0".to_owned(),
+        package_kind: PackageKind::Full,
+        source_package_sha256: None,
+        source_split_proof_sha256: None,
+    };
+    plan.apply_to_proof(&mut proof);
+    let exchange = plan.result.exchange;
+    let mut fixture = FullFixture {
+        manifest,
+        annotations,
+        companion,
+        content_manifest: ContentManifest {
+            entries: content_entries,
+        },
+        exchange,
+        proof,
+        originals,
+    };
+    rehash_fixture_proof(&mut fixture, &[]);
+    Ok(fixture)
+}
+
+fn plan_leak_fixture(examples: &[LeanExample], seed: &str) -> FullFixture {
+    try_plan_leak_fixture(examples, seed, None).expect("fixture should satisfy grouped-split/1")
+}
+
+fn replace_example_file(
+    fixture: &mut FullFixture,
+    example_id: &str,
+    side: Side,
+    bytes: &[u8],
+) {
+    let row = fixture
+        .exchange
+        .examples
+        .iter()
+        .find(|row| row.example_id == example_id)
+        .expect("example in exchange")
+        .clone();
+    let submission_id = match side {
+        Side::Left => row.left_id.clone(),
+        Side::Right => row.right_id.clone(),
+    };
+    let sha = sha256_of(bytes);
+    let file_id = fixture
+        .content_manifest
+        .entries
+        .iter()
+        .find(|entry| entry.example_id == example_id && entry.side == side)
+        .expect("content entry")
+        .file_id
+        .clone();
+    let path = {
+        let submission = fixture
+            .manifest
+            .submissions
+            .iter_mut()
+            .find(|submission| submission.submission_id == submission_id)
+            .expect("submission in manifest");
+        let file = submission
+            .files
+            .iter_mut()
+            .find(|file| file.file_id == file_id)
+            .expect("file in submission");
+        file.byte_length = bytes.len() as u64;
+        file.content_sha256 = sha.clone();
+        file.path.clone()
+    };
+    fixture.originals.insert(path, bytes.to_vec());
+    for entry in &mut fixture.content_manifest.entries {
+        if entry.example_id == example_id && entry.side == side {
+            entry.byte_length = bytes.len() as u64;
+            entry.content_sha256 = sha.clone();
+        }
+    }
+    let adjudication_id = fixture.companion[example_id].adjudication_id.clone();
+    let annotation = fixture
+        .annotations
+        .get_mut(&adjudication_id)
+        .expect("annotation for example");
+    for span in &mut annotation.supporting_spans {
+        if span.side == side {
+            span.content_sha256 = sha.clone();
+            span.end_byte = bytes.len() as u64;
+        }
+    }
+    rehash_fixture_proof(fixture, &[]);
+}
+
 fn build_fixture_with_resolutions(
     fixture: &FullFixture,
     resolutions: &[ConflictResolutionRecord],
@@ -2309,8 +2508,6 @@ fn subset_export_retains_included_pair_conflict_history_without_test_records() {
         prior_adjudication_ids: vec!["adj-prior-a".to_owned(), "adj-prior-b".to_owned()],
         resolved_adjudication_id: "adj-1".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-1".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: template.rationale.clone(),
     };
@@ -2361,7 +2558,7 @@ fn subset_export_retains_included_pair_conflict_history_without_test_records() {
 }
 
 #[test]
-fn subset_export_retains_included_group_conflict_history_across_splits() {
+fn subset_export_retains_included_group_conflict_history_across_included_splits() {
     let mut fixture = full_fixture();
     let resolved_template = {
         let annotation = fixture.annotations.get_mut("adj-1").unwrap();
@@ -2395,8 +2592,6 @@ fn subset_export_retains_included_group_conflict_history_across_splits() {
         ],
         resolved_adjudication_id: "adj-1".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-1".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: resolved_template.rationale.clone(),
     };
@@ -2409,6 +2604,7 @@ fn subset_export_retains_included_group_conflict_history_across_splits() {
         decoded.annotations["adj-1"].group_id.as_deref(),
         Some("group-conflict-1")
     );
+    assert_eq!(decoded.annotations["adj-2"].group_id, None);
     for retained in ["adj-history-cal-pair", "adj-history-train-pair"] {
         assert_eq!(
             decoded.annotations[retained].group_id.as_deref(),
@@ -2435,11 +2631,8 @@ fn subset_export_fails_closed_when_resolution_requires_withheld_test_adjudicatio
         annotation.group_id = Some("group-withheld-1".to_owned());
         annotation.clone()
     };
-    let test_template = {
-        let annotation = fixture.annotations.get_mut("adj-3").unwrap();
-        annotation.group_id = Some("group-withheld-1".to_owned());
-        annotation.clone()
-    };
+    let test_template = fixture.annotations["adj-3"].clone();
+    let calibration_template = fixture.annotations["adj-2"].clone();
     fixture.annotations.insert(
         "adj-withheld-prior".to_owned(),
         historical_record(
@@ -2449,13 +2642,23 @@ fn subset_export_fails_closed_when_resolution_requires_withheld_test_adjudicatio
             Some("group-withheld-1"),
         ),
     );
+    fixture.annotations.insert(
+        "adj-history-included-prior".to_owned(),
+        historical_record(
+            &calibration_template,
+            "adj-history-included-prior",
+            Label::UnrelatedNegative,
+            Some("group-withheld-1"),
+        ),
+    );
     let resolution = ConflictResolutionRecord {
         conflict_key: "group:group-withheld-1".to_owned(),
-        prior_adjudication_ids: vec!["adj-3".to_owned(), "adj-withheld-prior".to_owned()],
+        prior_adjudication_ids: vec![
+            "adj-history-included-prior".to_owned(),
+            "adj-withheld-prior".to_owned(),
+        ],
         resolved_adjudication_id: "adj-1".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-1".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: resolved_template.rationale.clone(),
     };
@@ -2488,8 +2691,6 @@ fn subset_decode_rejects_unreferenced_annotations_not_claimed_by_conflict_histor
         prior_adjudication_ids: vec!["adj-prior-a".to_owned(), "adj-prior-b".to_owned()],
         resolved_adjudication_id: "adj-1".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-1".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: template.rationale.clone(),
     };
@@ -2624,8 +2825,6 @@ fn subset_export_fails_closed_when_required_history_has_no_subset_content() {
         ],
         resolved_adjudication_id: "adj-1".to_owned(),
         resolved_label: Label::CopyingPositive,
-        resolving_adjudicator: "annotator-1".to_owned(),
-        resolved_on: "2026-12-21".to_owned(),
         definition_version: "homework-ontology/1".to_owned(),
         rationale: template.rationale.clone(),
     };
@@ -2635,4 +2834,1262 @@ fn subset_export_fails_closed_when_required_history_has_no_subset_content() {
             .unwrap_err(),
         DatasetError::InvalidInput("conflict_history_requires_excluded_adjudication")
     );
+}
+
+#[test]
+fn package_constructors_match_raw_auto_graph_and_replay() {
+    let fixture = full_fixture();
+    let mut examples = Vec::new();
+    for row in &fixture.exchange.examples {
+        let record = &fixture.companion[&row.example_id];
+        let annotation = &fixture.annotations[&record.adjudication_id];
+        examples.push(LabeledExample {
+            example_id: row.example_id.clone(),
+            left_id: row.left_id.clone(),
+            right_id: row.right_id.clone(),
+            left_cohort_id: "cohort-a".to_owned(),
+            right_cohort_id: "cohort-a".to_owned(),
+            label: row.label,
+            hard_negative: annotation.hard_negative_class,
+            adjudication: Adjudication {
+                adjudication_id: annotation.adjudication_id.clone(),
+                definition_version: annotation.definition_version.clone(),
+                rationale: annotation.rationale.clone(),
+                supporting_spans: annotation.supporting_spans.clone(),
+                group_id: annotation.group_id.clone(),
+            },
+            source_group_id: row.source_group_id.clone(),
+            leakage_units: record.leakage_units.clone(),
+            synthetic: record.synthetic,
+        });
+    }
+    let dataset = IngestedDataset {
+        scope: fixture.manifest.scope.clone(),
+        ontology_version: fixture.manifest.ontology_version.clone(),
+        examples,
+    };
+    let mut documents: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for row in &fixture.exchange.examples {
+        let mut files = Vec::new();
+        for entry in fixture
+            .content_manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.example_id == row.example_id)
+        {
+            let submission_id = match entry.side {
+                Side::Left => &row.left_id,
+                Side::Right => &row.right_id,
+            };
+            let path = fixture
+                .manifest
+                .submissions
+                .iter()
+                .find(|submission| &submission.submission_id == submission_id)
+                .and_then(|submission| {
+                    submission
+                        .files
+                        .iter()
+                        .find(|file| file.file_id == entry.file_id)
+                })
+                .map(|file| file.path.clone())
+                .expect("content path for entry");
+            files.push(fixture.originals[&path].clone());
+        }
+        documents.insert(row.example_id.clone(), files);
+    }
+    let policy = SplitPolicy {
+        policy_version: fixture.proof.policy_version.clone(),
+        seed: fixture.proof.seed.clone(),
+    };
+    let plan = DeterministicGroupedSplitter
+        .assign_splits_with_plan_and_content(&dataset, &policy, &documents, None)
+        .expect("fixture inputs should replay");
+    assert_eq!(plan.result.exchange, fixture.exchange);
+    for (example_id, metadata) in &plan.result.metadata {
+        let record = &fixture.companion[example_id];
+        assert_eq!(metadata.component_id, record.component_id);
+        assert_eq!(metadata.leakage_units, record.leakage_units);
+        assert_eq!(
+            plan.calibration_partition.get(example_id).copied(),
+            record.calibration_part
+        );
+    }
+}
+
+#[test]
+fn tampered_component_auto_graph_rejects_content_and_near_duplicate_merges() {
+    let mut equal_content = full_fixture();
+    replace_example_file(&mut equal_content, "ex-3", Side::Left, b"abc");
+    assert_graph_rejected(validate_fixture(&equal_content, &[]));
+
+    let mut near_duplicate = full_fixture();
+    replace_example_file(&mut near_duplicate, "ex-3", Side::Left, b"abc  ");
+    assert_graph_rejected(validate_fixture(&near_duplicate, &[]));
+}
+
+#[test]
+fn supplemental_and_automatic_author_units_share_one_namespace() {
+    let cluster = LeakageUnit {
+        kind: LeakageUnitKind::CopyingCluster,
+        id: "cluster-a".to_owned(),
+    };
+    let mut ex1 = lean_example(
+        "ex-1",
+        "sub-1-left",
+        "sub-1-right",
+        b"alpha-one",
+        b"beta-one",
+        Label::CopyingPositive,
+    );
+    ex1.leakage_units = vec![cluster.clone()];
+    let mut ex2 = lean_example(
+        "ex-2",
+        "sub-2-left",
+        "sub-2-right",
+        b"alpha-two",
+        b"beta-two",
+        Label::CopyingPositive,
+    );
+    ex2.leakage_units = vec![cluster.clone()];
+    let ex3 = lean_example(
+        "ex-3",
+        "sub-3-left",
+        "sub-3-right",
+        b"alpha-three",
+        b"beta-three",
+        Label::SharedSourceNegative,
+    );
+    let ex4 = lean_example(
+        "ex-4",
+        "sub-4-left",
+        "sub-4-right",
+        b"alpha-four",
+        b"beta-four",
+        Label::UnrelatedNegative,
+    );
+    let fixture = plan_leak_fixture(&[ex1, ex2, ex3, ex4], "supplemental-seed");
+    assert_eq!(validate_fixture(&fixture, &[]), Ok(()));
+    assert_eq!(
+        fixture.companion["ex-1"].component_id,
+        fixture.companion["ex-2"].component_id
+    );
+    assert_ne!(
+        fixture.companion["ex-1"].component_id,
+        fixture.companion["ex-3"].component_id
+    );
+    assert_eq!(fixture.companion["ex-1"].leakage_units, vec![cluster.clone()]);
+    assert_eq!(fixture.companion["ex-2"].leakage_units, vec![cluster.clone()]);
+    assert!(fixture.companion["ex-3"].leakage_units.is_empty());
+    let mut dropped_supplemental = fixture.clone();
+    dropped_supplemental
+        .companion
+        .get_mut("ex-2")
+        .unwrap()
+        .leakage_units
+        .clear();
+    assert_graph_rejected(validate_fixture(&dropped_supplemental, &[]));
+
+    let mut derived_unit = fixture.clone();
+    derived_unit
+        .companion
+        .get_mut("ex-1")
+        .unwrap()
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::NearDuplicateCluster,
+        id: "cluster-derived".to_owned(),
+    }];
+    assert_eq!(
+        validate_fixture(&derived_unit, &[]).unwrap_err(),
+        DatasetError::InvalidInput("derived_leakage_unit_in_metadata")
+    );
+    let mut unsorted_units = fixture.clone();
+    unsorted_units
+        .companion
+        .get_mut("ex-1")
+        .unwrap()
+        .leakage_units = vec![
+        LeakageUnit {
+            kind: LeakageUnitKind::SharedSourceTemplate,
+            id: "z-template".to_owned(),
+        },
+        LeakageUnit {
+            kind: LeakageUnitKind::Author,
+            id: "a-author".to_owned(),
+        },
+    ];
+    assert_eq!(
+        validate_fixture(&unsorted_units, &[]).unwrap_err(),
+        DatasetError::InvalidInput("leakage_units_not_sorted")
+    );
+
+    let author = LeakageUnit {
+        kind: LeakageUnitKind::Author,
+        id: "alice".to_owned(),
+    };
+    let mut author1 = lean_example(
+        "ex-1",
+        "sub-1-left",
+        "sub-1-right",
+        b"author-one-left",
+        b"author-one-right",
+        Label::CopyingPositive,
+    );
+    author1.left_author_key = Some("alice");
+    let mut author2 = lean_example(
+        "ex-2",
+        "sub-2-left",
+        "sub-2-right",
+        b"author-two-left",
+        b"author-two-right",
+        Label::SharedSourceNegative,
+    );
+    author2.leakage_units = vec![author.clone()];
+    let author3 = lean_example(
+        "ex-3",
+        "sub-3-left",
+        "sub-3-right",
+        b"author-three-left",
+        b"author-three-right",
+        Label::UnrelatedNegative,
+    );
+    let author4 = lean_example(
+        "ex-4",
+        "sub-4-left",
+        "sub-4-right",
+        b"author-four-left",
+        b"author-four-right",
+        Label::UnrelatedNegative,
+    );
+    let author_fixture =
+        plan_leak_fixture(&[author1, author2, author3, author4], "author-seed");
+    assert_eq!(validate_fixture(&author_fixture, &[]), Ok(()));
+    assert_eq!(
+        author_fixture.companion["ex-1"].component_id,
+        author_fixture.companion["ex-2"].component_id
+    );
+    assert!(author_fixture.companion["ex-1"].leakage_units.is_empty());
+    assert_eq!(
+        author_fixture.companion["ex-2"].leakage_units,
+        vec![author.clone()]
+    );
+    let mut missing_author_key = author_fixture.clone();
+    missing_author_key
+        .manifest
+        .submissions
+        .iter_mut()
+        .find(|submission| submission.submission_id == "sub-1-left")
+        .unwrap()
+        .author_key = None;
+    assert_graph_rejected(validate_fixture(&missing_author_key, &[]));
+    let mut missing_supplemental = author_fixture.clone();
+    missing_supplemental
+        .companion
+        .get_mut("ex-2")
+        .unwrap()
+        .leakage_units
+        .clear();
+    assert_graph_rejected(validate_fixture(&missing_supplemental, &[]));
+
+    let mut content1 = lean_example(
+        "ex-1",
+        "sub-1-left",
+        "sub-1-right",
+        b"shared-content",
+        b"first-right",
+        Label::CopyingPositive,
+    );
+    let mut content2 = lean_example(
+        "ex-2",
+        "sub-2-left",
+        "sub-2-right",
+        b"shared-content",
+        b"second-right",
+        Label::SharedSourceNegative,
+    );
+    let mut content3 = lean_example(
+        "ex-3",
+        "sub-3-left",
+        "sub-3-right",
+        b"third-content",
+        b"third-right",
+        Label::UnrelatedNegative,
+    );
+    let mut content4 = lean_example(
+        "ex-4",
+        "sub-4-left",
+        "sub-4-right",
+        b"fourth-content",
+        b"fourth-right",
+        Label::UnrelatedNegative,
+    );
+    content1.leakage_units.clear();
+    content2.leakage_units.clear();
+    content3.leakage_units.clear();
+    content4.leakage_units.clear();
+    let mut content_fixture =
+        plan_leak_fixture(&[content1, content2, content3, content4], "content-seed");
+    assert_eq!(validate_fixture(&content_fixture, &[]), Ok(()));
+    assert_eq!(
+        content_fixture.companion["ex-1"].component_id,
+        content_fixture.companion["ex-2"].component_id
+    );
+    assert!(content_fixture.companion["ex-1"].leakage_units.is_empty());
+    replace_example_file(&mut content_fixture, "ex-2", Side::Left, b"unique-content");
+    assert_graph_rejected(validate_fixture(&content_fixture, &[]));
+}
+
+#[test]
+fn content_manifest_requires_complete_per_side_file_coverage() {
+    let mut fixture = full_fixture();
+    let extra_path = "content/ex-1-extra.txt".to_owned();
+    let extra_bytes = b"zzz".to_vec();
+    let extra_sha = sha256_of(&extra_bytes);
+    fixture
+        .originals
+        .insert(extra_path.clone(), extra_bytes.clone());
+    fixture
+        .manifest
+        .submissions
+        .iter_mut()
+        .find(|submission| submission.submission_id == "submission-1")
+        .unwrap()
+        .files
+        .push(PackageFileReference {
+            file_id: "file-1-extra".to_owned(),
+            path: extra_path,
+            media_type: "text".to_owned(),
+            encoding: "utf-8".to_owned(),
+            byte_length: extra_bytes.len() as u64,
+            content_sha256: extra_sha.clone(),
+        });
+    assert_eq!(
+        validate_fixture(&fixture, &[]).unwrap_err(),
+        DatasetError::InvalidInput("missing_file_content_reference")
+    );
+    fixture.content_manifest.entries.push(ContentManifestEntry {
+        example_id: "ex-1".to_owned(),
+        side: Side::Left,
+        file_id: "file-1-extra".to_owned(),
+        cohort_id: "cohort-a".to_owned(),
+        content_sha256: extra_sha,
+        byte_length: extra_bytes.len() as u64,
+    });
+    assert_eq!(validate_fixture(&fixture, &[]), Ok(()));
+
+    let mut missing_side = full_fixture();
+    missing_side
+        .content_manifest
+        .entries
+        .retain(|entry| !(entry.example_id == "ex-1" && entry.side == Side::Right));
+    assert_eq!(
+        validate_fixture(&missing_side, &[]).unwrap_err(),
+        DatasetError::InvalidInput("missing_side_content_reference")
+    );
+}
+
+#[test]
+fn synthetic_components_are_train_only_and_conflict_with_held_out() {
+    let mut synthetic = lean_example(
+        "ex-1",
+        "sub-1-left",
+        "sub-1-right",
+        b"synthetic-left",
+        b"synthetic-right",
+        Label::CopyingPositive,
+    );
+    synthetic.synthetic = true;
+    let ex2 = lean_example(
+        "ex-2",
+        "sub-2-left",
+        "sub-2-right",
+        b"second-left",
+        b"second-right",
+        Label::SharedSourceNegative,
+    );
+    let ex3 = lean_example(
+        "ex-3",
+        "sub-3-left",
+        "sub-3-right",
+        b"third-left",
+        b"third-right",
+        Label::UnrelatedNegative,
+    );
+    let ex4 = lean_example(
+        "ex-4",
+        "sub-4-left",
+        "sub-4-right",
+        b"fourth-left",
+        b"fourth-right",
+        Label::UnrelatedNegative,
+    );
+    let fixture = plan_leak_fixture(&[synthetic, ex2, ex3, ex4], "synthetic-seed");
+    assert_eq!(validate_fixture(&fixture, &[]), Ok(()));
+    let synthetic_row = fixture
+        .exchange
+        .examples
+        .iter()
+        .find(|row| row.example_id == "ex-1")
+        .unwrap();
+    assert_eq!(synthetic_row.split, Split::Train);
+    assert!(fixture.companion["ex-1"].synthetic);
+    assert_eq!(fixture.companion["ex-1"].calibration_part, None);
+    assert!(
+        fixture
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.example_id != "ex-1" && row.split == Split::Calibration)
+    );
+    assert!(
+        fixture
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.example_id != "ex-1" && row.split == Split::Test)
+    );
+
+    let mut synthetic_on_calibration = fixture.clone();
+    let calibration_id = synthetic_on_calibration
+        .exchange
+        .examples
+        .iter()
+        .find(|row| row.split == Split::Calibration)
+        .unwrap()
+        .example_id
+        .clone();
+    synthetic_on_calibration
+        .companion
+        .get_mut(&calibration_id)
+        .unwrap()
+        .synthetic = true;
+    assert_eq!(
+        validate_fixture(&synthetic_on_calibration, &[]).unwrap_err(),
+        DatasetError::SplitLeakage
+    );
+
+    let mut synthetic_held_out = fixture.clone();
+    synthetic_held_out.proof.held_out_unit_kind = Some(HeldOutUnitKind::Time);
+    synthetic_held_out.proof.held_out_example_ids = Some(vec!["ex-1".to_owned()]);
+    assert_eq!(
+        validate_fixture(&synthetic_held_out, &[]).unwrap_err(),
+        DatasetError::SplitLeakage
+    );
+
+    let cluster = LeakageUnit {
+        kind: LeakageUnitKind::CopyingCluster,
+        id: "mixed-cluster".to_owned(),
+    };
+    let mut conflict_synthetic = lean_example(
+        "ex-1",
+        "sub-1-left",
+        "sub-1-right",
+        b"conflict-synth-left",
+        b"conflict-synth-right",
+        Label::CopyingPositive,
+    );
+    conflict_synthetic.synthetic = true;
+    conflict_synthetic.leakage_units = vec![cluster.clone()];
+    let mut conflict_held_out = lean_example(
+        "ex-2",
+        "sub-2-left",
+        "sub-2-right",
+        b"conflict-held-left",
+        b"conflict-held-right",
+        Label::SharedSourceNegative,
+    );
+    conflict_held_out.leakage_units = vec![cluster];
+    let plain3 = lean_example(
+        "ex-3",
+        "sub-3-left",
+        "sub-3-right",
+        b"plain-three-left",
+        b"plain-three-right",
+        Label::UnrelatedNegative,
+    );
+    let plain4 = lean_example(
+        "ex-4",
+        "sub-4-left",
+        "sub-4-right",
+        b"plain-four-left",
+        b"plain-four-right",
+        Label::UnrelatedNegative,
+    );
+    let held_out = HeldOutInput {
+        unit_kind: HeldOutUnitKind::Offering,
+        example_ids: BTreeSet::from(["ex-2".to_owned()]),
+    };
+    assert_eq!(
+        try_plan_leak_fixture(
+            &[conflict_synthetic, conflict_held_out, plain3, plain4],
+            "mixed-seed",
+            Some(held_out),
+        )
+        .err()
+        .expect("mixed synthetic and held-out component must fail"),
+        DatasetError::SplitLeakage
+    );
+}
+
+#[test]
+fn forced_allocation_replays_held_out_and_rejects_wrong_splits() {
+    let ex1 = lean_example(
+        "ex-1",
+        "sub-1-left",
+        "sub-1-right",
+        b"held-one-left",
+        b"held-one-right",
+        Label::CopyingPositive,
+    );
+    let ex2 = lean_example(
+        "ex-2",
+        "sub-2-left",
+        "sub-2-right",
+        b"held-two-left",
+        b"held-two-right",
+        Label::SharedSourceNegative,
+    );
+    let ex3 = lean_example(
+        "ex-3",
+        "sub-3-left",
+        "sub-3-right",
+        b"held-three-left",
+        b"held-three-right",
+        Label::UnrelatedNegative,
+    );
+    let ex4 = lean_example(
+        "ex-4",
+        "sub-4-left",
+        "sub-4-right",
+        b"held-four-left",
+        b"held-four-right",
+        Label::UnrelatedNegative,
+    );
+    let held_out = HeldOutInput {
+        unit_kind: HeldOutUnitKind::Time,
+        example_ids: BTreeSet::from(["ex-4".to_owned()]),
+    };
+    let fixture = try_plan_leak_fixture(&[ex1, ex2, ex3, ex4], "held-out-seed", Some(held_out))
+        .expect("held-out forcing should allocate");
+    assert_eq!(validate_fixture(&fixture, &[]), Ok(()));
+    assert_eq!(fixture.proof.held_out_unit_kind, Some(HeldOutUnitKind::Time));
+    assert_eq!(
+        fixture.proof.held_out_example_ids,
+        Some(vec!["ex-4".to_owned()])
+    );
+    assert_eq!(
+        fixture
+            .exchange
+            .examples
+            .iter()
+            .find(|row| row.example_id == "ex-4")
+            .unwrap()
+            .split,
+        Split::Test
+    );
+    assert!(
+        fixture
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.example_id != "ex-4" && row.split == Split::Train)
+    );
+    assert!(
+        fixture
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.example_id != "ex-4" && row.split == Split::Calibration)
+    );
+
+    let mut forced_on_train = fixture.clone();
+    forced_on_train
+        .exchange
+        .examples
+        .iter_mut()
+        .find(|row| row.example_id == "ex-4")
+        .unwrap()
+        .split = Split::Train;
+    assert_eq!(
+        validate_fixture(&forced_on_train, &[]).unwrap_err(),
+        DatasetError::InvalidInput("split_replay_mismatch")
+    );
+
+    let mut wrong_ids = fixture.clone();
+    wrong_ids.proof.held_out_example_ids = Some(vec!["ex-unknown".to_owned()]);
+    assert_eq!(
+        validate_fixture(&wrong_ids, &[]).unwrap_err(),
+        DatasetError::InvalidInput("unknown_held_out_example_id")
+    );
+
+    let files = build_fixture_with_resolutions(&fixture, &[]);
+    let subset = build_development_subset_files(&files, "package-held-out-subset", "1.0.1")
+        .expect("full package with held-out test row should yield a visible subset");
+    let decoded_subset = decode_package_files(&subset).unwrap();
+    assert_eq!(
+        decoded_subset.split_proof.held_out_unit_kind,
+        Some(HeldOutUnitKind::Time)
+    );
+    assert_eq!(decoded_subset.split_proof.held_out_example_ids, None);
+    let subset_proof_json = std::str::from_utf8(&subset["split_proof.json"]).unwrap();
+    assert!(subset_proof_json.contains("\"held_out_unit_kind\":\"Time\""));
+    assert!(!subset_proof_json.contains("held_out_example_ids"));
+    assert!(
+        decoded_subset
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.example_id != "ex-4" && row.split != Split::Test)
+    );
+
+    let mut swapped = full_fixture();
+    let first_split = swapped.exchange.examples[0].split;
+    let second_split = swapped.exchange.examples[1].split;
+    swapped.exchange.examples[0].split = second_split;
+    swapped.exchange.examples[1].split = first_split;
+    let first_part = swapped.companion["ex-1"].calibration_part;
+    let second_part = swapped.companion["ex-2"].calibration_part;
+    swapped.companion.get_mut("ex-1").unwrap().calibration_part = second_part;
+    swapped.companion.get_mut("ex-2").unwrap().calibration_part = first_part;
+    assert!(matches!(
+        validate_fixture(&swapped, &[]),
+        Err(DatasetError::InvalidInput("split_replay_mismatch"))
+            | Err(DatasetError::InvalidInput("split_allocation_order_mismatch"))
+    ));
+}
+
+#[test]
+fn decode_rejects_legacy_null_and_extra_keys() {
+    let fixture = full_fixture();
+    let files = build_fixture_with_resolutions(&fixture, &[]);
+    let package_id = fixture.manifest.package_id.clone();
+    let package_version = fixture.manifest.package_version.clone();
+
+    for legacy in ["1", "2", "2.0"] {
+        let mut legacy_manifest = files.clone();
+        legacy_manifest.insert(
+            "manifest.json".to_owned(),
+            replace_json(
+                &files["manifest.json"],
+                "\"schema_version\":\"3\"",
+                &format!("\"schema_version\":\"{legacy}\""),
+            ),
+        );
+        let legacy_manifest = reseal_package_files(&legacy_manifest, &package_id, &package_version);
+        assert_eq!(
+            decode_package_files(&legacy_manifest).unwrap_err(),
+            DatasetError::InvalidInput("invalid_package_schema_version"),
+            "{legacy}"
+        );
+    }
+    let mut null_manifest = files.clone();
+    null_manifest.insert(
+        "manifest.json".to_owned(),
+        replace_json(
+            &files["manifest.json"],
+            "\"schema_version\":\"3\"",
+            "\"schema_version\":null",
+        ),
+    );
+    let null_manifest = reseal_package_files(&null_manifest, &package_id, &package_version);
+    assert_eq!(
+        decode_package_files(&null_manifest).unwrap_err(),
+        DatasetError::InvalidInput("invalid_package_schema_version")
+    );
+    let mut extra_scope = files.clone();
+    extra_scope.insert(
+        "manifest.json".to_owned(),
+        replace_json(
+            &files["manifest.json"],
+            "\"scope\":{\"assignment_id\":",
+            "\"scope\":{\"scope_id\":\"legacy\",\"assignment_id\":",
+        ),
+    );
+    let extra_scope = reseal_package_files(&extra_scope, &package_id, &package_version);
+    assert_eq!(
+        decode_package_files(&extra_scope).unwrap_err(),
+        DatasetError::InvalidInput("non_canonical_package_manifest")
+    );
+    let mut extra_scope_flag = files.clone();
+    extra_scope_flag.insert(
+        "manifest.json".to_owned(),
+        replace_json(
+            &files["manifest.json"],
+            "\"cohort_ids\":[\"cohort-a\"]}",
+            "\"cohort_ids\":[\"cohort-a\"],\"cross_cohort_authorized\":false}",
+        ),
+    );
+    let extra_scope_flag = reseal_package_files(&extra_scope_flag, &package_id, &package_version);
+    assert_eq!(
+        decode_package_files(&extra_scope_flag).unwrap_err(),
+        DatasetError::InvalidInput("non_canonical_package_manifest")
+    );
+    let mut wrong_kind = files.clone();
+    wrong_kind.insert(
+        "manifest.json".to_owned(),
+        replace_json(
+            &files["manifest.json"],
+            "\"package_kind\":\"full\"",
+            "\"package_kind\":\"development_subset\"",
+        ),
+    );
+    let wrong_kind = reseal_package_files(&wrong_kind, &package_id, &package_version);
+    assert_eq!(
+        decode_package_files(&wrong_kind).unwrap_err(),
+        DatasetError::InvalidInput("invalid_package_schema_version")
+    );
+
+    for legacy in ["0", "2"] {
+        let raw = replace_json(
+            &files["annotations.json"],
+            "\"schema_version\":\"1\"",
+            &format!("\"schema_version\":\"{legacy}\""),
+        );
+        assert_eq!(
+            decode_annotations_json(&raw).unwrap_err(),
+            DatasetError::InvalidInput("invalid_annotations_schema_version")
+        );
+    }
+    let null_annotations = replace_json(
+        &files["annotations.json"],
+        "\"schema_version\":\"1\"",
+        "\"schema_version\":null",
+    );
+    assert_eq!(
+        decode_annotations_json(&null_annotations).unwrap_err(),
+        DatasetError::InvalidInput("invalid_annotations_schema_version")
+    );
+    let extra_annotation = replace_json(
+        &files["annotations.json"],
+        "\"adjudication_id\":\"adj-1\",",
+        "\"adjudication_id\":\"adj-1\",\"adjudicator\":\"legacy\",",
+    );
+    assert_eq!(
+        decode_annotations_json(&extra_annotation).unwrap_err(),
+        DatasetError::InvalidInput("non_canonical_annotations_json")
+    );
+
+    let omitted_units = replace_json(
+        &files["companion_metadata.json"],
+        "\"component_id\":\"component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a\",\"leakage_units\":[],\"stratum\":",
+        "\"component_id\":\"component-c5c33fb6c70739127a4b2b7b8474ad14206e9f87f7d84d6b516d6beff660aa2a\",\"stratum\":",
+    );
+    assert_eq!(
+        decode_companion_metadata_json(&omitted_units).unwrap_err(),
+        DatasetError::InvalidInput("malformed_companion_metadata_json")
+    );
+    let null_units = replace_json(
+        &files["companion_metadata.json"],
+        "\"leakage_units\":[],",
+        "\"leakage_units\":null,",
+    );
+    assert_eq!(
+        decode_companion_metadata_json(&null_units).unwrap_err(),
+        DatasetError::InvalidInput("malformed_companion_metadata_json")
+    );
+    let extra_companion = replace_json(
+        &files["companion_metadata.json"],
+        "\"leakage_units\":[],",
+        "\"leakage_units\":[],\"generation_provenance\":null,",
+    );
+    assert_eq!(
+        decode_companion_metadata_json(&extra_companion).unwrap_err(),
+        DatasetError::InvalidInput("non_canonical_companion_metadata_json")
+    );
+
+    let missing_held_out = replace_json(
+        &files["split_proof.json"],
+        "\"held_out_unit_kind\":null,\"held_out_example_ids\":null,",
+        "\"held_out_unit_kind\":null,",
+    );
+    assert_eq!(
+        decode_split_proof_json(&missing_held_out).unwrap_err(),
+        DatasetError::InvalidInput("missing_held_out_example_ids")
+    );
+    let extra_proof = replace_json(
+        &files["split_proof.json"],
+        "\"policy_version\":\"grouped-split/1\",",
+        "\"policy_version\":\"grouped-split/1\",\"counts_by_split\":{},",
+    );
+    assert_eq!(
+        decode_split_proof_json(&extra_proof).unwrap_err(),
+        DatasetError::InvalidInput("non_canonical_split_proof_json")
+    );
+    let subset = build_development_subset_files(&files, "package-subset-keys", "1.0.1").unwrap();
+    let subset_with_held_out = replace_json(
+        &subset["split_proof.json"],
+        "\"held_out_unit_kind\":null,",
+        "\"held_out_unit_kind\":null,\"held_out_example_ids\":null,",
+    );
+    assert_eq!(
+        decode_split_proof_json(&subset_with_held_out).unwrap_err(),
+        DatasetError::InvalidInput("held_out_example_ids_in_development_subset")
+    );
+}
+
+#[test]
+fn subset_visible_validation_rejects_only_visible_violations_and_test_content() {
+    let full = build_fixture_with_resolutions(&full_fixture(), &[]);
+    let subset = build_development_subset_files(&full, "package-visible-subset", "1.0.1").unwrap();
+    let decoded = decode_package_files(&subset).unwrap();
+    let originals = original_files_from_package_files(&subset);
+    let validate_subset = |decoded: &homework_datasets::DecodedPackage| {
+        validate_package_records(
+            &decoded.manifest,
+            &decoded.annotations,
+            &decoded.companion,
+            &decoded.content_manifest,
+            &decoded.exchange,
+            &decoded.split_proof,
+            &decoded.conflict_resolutions,
+            &originals,
+        )
+    };
+    assert_eq!(validate_subset(&decoded), Ok(()));
+    assert_eq!(decoded.exchange.examples.len(), 2);
+    assert!(
+        decoded
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Train)
+    );
+    assert!(
+        decoded
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Calibration)
+    );
+
+    let mut wrong_calibration_part = decoded.clone();
+    wrong_calibration_part
+        .companion
+        .get_mut("ex-2")
+        .unwrap()
+        .calibration_part = Some(CalibrationPart::Check);
+    assert!(matches!(
+        validate_subset(&wrong_calibration_part),
+        Err(DatasetError::InvalidInput(_)) | Err(DatasetError::SplitLeakage)
+    ));
+    let mut synthetic_calibration = decoded.clone();
+    synthetic_calibration
+        .companion
+        .get_mut("ex-2")
+        .unwrap()
+        .synthetic = true;
+    assert_eq!(
+        validate_subset(&synthetic_calibration).unwrap_err(),
+        DatasetError::SplitLeakage
+    );
+
+    let mut test_content = subset.clone();
+    let mut content_manifest = decoded.content_manifest.clone();
+    content_manifest.entries.push(ContentManifestEntry {
+        example_id: "ex-3".to_owned(),
+        side: Side::Left,
+        file_id: "file-3a".to_owned(),
+        cohort_id: "cohort-a".to_owned(),
+        content_sha256: SHA_ABC.to_owned(),
+        byte_length: 3,
+    });
+    let content_json = content_manifest.to_json_string();
+    test_content.insert(
+        "content_manifest.json".to_owned(),
+        content_json.clone().into_bytes(),
+    );
+    let mut proof = decoded.split_proof.clone();
+    proof.content_manifest_sha256 = sha256_of(content_json.as_bytes());
+    test_content.insert(
+        "split_proof.json".to_owned(),
+        proof.to_json_string().into_bytes(),
+    );
+    test_content.remove("digests.json");
+    let sealed = reseal_package_files(
+        &test_content,
+        &decoded.manifest.package_id,
+        &decoded.manifest.package_version,
+    );
+    assert_eq!(
+        decode_package_files(&sealed).unwrap_err(),
+        DatasetError::InvalidInput("test_content_reference_in_development_subset")
+    );
+}
+
+#[test]
+fn manifest_rejects_duplicate_scope_cohorts_at_sealing() {
+    let mut duplicate = valid_manifest();
+    duplicate.scope.cohort_ids = vec!["cohort-a".to_owned(), "cohort-a".to_owned()];
+    assert_eq!(
+        duplicate.validate().unwrap_err(),
+        DatasetError::InvalidInput("duplicate_scope_cohort_id")
+    );
+    let json = duplicate.to_json_string();
+    assert_eq!(
+        decode_package_manifest(json.as_bytes()).unwrap_err(),
+        DatasetError::InvalidInput("duplicate_scope_cohort_id")
+    );
+
+    let mut fixture = full_fixture();
+    fixture
+        .manifest
+        .scope
+        .cohort_ids
+        .push("cohort-a".to_owned());
+    assert_eq!(
+        validate_fixture(&fixture, &[]).unwrap_err(),
+        DatasetError::InvalidInput("duplicate_scope_cohort_id")
+    );
+    let build_error = build_full_package_files(
+        &fixture.manifest,
+        &fixture.annotations,
+        &fixture.companion,
+        &fixture.content_manifest,
+        &fixture.exchange,
+        &fixture.proof,
+        &[],
+        &fixture.originals,
+    )
+    .unwrap_err();
+    assert_eq!(
+        build_error,
+        DatasetError::InvalidInput("duplicate_scope_cohort_id")
+    );
+}
+
+#[test]
+fn live_conflicting_rows_reject_even_with_resolutions() {
+    let manifest = two_submission_manifest();
+    let mut exchange = calibration_exchange();
+    let mut second = exchange.examples[0].clone();
+    second.example_id = "ex-2".to_owned();
+    second.left_id = "submission-2".to_owned();
+    second.right_id = "submission-1".to_owned();
+    second.label = Label::UnrelatedNegative;
+    exchange.examples.push(second);
+    let mut companion = valid_companion();
+    let mut second_record = companion["ex-1"].clone();
+    second_record.adjudication_id = "adj-2".to_owned();
+    second_record.component_id = COMPONENT_EX_2.to_owned();
+    companion.insert("ex-2".to_owned(), second_record);
+    let mut annotations = valid_annotations();
+    let mut second_annotation = annotations["adj-1"].clone();
+    second_annotation.adjudication_id = "adj-2".to_owned();
+    second_annotation.left_id = "submission-2".to_owned();
+    second_annotation.right_id = "submission-1".to_owned();
+    second_annotation.label = Label::UnrelatedNegative;
+    second_annotation.supporting_spans = vec![
+        SupportingSpan {
+            side: Side::Left,
+            file_id: "file-2".to_owned(),
+            content_sha256: SHA_ABC.to_owned(),
+            start_byte: 0,
+            end_byte: 3,
+        },
+        SupportingSpan {
+            side: Side::Right,
+            file_id: "file-1".to_owned(),
+            content_sha256: SHA_ABC.to_owned(),
+            start_byte: 0,
+            end_byte: 3,
+        },
+    ];
+    annotations.insert("adj-2".to_owned(), second_annotation);
+    let template = annotations["adj-1"].clone();
+    annotations.insert(
+        "adj-history-a".to_owned(),
+        historical_record(&template, "adj-history-a", Label::SharedSourceNegative, None),
+    );
+    annotations.insert(
+        "adj-history-b".to_owned(),
+        historical_record(&template, "adj-history-b", Label::UnrelatedNegative, None),
+    );
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "pair:submission-1|submission-2".to_owned(),
+        prior_adjudication_ids: vec!["adj-history-a".to_owned(), "adj-history-b".to_owned()],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: template.rationale.clone(),
+    };
+    assert_eq!(
+        validate_annotations_and_companion_with_resolutions(
+            &manifest,
+            &exchange,
+            &companion,
+            &annotations,
+            &[resolution],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("conflicting_pair_labels")
+    );
+
+    let mut fixture = full_fixture();
+    let template = {
+        let annotation = fixture.annotations.get_mut("adj-1").unwrap();
+        annotation.group_id = Some("group-live".to_owned());
+        annotation.clone()
+    };
+    fixture.annotations.insert(
+        "adj-history-group-a".to_owned(),
+        historical_record(
+            &template,
+            "adj-history-group-a",
+            Label::UnrelatedNegative,
+            Some("group-live"),
+        ),
+    );
+    fixture.annotations.insert(
+        "adj-history-group-b".to_owned(),
+        historical_record(
+            &template,
+            "adj-history-group-b",
+            Label::SharedSourceNegative,
+            Some("group-live"),
+        ),
+    );
+    fixture.annotations.get_mut("adj-2").unwrap().group_id = Some("group-live".to_owned());
+    let resolution = ConflictResolutionRecord {
+        conflict_key: "group:group-live".to_owned(),
+        prior_adjudication_ids: vec![
+            "adj-history-group-a".to_owned(),
+            "adj-history-group-b".to_owned(),
+        ],
+        resolved_adjudication_id: "adj-1".to_owned(),
+        resolved_label: Label::CopyingPositive,
+        definition_version: "homework-ontology/1".to_owned(),
+        rationale: template.rationale.clone(),
+    };
+    assert_eq!(
+        validate_annotations_and_companion_with_resolutions(
+            &fixture.manifest,
+            &fixture.exchange,
+            &fixture.companion,
+            &fixture.annotations,
+            &[resolution],
+        )
+        .unwrap_err(),
+        DatasetError::InvalidInput("conflicting_group_labels")
+    );
+}
+
+#[test]
+fn assign_splits_with_manifest_and_content_derives_automatic_author_units() {
+    let labels = [
+        Label::CopyingPositive,
+        Label::SharedSourceNegative,
+        Label::UnrelatedNegative,
+        Label::UnrelatedNegative,
+    ];
+    let contents = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut submissions = Vec::new();
+    let mut examples = Vec::new();
+    let mut documents: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for index in 0..4usize {
+        let example_id = format!("ex-{}", index + 1);
+        let left_id = format!("sub-{}-left", index + 1);
+        let right_id = format!("sub-{}-right", index + 1);
+        let left_file_id = format!("file-ex-{}-left", index + 1);
+        let right_file_id = format!("file-ex-{}-right", index + 1);
+        let left_path = format!("content/{example_id}-left.txt");
+        let right_path = format!("content/{example_id}-right.txt");
+        let left_bytes = contents[index * 2].as_bytes().to_vec();
+        let right_bytes = contents[index * 2 + 1].as_bytes().to_vec();
+        let left_sha = sha256_of(&left_bytes);
+        let right_sha = sha256_of(&right_bytes);
+        let left_author = (index == 0).then(|| "shared-author".to_owned());
+        let right_author = (index == 1).then(|| "shared-author".to_owned());
+        for (submission_id, author_key, file_id, path, bytes, sha) in [
+            (
+                left_id.clone(),
+                left_author,
+                left_file_id.clone(),
+                left_path,
+                left_bytes.clone(),
+                left_sha.clone(),
+            ),
+            (
+                right_id.clone(),
+                right_author,
+                right_file_id.clone(),
+                right_path,
+                right_bytes.clone(),
+                right_sha.clone(),
+            ),
+        ] {
+            submissions.push(PackageSubmission {
+                submission_id,
+                author_key,
+                cohort_id: "cohort-a".to_owned(),
+                assignment_id: "assignment-1".to_owned(),
+                files: vec![PackageFileReference {
+                    file_id,
+                    path,
+                    media_type: "text".to_owned(),
+                    encoding: "utf-8".to_owned(),
+                    byte_length: bytes.len() as u64,
+                    content_sha256: sha,
+                }],
+            });
+        }
+        let supporting_spans = vec![
+            SupportingSpan {
+                side: Side::Left,
+                file_id: left_file_id,
+                content_sha256: left_sha,
+                start_byte: 0,
+                end_byte: left_bytes.len() as u64,
+            },
+            SupportingSpan {
+                side: Side::Right,
+                file_id: right_file_id,
+                content_sha256: right_sha,
+                start_byte: 0,
+                end_byte: right_bytes.len() as u64,
+            },
+        ];
+        examples.push(LabeledExample {
+            example_id: example_id.clone(),
+            left_id,
+            right_id,
+            left_cohort_id: "cohort-a".to_owned(),
+            right_cohort_id: "cohort-a".to_owned(),
+            label: labels[index],
+            hard_negative: None,
+            adjudication: Adjudication {
+                adjudication_id: format!("adj-{example_id}"),
+                definition_version: "homework-ontology/1".to_owned(),
+                rationale: "Synthetic automatic author assignment fixture.".to_owned(),
+                supporting_spans,
+                group_id: None,
+            },
+            source_group_id: format!("group-{example_id}"),
+            leakage_units: Vec::new(),
+            synthetic: false,
+        });
+        documents.insert(example_id, vec![left_bytes, right_bytes]);
+    }
+    submissions.sort_by(|left, right| left.submission_id.cmp(&right.submission_id));
+    let manifest = PackageManifest {
+        package_id: "package-manifest-author".to_owned(),
+        package_version: "1.0.0".to_owned(),
+        schema_version: "3".to_owned(),
+        package_kind: PackageKind::Full,
+        ontology_version: "homework-ontology/1".to_owned(),
+        scope: authorization(),
+        submissions,
+    };
+    let dataset = IngestedDataset {
+        scope: authorization(),
+        ontology_version: "homework-ontology/1".to_owned(),
+        examples,
+    };
+    let policy = SplitPolicy {
+        policy_version: "grouped-split/1".to_owned(),
+        seed: "manifest-author-seed".to_owned(),
+    };
+    let with_author = DeterministicGroupedSplitter
+        .assign_splits_with_manifest_and_content(
+            &dataset,
+            &policy,
+            &documents,
+            None,
+            &manifest,
+        )
+        .expect("manifest author keys should drive automatic Author units");
+    assert_eq!(
+        with_author.result.metadata["ex-1"].component_id,
+        with_author.result.metadata["ex-2"].component_id
+    );
+    assert_ne!(
+        with_author.result.metadata["ex-1"].component_id,
+        with_author.result.metadata["ex-3"].component_id
+    );
+    for metadata in with_author.result.metadata.values() {
+        assert!(metadata.leakage_units.is_empty());
+    }
+    assert!(
+        with_author
+            .unit_assignments
+            .values()
+            .flatten()
+            .any(|unit| unit.kind == LeakageUnitKind::Author && unit.id == "shared-author")
+    );
+    let without_manifest = DeterministicGroupedSplitter
+        .assign_splits_with_plan_and_content(&dataset, &policy, &documents, None)
+        .expect("distinct submissions still split without manifest author lookup");
+    assert_ne!(
+        without_manifest.result.metadata["ex-1"].component_id,
+        without_manifest.result.metadata["ex-2"].component_id
+    );
+}
+
+#[test]
+fn projection_remaps_reversed_annotation_span_sides_without_rewriting_proof() {
+    let mut fixture = full_fixture();
+    let annotation = fixture.annotations.get_mut("adj-1").unwrap();
+    let original_spans = annotation.supporting_spans.clone();
+    assert_eq!(original_spans[0].side, Side::Left);
+    assert_eq!(original_spans[1].side, Side::Right);
+    let old_left = annotation.left_id.clone();
+    let old_right = annotation.right_id.clone();
+    annotation.left_id = old_right;
+    annotation.right_id = old_left;
+    annotation.supporting_spans = vec![
+        SupportingSpan {
+            side: Side::Left,
+            file_id: original_spans[1].file_id.clone(),
+            content_sha256: original_spans[1].content_sha256.clone(),
+            start_byte: original_spans[1].start_byte,
+            end_byte: original_spans[1].end_byte,
+        },
+        SupportingSpan {
+            side: Side::Right,
+            file_id: original_spans[0].file_id.clone(),
+            content_sha256: original_spans[0].content_sha256.clone(),
+            start_byte: original_spans[0].start_byte,
+            end_byte: original_spans[0].end_byte,
+        },
+    ];
+    let files = build_fixture_with_resolutions(&fixture, &[]);
+    let decoded = decode_full_package_files(&files).unwrap();
+    let projected = project_package_files(&files).unwrap();
+    assert_eq!(projected.verify_linked_projection(), Ok(()));
+    let bundle = projected.bundle();
+    assert_eq!(bundle.validate(), Ok(()));
+    assert_eq!(bundle.split_proof, decoded.split_proof);
+    let projection = bundle.package_projection.as_ref().unwrap();
+    assert_eq!(
+        projection.package_binding.split_proof_sha256,
+        decoded.digests.entries["split_proof.json"]
+    );
+    assert_eq!(
+        projection
+            .package_binding
+            .artifact_digests
+            .exchange_sha256,
+        decoded.split_proof.exchange_sha256
+    );
+    let adjudication = &bundle.adjudications["adj-1"];
+    assert_eq!(adjudication.supporting_spans.len(), 2);
+    assert!(adjudication.supporting_spans.iter().any(|span| {
+        span.side == Side::Left
+            && span.file_id == original_spans[0].file_id
+            && span.content_sha256 == original_spans[0].content_sha256
+            && span.start_byte == original_spans[0].start_byte
+            && span.end_byte == original_spans[0].end_byte
+    }));
+    assert!(adjudication.supporting_spans.iter().any(|span| {
+        span.side == Side::Right
+            && span.file_id == original_spans[1].file_id
+            && span.content_sha256 == original_spans[1].content_sha256
+            && span.start_byte == original_spans[1].start_byte
+            && span.end_byte == original_spans[1].end_byte
+    }));
+}
+
+fn replace_json(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(bytes).expect("json artifact should be utf-8");
+    assert!(text.contains(from), "missing fragment {from}");
+    text.replacen(from, to, 1).into_bytes()
 }

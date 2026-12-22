@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use homework_datasets::{
-    AuthorizedContentResolver, EvaluationBundle, HeldOutUnitKind, LeakageUnitKind, PackageKind,
-    ProjectedPackage, Side as ExchangeSide, Split, SplitProof,
+    AuthorizedContentResolver, EvaluationBundle, HeldOutUnitKind, PackageKind, ProjectedPackage,
+    Side as ExchangeSide, Split, SplitProof,
 };
 use pyo3::exceptions::{PyKeyboardInterrupt, PySystemExit};
 use pyo3::prelude::*;
@@ -2061,10 +2061,6 @@ fn evaluator_provenance_strings(
     provenance.insert("bundle_version".to_owned(), input.bundle_version.to_owned());
     provenance.insert("bundle_sha256".to_owned(), input.bundle_sha256.clone());
     provenance.insert(
-        "dataset_scope_id".to_owned(),
-        input.dataset_scope.scope_id.clone(),
-    );
-    provenance.insert(
         "assignment_id".to_owned(),
         input.dataset_scope.assignment_id.clone(),
     );
@@ -2219,177 +2215,6 @@ fn build_split_proof<'py>(
             proof.near_duplicate_version.as_str()
         )
     );
-
-    let counts_by_split = split_u64_map(py, base, &proof.counts_by_split)?;
-    py_try!(py, base, dict.set_item("counts_by_split", &counts_by_split));
-
-    let unit_assignments = PyDict::new(py);
-    for (split, units) in &proof.unit_assignments {
-        let list = PyList::empty(py);
-        for unit in units {
-            let item = PyDict::new(py);
-            py_try!(
-                py,
-                base,
-                item.set_item("kind", leakage_unit_kind_name(unit.kind))
-            );
-            py_try!(py, base, item.set_item("id", unit.id.as_str()));
-            py_try!(py, base, list.append(&item));
-        }
-        py_try!(
-            py,
-            base,
-            unit_assignments.set_item((*split).as_str(), &list)
-        );
-    }
-    py_try!(
-        py,
-        base,
-        dict.set_item("unit_assignments", &unit_assignments)
-    );
-
-    let target_group_counts = split_u64_map(py, base, &proof.target_group_counts)?;
-    py_try!(
-        py,
-        base,
-        dict.set_item("target_group_counts", &target_group_counts)
-    );
-    let actual_group_counts = split_u64_map(py, base, &proof.actual_group_counts)?;
-    py_try!(
-        py,
-        base,
-        dict.set_item("actual_group_counts", &actual_group_counts)
-    );
-    let target_example_counts = split_u64_map(py, base, &proof.target_example_counts)?;
-    py_try!(
-        py,
-        base,
-        dict.set_item("target_example_counts", &target_example_counts)
-    );
-    let group_count_deviations = PyDict::new(py);
-    for (split, deviation) in &proof.group_count_deviations {
-        py_try!(
-            py,
-            base,
-            group_count_deviations.set_item((*split).as_str(), *deviation)
-        );
-    }
-    py_try!(
-        py,
-        base,
-        dict.set_item("group_count_deviations", &group_count_deviations)
-    );
-
-    let forced_constraints = PyDict::new(py);
-    py_try!(
-        py,
-        base,
-        forced_constraints.set_item(
-            "synthetic_components_to_train",
-            proof.forced_constraints.synthetic_components_to_train
-        )
-    );
-    py_try!(
-        py,
-        base,
-        forced_constraints.set_item(
-            "held_out_components_to_test",
-            proof.forced_constraints.held_out_components_to_test
-        )
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item("forced_constraints", &forced_constraints)
-    );
-
-    let hard_negative_counts = PyDict::new(py);
-    for (class, counts) in &proof.hard_negative_class_counts {
-        let inner = split_u64_map(py, base, counts)?;
-        py_try!(
-            py,
-            base,
-            hard_negative_counts.set_item((*class).as_str(), &inner)
-        );
-    }
-    py_try!(
-        py,
-        base,
-        dict.set_item("hard_negative_class_counts", &hard_negative_counts)
-    );
-
-    let fit_components = string_list(py, base, &proof.calibration_fit_component_ids)?;
-    py_try!(
-        py,
-        base,
-        dict.set_item("calibration_fit_component_ids", &fit_components)
-    );
-    let check_components = string_list(py, base, &proof.calibration_check_component_ids)?;
-    py_try!(
-        py,
-        base,
-        dict.set_item("calibration_check_component_ids", &check_components)
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item(
-            "calibration_fit_group_count",
-            proof.calibration_fit_group_count
-        )
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item(
-            "calibration_check_group_count",
-            proof.calibration_check_group_count
-        )
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item(
-            "calibration_fit_example_count",
-            proof.calibration_fit_example_count
-        )
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item(
-            "calibration_check_example_count",
-            proof.calibration_check_example_count
-        )
-    );
-
-    let blocked_strata = string_list(py, base, &proof.blocked_or_unsupported_strata)?;
-    py_try!(
-        py,
-        base,
-        dict.set_item("blocked_or_unsupported_strata", &blocked_strata)
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item("zero_crossing_verified", proof.zero_crossing_verified)
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item(
-            "near_duplicate_edges_crossing_splits",
-            proof.near_duplicate_edges_crossing_splits
-        )
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item(
-            "synthetic_train_only_verified",
-            proof.synthetic_train_only_verified
-        )
-    );
     match proof.held_out_unit_kind {
         Some(kind) => {
             py_try!(
@@ -2402,6 +2227,31 @@ fn build_split_proof<'py>(
             py_try!(py, base, dict.set_item("held_out_unit_kind", py.None()));
         }
     }
+    if proof.package_kind == PackageKind::Full {
+        match &proof.held_out_example_ids {
+            Some(ids) => {
+                let ids = string_list(py, base, ids)?;
+                py_try!(py, base, dict.set_item("held_out_example_ids", &ids));
+            }
+            None => {
+                py_try!(
+                    py,
+                    base,
+                    dict.set_item("held_out_example_ids", py.None())
+                );
+            }
+        }
+    }
+    py_try!(
+        py,
+        base,
+        dict.set_item("immutable_version", proof.immutable_version.as_str())
+    );
+    py_try!(
+        py,
+        base,
+        dict.set_item("package_kind", package_kind_name(proof.package_kind))
+    );
     py_try!(
         py,
         base,
@@ -2424,16 +2274,6 @@ fn build_split_proof<'py>(
             "content_manifest_sha256",
             proof.content_manifest_sha256.as_str()
         )
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item("immutable_version", proof.immutable_version.as_str())
-    );
-    py_try!(
-        py,
-        base,
-        dict.set_item("package_kind", package_kind_name(proof.package_kind))
     );
     match &proof.source_package_sha256 {
         Some(value) => {
@@ -2466,18 +2306,6 @@ fn build_split_proof<'py>(
     Ok(dict)
 }
 
-fn split_u64_map<'py>(
-    py: Python<'py>,
-    base: &Bound<'py, PyAny>,
-    values: &BTreeMap<Split, u64>,
-) -> Result<Bound<'py, PyDict>, DetectionError> {
-    let map = PyDict::new(py);
-    for (split, count) in values {
-        py_try!(py, base, map.set_item((*split).as_str(), *count));
-    }
-    Ok(map)
-}
-
 fn string_list<'py>(
     py: Python<'py>,
     base: &Bound<'py, PyAny>,
@@ -2501,15 +2329,6 @@ fn exchange_side_name(side: ExchangeSide) -> &'static str {
     match side {
         ExchangeSide::Left => "left",
         ExchangeSide::Right => "right",
-    }
-}
-
-fn leakage_unit_kind_name(kind: LeakageUnitKind) -> &'static str {
-    match kind {
-        LeakageUnitKind::Author => "Author",
-        LeakageUnitKind::CopyingCluster => "CopyingCluster",
-        LeakageUnitKind::NearDuplicateCluster => "NearDuplicateCluster",
-        LeakageUnitKind::SharedSourceTemplate => "SharedSourceTemplate",
     }
 }
 

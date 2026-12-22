@@ -5,10 +5,11 @@ use homework_datasets::{
     ContentAccessLogEntry, ContentManifest, ContentManifestEntry, ContentRequest, DatasetError,
     DatasetScope, DatasetSplitExchange, DevelopmentFixture, EvaluationBundle, EvaluationReport,
     EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus,
-    ExampleMetadata, ExampleStratum, FixtureManifest, ForcedConstraints, GenerationProvenance,
-    HardNegativeClass, HeldOutUnitKind, InMemoryAuthorizedContentResolver, Label, LeakageUnit,
-    LeakageUnitKind, PackageKind, ReportValue, ResolvedContent, Side, Split, SplitExample,
-    SplitProof, StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
+    ExampleMetadata, ExampleStratum, FixtureManifest, FixtureMetadata, HardNegativeClass,
+    HeldOutUnitKind,
+    InMemoryAuthorizedContentResolver, Label, LeakageUnit, LeakageUnitKind, PackageKind,
+    ReportValue, ResolvedContent, Side, Split, SplitExample, SplitProof, StoredContentFile,
+    StoredExampleContent, SupportingSpan, is_safe_package_path,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -33,10 +34,27 @@ fn hex_hash(seed: u8) -> String {
 
 fn authorization() -> DatasetScope {
     DatasetScope {
-        scope_id: "bundle-auth-1".to_owned(),
         assignment_id: "bundle-assignment".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned(), "cohort-b".to_owned()],
-        cross_cohort_authorized: false,
+    }
+}
+
+fn valid_split_proof() -> SplitProof {
+    SplitProof {
+        policy_version: "grouped-split/1".to_owned(),
+        seed: "bundle-seed-v1".to_owned(),
+        ontology_version: ONTOLOGY.to_owned(),
+        near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
+        held_out_unit_kind: Some(HeldOutUnitKind::Time),
+        held_out_example_ids: Some(vec!["bundle-ex-3".to_owned()]),
+        immutable_version: "split-proof/1.0.0".to_owned(),
+        package_kind: PackageKind::Full,
+        exchange_sha256: hex_hash(201),
+        metadata_sha256: hex_hash(202),
+        adjudication_sha256: hex_hash(203),
+        content_manifest_sha256: hex_hash(204),
+        source_package_sha256: None,
+        source_split_proof_sha256: None,
     }
 }
 
@@ -89,14 +107,13 @@ fn valid_bundle() -> EvaluationBundle {
                     2 => BUNDLE_COMPONENT_2.to_owned(),
                     _ => BUNDLE_COMPONENT_3.to_owned(),
                 },
+                leakage_units: Vec::new(),
             },
         );
         adjudications.insert(
             adjudication_id.clone(),
             Adjudication {
                 adjudication_id,
-                adjudicator: "bundle-fixture-annotator".to_owned(),
-                adjudicated_on: "2026-12-21".to_owned(),
                 definition_version: ONTOLOGY.to_owned(),
                 rationale: "Synthetic in-memory fixture used to validate bundle invariants."
                     .to_owned(),
@@ -152,33 +169,6 @@ fn valid_bundle() -> EvaluationBundle {
         });
     }
 
-    let mut counts_by_split = BTreeMap::new();
-    counts_by_split.insert(Split::Train, 1);
-    counts_by_split.insert(Split::Calibration, 1);
-    counts_by_split.insert(Split::Test, 1);
-    let mut unit_assignments = BTreeMap::new();
-    unit_assignments.insert(
-        Split::Train,
-        vec![LeakageUnit {
-            kind: LeakageUnitKind::Author,
-            id: "bundle-unit-train".to_owned(),
-        }],
-    );
-    unit_assignments.insert(
-        Split::Calibration,
-        vec![LeakageUnit {
-            kind: LeakageUnitKind::Author,
-            id: "bundle-unit-calibration".to_owned(),
-        }],
-    );
-    unit_assignments.insert(
-        Split::Test,
-        vec![LeakageUnit {
-            kind: LeakageUnitKind::Author,
-            id: "bundle-unit-test".to_owned(),
-        }],
-    );
-
     let mut bundle = EvaluationBundle {
         bundle_id: "bundle-fixture-1".to_owned(),
         bundle_version: "1.0.0".to_owned(),
@@ -191,71 +181,7 @@ fn valid_bundle() -> EvaluationBundle {
         adjudications,
         strata,
         calibration_partition: BTreeMap::from([("bundle-ex-2".to_owned(), CalibrationPart::Fit)]),
-        split_proof: SplitProof {
-            policy_version: "grouped-split/1".to_owned(),
-            seed: "bundle-seed-v1".to_owned(),
-            ontology_version: ONTOLOGY.to_owned(),
-            near_duplicate_version: "homework-datasets/near-duplicate/v1".to_owned(),
-            counts_by_split,
-            unit_assignments,
-            target_group_counts: BTreeMap::from([
-                (Split::Train, 2),
-                (Split::Calibration, 1),
-                (Split::Test, 0),
-            ]),
-            actual_group_counts: BTreeMap::from([
-                (Split::Train, 1),
-                (Split::Calibration, 1),
-                (Split::Test, 1),
-            ]),
-            target_example_counts: BTreeMap::from([
-                (Split::Train, 2),
-                (Split::Calibration, 1),
-                (Split::Test, 0),
-            ]),
-            group_count_deviations: BTreeMap::from([
-                (Split::Train, -1),
-                (Split::Calibration, 0),
-                (Split::Test, 1),
-            ]),
-            forced_constraints: ForcedConstraints {
-                synthetic_components_to_train: 1,
-                held_out_components_to_test: 1,
-            },
-            hard_negative_class_counts: HardNegativeClass::ALL
-                .into_iter()
-                .map(|class| {
-                    let mut counts = BTreeMap::from([
-                        (Split::Train, 0),
-                        (Split::Calibration, 0),
-                        (Split::Test, 0),
-                    ]);
-                    if class == HardNegativeClass::StarterFileOrTemplate {
-                        counts.insert(Split::Calibration, 1);
-                    }
-                    (class, counts)
-                })
-                .collect(),
-            calibration_fit_component_ids: vec![BUNDLE_COMPONENT_2.to_owned()],
-            calibration_check_component_ids: Vec::new(),
-            calibration_fit_group_count: 1,
-            calibration_check_group_count: 0,
-            calibration_fit_example_count: 1,
-            calibration_check_example_count: 0,
-            blocked_or_unsupported_strata: Vec::new(),
-            zero_crossing_verified: true,
-            near_duplicate_edges_crossing_splits: 0,
-            synthetic_train_only_verified: true,
-            held_out_unit_kind: Some(HeldOutUnitKind::Time),
-            exchange_sha256: hex_hash(201),
-            metadata_sha256: hex_hash(202),
-            adjudication_sha256: hex_hash(203),
-            content_manifest_sha256: hex_hash(204),
-            immutable_version: "bundle-fixture-1/1.0.0".to_owned(),
-            package_kind: PackageKind::Full,
-            source_package_sha256: None,
-            source_split_proof_sha256: None,
-        },
+        split_proof: valid_split_proof(),
         content_manifest: ContentManifest { entries },
         package_projection: None,
     };
@@ -272,7 +198,7 @@ fn assert_invalid(bundle: &EvaluationBundle, expected: DatasetError) {
 }
 
 #[test]
-fn valid_bundle_passes_relational_validation() {
+fn valid_bundle_passes_relational_validation_and_proof_stays_lean() {
     let bundle = valid_bundle();
     assert_eq!(bundle.validate(), Ok(()));
     assert_eq!(bundle.split_proof.validate(), Ok(()));
@@ -284,63 +210,209 @@ fn valid_bundle_passes_relational_validation() {
     assert!(
         proof_json.contains("\"near_duplicate_version\":\"homework-datasets/near-duplicate/v1\"")
     );
-    assert!(proof_json.contains("\"hard_negative_class_counts\":{"));
+    assert!(proof_json.contains("\"held_out_example_ids\":[\"bundle-ex-3\"]"));
     assert!(proof_json.contains("\"package_kind\":\"full\""));
-    assert!(!proof_json.contains("lock_id"));
-    let mut wrong_counts = valid_bundle();
-    wrong_counts
-        .split_proof
-        .hard_negative_class_counts
-        .get_mut(&HardNegativeClass::StarterFileOrTemplate)
-        .unwrap()
-        .insert(Split::Calibration, 0);
-    assert_invalid(
-        &wrong_counts,
-        DatasetError::InvalidInput("hard_negative_class_count_mismatch"),
-    );
-    let mut full_with_source = valid_bundle();
-    full_with_source.split_proof.source_package_sha256 = Some(hex_hash(7));
-    assert_invalid(
-        &full_with_source,
-        DatasetError::InvalidInput("full_package_source_hash_present"),
-    );
-    let mut subset_without_source = valid_bundle();
-    subset_without_source.split_proof.package_kind = PackageKind::DevelopmentSubset;
-    subset_without_source
-        .split_proof
-        .counts_by_split
-        .remove(&Split::Test);
-    subset_without_source
-        .split_proof
-        .target_group_counts
-        .remove(&Split::Test);
-    subset_without_source
-        .split_proof
-        .actual_group_counts
-        .remove(&Split::Test);
-    subset_without_source
-        .split_proof
-        .target_example_counts
-        .remove(&Split::Test);
-    subset_without_source
-        .split_proof
-        .group_count_deviations
-        .remove(&Split::Test);
-    subset_without_source
-        .split_proof
-        .unit_assignments
-        .remove(&Split::Test);
-    for counts in subset_without_source
-        .split_proof
-        .hard_negative_class_counts
-        .values_mut()
-    {
-        counts.remove(&Split::Test);
+    for removed in [
+        "counts_by_split",
+        "unit_assignments",
+        "target_group_counts",
+        "actual_group_counts",
+        "target_example_counts",
+        "group_count_deviations",
+        "forced_constraints",
+        "hard_negative_class_counts",
+        "calibration_fit_component_ids",
+        "calibration_check_component_ids",
+        "calibration_fit_group_count",
+        "calibration_check_group_count",
+        "calibration_fit_example_count",
+        "calibration_check_example_count",
+        "blocked_or_unsupported_strata",
+        "zero_crossing_verified",
+        "near_duplicate_edges_crossing_splits",
+        "synthetic_train_only_verified",
+        "lock_id",
+    ] {
+        assert!(!proof_json.contains(removed), "{removed}");
     }
-    assert_invalid(
-        &subset_without_source,
-        DatasetError::InvalidInput("invalid_package_source_hashes"),
+}
+
+#[test]
+fn split_proof_source_hash_pairing_matches_package_kind() {
+    let mut full_with_source = valid_split_proof();
+    full_with_source.source_package_sha256 = Some(hex_hash(7));
+    assert_eq!(
+        full_with_source.validate(),
+        Err(DatasetError::InvalidInput("full_package_source_hash_present"))
     );
+
+    let mut subset = valid_split_proof();
+    subset.package_kind = PackageKind::DevelopmentSubset;
+    subset.held_out_example_ids = None;
+    assert_eq!(
+        subset.validate(),
+        Err(DatasetError::InvalidInput("invalid_package_source_hashes"))
+    );
+    subset.source_package_sha256 = Some(hex_hash(7));
+    assert_eq!(
+        subset.validate(),
+        Err(DatasetError::InvalidInput("invalid_package_source_hashes"))
+    );
+    subset.source_split_proof_sha256 = Some(hex_hash(8));
+    assert_eq!(subset.validate(), Ok(()));
+    subset.held_out_example_ids = Some(vec!["bundle-ex-3".to_owned()]);
+    assert_eq!(
+        subset.validate(),
+        Err(DatasetError::InvalidInput(
+            "held_out_example_ids_in_development_subset"
+        ))
+    );
+}
+
+#[test]
+fn split_proof_enforces_held_out_kind_and_id_pairing() {
+    let mut ids_without_kind = valid_split_proof();
+    ids_without_kind.held_out_unit_kind = None;
+    assert_eq!(
+        ids_without_kind.validate(),
+        Err(DatasetError::InvalidInput(
+            "held_out_example_ids_without_kind"
+        ))
+    );
+
+    let mut kind_without_ids = valid_split_proof();
+    kind_without_ids.held_out_example_ids = None;
+    assert_eq!(
+        kind_without_ids.validate(),
+        Err(DatasetError::InvalidInput(
+            "held_out_kind_without_example_ids"
+        ))
+    );
+
+    let mut none_pair = valid_split_proof();
+    none_pair.held_out_unit_kind = None;
+    none_pair.held_out_example_ids = None;
+    assert_eq!(none_pair.validate(), Ok(()));
+
+    let mut empty_ids = valid_split_proof();
+    empty_ids.held_out_example_ids = Some(Vec::new());
+    assert_eq!(
+        empty_ids.validate(),
+        Err(DatasetError::InvalidInput("empty_held_out_example_ids"))
+    );
+
+    let mut empty_id = valid_split_proof();
+    empty_id.held_out_example_ids = Some(vec!["  ".to_owned()]);
+    assert_eq!(
+        empty_id.validate(),
+        Err(DatasetError::InvalidInput("empty_held_out_example_id"))
+    );
+
+    let mut unsorted = valid_split_proof();
+    unsorted.held_out_example_ids = Some(vec!["bundle-ex-3".to_owned(), "bundle-ex-2".to_owned()]);
+    assert_eq!(
+        unsorted.validate(),
+        Err(DatasetError::InvalidInput("held_out_example_ids_not_sorted"))
+    );
+
+    let mut duplicate = valid_split_proof();
+    duplicate.held_out_example_ids = Some(vec!["bundle-ex-3".to_owned(), "bundle-ex-3".to_owned()]);
+    assert_eq!(
+        duplicate.validate(),
+        Err(DatasetError::InvalidInput("held_out_example_ids_not_sorted"))
+    );
+}
+
+#[test]
+fn bundle_enforces_held_out_trigger_rows_and_known_ids() {
+    let mut unknown = valid_bundle();
+    unknown.split_proof.held_out_example_ids = Some(vec!["unknown-example".to_owned()]);
+    assert_invalid(
+        &unknown,
+        DatasetError::InvalidInput("unknown_held_out_example_id"),
+    );
+
+    let mut non_test_trigger = valid_bundle();
+    non_test_trigger.split_proof.held_out_example_ids = Some(vec!["bundle-ex-2".to_owned()]);
+    assert_invalid(&non_test_trigger, DatasetError::SplitLeakage);
+
+    let mut synthetic_trigger = valid_bundle();
+    synthetic_trigger.split_proof.held_out_example_ids = Some(vec!["bundle-ex-1".to_owned()]);
+    assert_invalid(&synthetic_trigger, DatasetError::SplitLeakage);
+}
+
+#[test]
+fn bundle_metadata_validates_supplemental_leakage_units() {
+    let mut valid = valid_bundle();
+    valid
+        .metadata
+        .get_mut("bundle-ex-1")
+        .unwrap()
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::Author,
+        id: "supplemental-author".to_owned(),
+    }];
+    assert_eq!(valid.validate(), Ok(()));
+
+    let mut derived = valid_bundle();
+    derived
+        .metadata
+        .get_mut("bundle-ex-1")
+        .unwrap()
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::NearDuplicateCluster,
+        id: "derived-cluster".to_owned(),
+    }];
+    assert_invalid(
+        &derived,
+        DatasetError::InvalidInput("derived_leakage_unit_in_metadata"),
+    );
+
+    let mut unsorted = valid_bundle();
+    unsorted
+        .metadata
+        .get_mut("bundle-ex-1")
+        .unwrap()
+        .leakage_units = vec![
+        LeakageUnit {
+            kind: LeakageUnitKind::CopyingCluster,
+            id: "b".to_owned(),
+        },
+        LeakageUnit {
+            kind: LeakageUnitKind::Author,
+            id: "a".to_owned(),
+        },
+    ];
+    assert_invalid(
+        &unsorted,
+        DatasetError::InvalidInput("leakage_units_not_sorted"),
+    );
+
+    let duplicate_unit = LeakageUnit {
+        kind: LeakageUnitKind::Author,
+        id: "same-author".to_owned(),
+    };
+    let mut duplicate = valid_bundle();
+    duplicate
+        .metadata
+        .get_mut("bundle-ex-1")
+        .unwrap()
+        .leakage_units = vec![duplicate_unit.clone(), duplicate_unit];
+    assert_invalid(
+        &duplicate,
+        DatasetError::InvalidInput("leakage_units_not_sorted"),
+    );
+
+    let mut empty = valid_bundle();
+    empty
+        .metadata
+        .get_mut("bundle-ex-1")
+        .unwrap()
+        .leakage_units = vec![LeakageUnit {
+        kind: LeakageUnitKind::Author,
+        id: " ".to_owned(),
+    }];
+    assert_invalid(&empty, DatasetError::InvalidInput("empty_leakage_unit_id"));
 }
 
 #[test]
@@ -396,6 +468,7 @@ fn every_exchange_row_needs_exact_companion_metadata_and_strata() {
             synthetic: false,
             adjudication_id: "bundle-adj-1".to_owned(),
             component_id: BUNDLE_COMPONENT_1.to_owned(),
+            leakage_units: Vec::new(),
         },
     );
     assert_invalid(
@@ -459,7 +532,7 @@ fn every_metadata_adjudication_must_resolve_and_gold_spans_must_verify() {
 }
 
 #[test]
-fn bundle_authorization_must_cover_cohorts_and_allow_cross_cohort_use() {
+fn bundle_scope_must_cover_cohorts_and_allows_covered_cross_cohort_pairs() {
     let mut uncovered = valid_bundle();
     uncovered.content_manifest.entries[0].cohort_id = "cohort-not-authorized".to_owned();
     assert_invalid(&uncovered, DatasetError::Unauthorized);
@@ -470,13 +543,11 @@ fn bundle_authorization_must_cover_cohorts_and_allow_cross_cohort_use() {
             entry.cohort_id = "cohort-b".to_owned();
         }
     }
-    assert_invalid(&cross_cohort, DatasetError::Unauthorized);
-
-    cross_cohort.scope.cross_cohort_authorized = true;
+    // Both side cohorts are covered by scope.cohort_ids; grouping keys are not
+    // an authorization flag.
     assert_eq!(cross_cohort.validate(), Ok(()));
 
     let mut out_of_scope_cross = valid_bundle();
-    out_of_scope_cross.scope.cross_cohort_authorized = true;
     for entry in &mut out_of_scope_cross.content_manifest.entries {
         if entry.example_id == "bundle-ex-1" && entry.side == Side::Right {
             entry.cohort_id = "cohort-z".to_owned();
@@ -617,40 +688,10 @@ fn bundle_rejects_conflicting_labels_and_component_partition_mismatches() {
         .calibration_partition
         .insert("bundle-ex-3".to_owned(), CalibrationPart::Check);
     assert_invalid(&part_crossing, DatasetError::SplitLeakage);
-
-    let mut wrong_fit_ids = valid_bundle();
-    wrong_fit_ids.split_proof.calibration_fit_component_ids = vec![BUNDLE_COMPONENT_1.to_owned()];
-    assert_invalid(
-        &wrong_fit_ids,
-        DatasetError::InvalidInput("calibration_fit_component_ids_mismatch"),
-    );
-
-    let mut wrong_group_counts = valid_bundle();
-    wrong_group_counts
-        .split_proof
-        .actual_group_counts
-        .insert(Split::Calibration, 2);
-    wrong_group_counts
-        .split_proof
-        .group_count_deviations
-        .insert(Split::Calibration, 1);
-    assert_invalid(
-        &wrong_group_counts,
-        DatasetError::InvalidInput("split_proof_group_count_mismatch"),
-    );
-
-    let mut wrong_example_counts = valid_bundle();
-    wrong_example_counts
-        .split_proof
-        .calibration_fit_example_count = 0;
-    assert_invalid(
-        &wrong_example_counts,
-        DatasetError::InvalidInput("calibration_example_count_mismatch"),
-    );
 }
 
 #[test]
-fn split_proof_requires_zero_crossing_hashes_counts_and_version_agreement() {
+fn split_proof_requires_hashes_and_version_agreement() {
     let mut unsupported_policy = valid_bundle();
     unsupported_policy.split_proof.policy_version = "other-policy/1".to_owned();
     unsupported_policy.policy_version = "other-policy/1".to_owned();
@@ -680,41 +721,6 @@ fn split_proof_requires_zero_crossing_hashes_counts_and_version_agreement() {
         DatasetError::InvalidInput("split_proof_ontology_version_mismatch"),
     );
 
-    let mut wrong_count = valid_bundle();
-    wrong_count
-        .split_proof
-        .counts_by_split
-        .insert(Split::Test, 2);
-    assert_invalid(
-        &wrong_count,
-        DatasetError::InvalidInput("split_proof_count_mismatch"),
-    );
-
-    let mut zero_crossing_false = valid_bundle();
-    zero_crossing_false.split_proof.zero_crossing_verified = false;
-    assert_invalid(
-        &zero_crossing_false,
-        DatasetError::InvalidInput("zero_crossing_not_verified"),
-    );
-
-    let mut crossing_edges = valid_bundle();
-    crossing_edges
-        .split_proof
-        .near_duplicate_edges_crossing_splits = 1;
-    assert_invalid(
-        &crossing_edges,
-        DatasetError::InvalidInput("near_duplicate_edges_cross_splits"),
-    );
-
-    let mut synthetic_not_verified = valid_bundle();
-    synthetic_not_verified
-        .split_proof
-        .synthetic_train_only_verified = false;
-    assert_invalid(
-        &synthetic_not_verified,
-        DatasetError::InvalidInput("synthetic_train_only_not_verified"),
-    );
-
     let mut invalid_hash = valid_bundle();
     invalid_hash.split_proof.exchange_sha256 = "xyz".to_owned();
     assert_invalid(
@@ -722,15 +728,12 @@ fn split_proof_requires_zero_crossing_hashes_counts_and_version_agreement() {
         DatasetError::InvalidInput("invalid_exchange_sha256"),
     );
 
-    let mut duplicate_unit = valid_bundle();
-    let unit = duplicate_unit.split_proof.unit_assignments[&Split::Train][0].clone();
-    duplicate_unit
-        .split_proof
-        .unit_assignments
-        .get_mut(&Split::Test)
-        .expect("fixture test units")
-        .push(unit);
-    assert_invalid(&duplicate_unit, DatasetError::SplitLeakage);
+    let mut invalid_version = valid_bundle();
+    invalid_version.split_proof.near_duplicate_version = "other-detector/1".to_owned();
+    assert_invalid(
+        &invalid_version,
+        DatasetError::InvalidInput("invalid_near_duplicate_version"),
+    );
 }
 
 // Resolver tests use real SHA-256 vectors for their immutable bytes.
@@ -783,7 +786,7 @@ fn resolver_returns_verified_full_content_or_excerpt_and_logs_decisions() {
         .resolve(&auth, &full_request(Side::Left, "left-file", SHA_ALPHA))
         .expect("full content should resolve");
     assert_eq!(full.bytes, b"alpha beta gamma delta");
-    assert_eq!(full.scope_id, "bundle-auth-1");
+    assert_eq!(full.assignment_id, "bundle-assignment");
     assert_eq!(full.example_id, "res-example-1");
     assert_eq!(full.side, Side::Left);
     assert_eq!(full.file_id, "left-file");
@@ -828,7 +831,7 @@ fn resolver_returns_verified_full_content_or_excerpt_and_logs_decisions() {
 }
 
 #[test]
-fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authorization() {
+fn resolver_allows_covered_cross_cohort_pairs_and_denies_out_of_scope_scope() {
     let mut resolver = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "cross-example".to_owned(),
         assignment_id: "bundle-assignment".to_owned(),
@@ -843,8 +846,7 @@ fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authori
         }],
     }])
     .expect("valid cross-cohort fixture");
-    let mut auth = authorization();
-    auth.cohort_ids = vec!["cohort-a".to_owned(), "cohort-b".to_owned()];
+    let auth = authorization();
     let request = ContentRequest {
         example_id: "cross-example".to_owned(),
         side: Side::Left,
@@ -852,8 +854,18 @@ fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authori
         expected_content_sha256: SHA_ABC.to_owned(),
         requested_range: None,
     };
+    // Both side cohorts are covered by the active scope; no authorization flag
+    // is involved.
     assert_eq!(
-        resolver.resolve(&auth, &request).unwrap_err(),
+        resolver.resolve(&auth, &request).unwrap().bytes,
+        b"abc".to_vec()
+    );
+    assert_eq!(resolver.access_log()[0].decision, AccessDecision::Allowed);
+
+    let mut uncovered_right = auth.clone();
+    uncovered_right.cohort_ids = vec!["cohort-a".to_owned()];
+    assert_eq!(
+        resolver.resolve(&uncovered_right, &request).unwrap_err(),
         DatasetError::Unauthorized
     );
     assert_eq!(
@@ -865,16 +877,10 @@ fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authori
         "unauthorized"
     );
 
-    auth.cross_cohort_authorized = true;
+    let mut foreign_assignment = auth;
+    foreign_assignment.assignment_id = "other-assignment".to_owned();
     assert_eq!(
-        resolver.resolve(&auth, &request).unwrap().bytes,
-        b"abc".to_vec()
-    );
-
-    let mut out_of_scope = auth.clone();
-    out_of_scope.cohort_ids = vec!["cohort-a".to_owned()];
-    assert_eq!(
-        resolver.resolve(&out_of_scope, &request).unwrap_err(),
+        resolver.resolve(&foreign_assignment, &request).unwrap_err(),
         DatasetError::Unauthorized
     );
     assert_eq!(resolver.access_log().len(), 3);
@@ -1046,7 +1052,7 @@ fn resolved_content_and_access_log_field_shape() {
     assert_eq!(value.bytes.len(), 22);
     let log_entry: &ContentAccessLogEntry = &resolver.access_log()[0];
     assert_eq!(log_entry.example_id, "res-example-1");
-    assert_eq!(log_entry.scope_id, "bundle-auth-1");
+    assert_eq!(log_entry.assignment_id, "bundle-assignment");
     assert_eq!(log_entry.expected_content_sha256, SHA_ALPHA);
     assert_eq!(log_entry.requested_range, None);
 }
@@ -1184,22 +1190,26 @@ fn run_record_is_immutable_and_requires_result_hash_and_rerun_reason() {
     );
 }
 
-fn valid_provenance() -> GenerationProvenance {
-    GenerationProvenance {
-        generator_name: "homework-datasets/unit-test-generator/1".to_owned(),
-        generator_source: "datasets/tests/evaluation_bundle_and_resolver.rs".to_owned(),
-        generator_source_sha256: hex_hash(31),
-        command: "cargo test --manifest-path datasets/Cargo.toml".to_owned(),
-        deterministic: true,
-        seed: Some("unit-test-fixed-seed".to_owned()),
-        generated_on: "2026-12-21".to_owned(),
-        method: "Synthetic in-memory fixture used only to test fixture validation.".to_owned(),
+fn fixture_adjudication(index: u8) -> Adjudication {
+    Adjudication {
+        adjudication_id: format!("fixture-adj-{index}"),
+        definition_version: ONTOLOGY.to_owned(),
+        rationale: "Synthetic in-memory fixture adjudication.".to_owned(),
+        supporting_spans: vec![SupportingSpan {
+            side: Side::Left,
+            file_id: format!("fixture-file-{index}"),
+            content_sha256: hex_hash(30 + index),
+            start_byte: 0,
+            end_byte: 4,
+        }],
+        group_id: None,
     }
 }
 
-fn valid_synthetic_fixture() -> DevelopmentFixture {
+fn valid_fixture() -> DevelopmentFixture {
     let mut rows = Vec::new();
     let mut metadata = BTreeMap::new();
+    let mut adjudications = BTreeMap::new();
     for index in 1..=2u8 {
         let example_id = format!("fixture-ex-{index}");
         rows.push(SplitExample {
@@ -1214,100 +1224,113 @@ fn valid_synthetic_fixture() -> DevelopmentFixture {
             split: Split::Train,
             source_group_id: format!("fixture-group-{index}"),
         });
+        let adjudication = fixture_adjudication(index);
         metadata.insert(
             example_id,
-            ExampleMetadata {
+            FixtureMetadata {
                 hard_negative_class: None,
                 synthetic: true,
-                adjudication_id: format!("fixture-adj-{index}"),
-                component_id: format!("component-fixture-{index}"),
+                adjudication_id: adjudication.adjudication_id.clone(),
             },
         );
+        adjudications.insert(adjudication.adjudication_id.clone(), adjudication);
     }
     DevelopmentFixture {
-        fixture_id: "fixture-synthetic-unit-test".to_owned(),
-        fixture_version: "1.0.0".to_owned(),
-        ontology_version: ONTOLOGY.to_owned(),
-        scope: None,
         manifest: FixtureManifest {
-            package_id: "fixture-synthetic-unit-test".to_owned(),
-            package_version: "1.0.0".to_owned(),
-            schema_version: "1".to_owned(),
-            package_kind: PackageKind::Full,
+            schema_version: "2".to_owned(),
+            fixture_version: "1.0.0".to_owned(),
             ontology_version: ONTOLOGY.to_owned(),
+            artifact_sha256: BTreeMap::from([
+                ("adjudications.json".to_owned(), hex_hash(31)),
+                ("companion_metadata.json".to_owned(), hex_hash(32)),
+                ("content_manifest.json".to_owned(), hex_hash(33)),
+                ("exchange.json".to_owned(), hex_hash(34)),
+            ]),
         },
-        expected_properties: BTreeMap::from([("synthetic_only".to_owned(), "true".to_owned())]),
-        synthetic: true,
-        generation_provenance: Some(valid_provenance()),
-        content_hashes: BTreeMap::from([
-            ("fixture-file-1".to_owned(), hex_hash(32)),
-            ("fixture-file-2".to_owned(), hex_hash(33)),
-        ]),
         exchange: DatasetSplitExchange { examples: rows },
         metadata,
+        adjudications,
     }
-}
-
-fn valid_real_fixture() -> DevelopmentFixture {
-    let mut fixture = valid_synthetic_fixture();
-    fixture.synthetic = false;
-    fixture.scope = Some(authorization());
-    fixture.generation_provenance = None;
-    for metadata in fixture.metadata.values_mut() {
-        metadata.synthetic = false;
-    }
-    fixture
 }
 
 #[test]
-fn development_fixture_requires_authorization_or_generation_provenance() {
-    let synthetic = valid_synthetic_fixture();
-    assert_eq!(synthetic.validate(), Ok(()));
+fn development_fixture_requires_schema_v2_manifest_and_artifact_hashes() {
+    let fixture = valid_fixture();
+    assert_eq!(fixture.validate(), Ok(()));
+
+    let mut wrong_schema = valid_fixture();
+    wrong_schema.manifest.schema_version = "1".to_owned();
     assert_eq!(
-        synthetic.generation_provenance.as_ref().unwrap().validate(),
-        Ok(())
+        wrong_schema.validate(),
+        Err(DatasetError::InvalidInput("fixture_manifest_mismatch"))
     );
 
-    let mut missing_provenance = valid_synthetic_fixture();
-    missing_provenance.generation_provenance = None;
+    let mut missing_version = valid_fixture();
+    missing_version.manifest.fixture_version.clear();
     assert_eq!(
-        missing_provenance.validate(),
-        Err(DatasetError::InvalidInput("missing_generation_provenance"))
+        missing_version.validate(),
+        Err(DatasetError::InvalidInput("missing_fixture_version"))
     );
 
-    let mut synthetic_with_authorization = valid_synthetic_fixture();
-    synthetic_with_authorization.scope = Some(authorization());
+    let mut missing_ontology = valid_fixture();
+    missing_ontology.manifest.ontology_version.clear();
     assert_eq!(
-        synthetic_with_authorization.validate(),
-        Err(DatasetError::InvalidInput("synthetic_fixture_has_scope"))
+        missing_ontology.validate(),
+        Err(DatasetError::InvalidInput("missing_ontology_version"))
     );
 
-    let real = valid_real_fixture();
-    assert_eq!(real.validate(), Ok(()));
-    let mut real_without_authorization = valid_real_fixture();
-    real_without_authorization.scope = None;
+    let mut empty_artifacts = valid_fixture();
+    empty_artifacts.manifest.artifact_sha256.clear();
     assert_eq!(
-        real_without_authorization.validate(),
-        Err(DatasetError::InvalidInput("real_fixture_missing_scope"))
+        empty_artifacts.validate(),
+        Err(DatasetError::InvalidInput("missing_artifact_sha256"))
     );
 
-    let mut bad_provenance = valid_synthetic_fixture();
-    bad_provenance
-        .generation_provenance
-        .as_mut()
-        .unwrap()
-        .generator_source_sha256 = "bad-hash".to_owned();
+    let mut missing_entry = valid_fixture();
+    missing_entry
+        .manifest
+        .artifact_sha256
+        .remove("exchange.json");
     assert_eq!(
-        bad_provenance.validate(),
+        missing_entry.validate(),
         Err(DatasetError::InvalidInput(
-            "invalid_generator_source_sha256"
+            "missing_artifact_sha256_entry"
         ))
+    );
+
+    let mut unexpected_entry = valid_fixture();
+    unexpected_entry
+        .manifest
+        .artifact_sha256
+        .insert("manifest.json".to_owned(), hex_hash(35));
+    assert_eq!(
+        unexpected_entry.validate(),
+        Err(DatasetError::InvalidInput(
+            "unexpected_artifact_sha256_entry"
+        ))
+    );
+
+    let mut strata_allowed = valid_fixture();
+    strata_allowed
+        .manifest
+        .artifact_sha256
+        .insert("strata.json".to_owned(), hex_hash(36));
+    assert_eq!(strata_allowed.validate(), Ok(()));
+
+    let mut bad_hash = valid_fixture();
+    bad_hash
+        .manifest
+        .artifact_sha256
+        .insert("exchange.json".to_owned(), "bad".to_owned());
+    assert_eq!(
+        bad_hash.validate(),
+        Err(DatasetError::InvalidInput("invalid_artifact_sha256"))
     );
 }
 
 #[test]
 fn development_fixture_excludes_test_rows_and_keeps_synthetic_rows_in_train() {
-    let mut locked_row = valid_real_fixture();
+    let mut locked_row = valid_fixture();
     locked_row.exchange.examples[0].split = Split::Test;
     assert_eq!(
         locked_row.validate(),
@@ -1316,74 +1339,39 @@ fn development_fixture_excludes_test_rows_and_keeps_synthetic_rows_in_train() {
         ))
     );
 
-    let mut synthetic_calibration = valid_synthetic_fixture();
+    let mut synthetic_calibration = valid_fixture();
     synthetic_calibration.exchange.examples[0].split = Split::Calibration;
     assert_eq!(
         synthetic_calibration.validate(),
-        Err(DatasetError::InvalidInput(
-            "synthetic_fixture_outside_train"
-        ))
+        Err(DatasetError::InvalidInput("synthetic_row_outside_train"))
     );
 
-    let mut synthetic_flag_cleared = valid_synthetic_fixture();
-    synthetic_flag_cleared
+    let mut calibration_non_synthetic = valid_fixture();
+    calibration_non_synthetic
         .metadata
         .get_mut("fixture-ex-1")
         .unwrap()
         .synthetic = false;
-    assert_eq!(
-        synthetic_flag_cleared.validate(),
-        Err(DatasetError::InvalidInput(
-            "synthetic_fixture_row_not_marked_synthetic"
-        ))
-    );
-
-    let mut synthetic_row_in_calibration = valid_real_fixture();
-    synthetic_row_in_calibration.exchange.examples[0].split = Split::Calibration;
-    synthetic_row_in_calibration
-        .metadata
-        .get_mut("fixture-ex-1")
-        .unwrap()
-        .synthetic = true;
-    assert_eq!(
-        synthetic_row_in_calibration.validate(),
-        Err(DatasetError::InvalidInput("synthetic_row_outside_train"))
-    );
+    calibration_non_synthetic.exchange.examples[0].split = Split::Calibration;
+    assert_eq!(calibration_non_synthetic.validate(), Ok(()));
 }
 
 #[test]
-fn development_fixture_validates_hashes_metadata_coverage_and_identity() {
-    let mut bad_hash = valid_synthetic_fixture();
-    bad_hash
-        .content_hashes
-        .insert("fixture-file-1".to_owned(), "bad".to_owned());
-    assert_eq!(
-        bad_hash.validate(),
-        Err(DatasetError::InvalidInput("invalid_content_sha256"))
-    );
-
-    let mut no_hashes = valid_synthetic_fixture();
-    no_hashes.content_hashes.clear();
-    assert_eq!(
-        no_hashes.validate(),
-        Err(DatasetError::InvalidInput("missing_content_hashes"))
-    );
-
-    let mut missing_metadata = valid_synthetic_fixture();
+fn development_fixture_validates_metadata_coverage_adjudications_and_identity() {
+    let mut missing_metadata = valid_fixture();
     missing_metadata.metadata.remove("fixture-ex-1");
     assert_eq!(
         missing_metadata.validate(),
         Err(DatasetError::InvalidInput("missing_companion_metadata"))
     );
 
-    let mut orphan_metadata = valid_synthetic_fixture();
+    let mut orphan_metadata = valid_fixture();
     orphan_metadata.metadata.insert(
         "fixture-orphan".to_owned(),
-        ExampleMetadata {
+        FixtureMetadata {
             hard_negative_class: None,
             synthetic: true,
-            adjudication_id: "fixture-adj-orphan".to_owned(),
-            component_id: "component-fixture-orphan".to_owned(),
+            adjudication_id: "fixture-adj-1".to_owned(),
         },
     );
     assert_eq!(
@@ -1391,11 +1379,51 @@ fn development_fixture_validates_hashes_metadata_coverage_and_identity() {
         Err(DatasetError::InvalidInput("metadata_key_mismatch"))
     );
 
-    let mut missing_id = valid_synthetic_fixture();
-    missing_id.fixture_id.clear();
+    let mut missing_adjudication = valid_fixture();
+    missing_adjudication.adjudications.remove("fixture-adj-1");
     assert_eq!(
-        missing_id.validate(),
-        Err(DatasetError::InvalidInput("missing_fixture_id"))
+        missing_adjudication.validate(),
+        Err(DatasetError::InvalidInput("missing_adjudication_record"))
+    );
+
+    let mut missing_requested_id = valid_fixture();
+    missing_requested_id
+        .metadata
+        .get_mut("fixture-ex-1")
+        .unwrap()
+        .adjudication_id
+        .clear();
+    assert_eq!(
+        missing_requested_id.validate(),
+        Err(DatasetError::InvalidInput("missing_adjudication_id"))
+    );
+
+    let mut key_mismatch = valid_fixture();
+    key_mismatch
+        .metadata
+        .get_mut("fixture-ex-1")
+        .unwrap()
+        .adjudication_id = "fixture-adj-wrong".to_owned();
+    let record = key_mismatch.adjudications.remove("fixture-adj-1").unwrap();
+    key_mismatch
+        .adjudications
+        .insert("fixture-adj-wrong".to_owned(), record);
+    assert_eq!(
+        key_mismatch.validate(),
+        Err(DatasetError::InvalidInput("adjudication_key_mismatch"))
+    );
+
+    let mut wrong_definition = valid_fixture();
+    wrong_definition
+        .adjudications
+        .get_mut("fixture-adj-1")
+        .unwrap()
+        .definition_version = "other-ontology/1".to_owned();
+    assert_eq!(
+        wrong_definition.validate(),
+        Err(DatasetError::InvalidInput(
+            "adjudication_definition_version_mismatch"
+        ))
     );
 }
 
@@ -1584,10 +1612,10 @@ fn seal_handles_changed_content_but_still_rejects_invalid_bundle_fields() {
     );
     assert_ne!(resealed.compute_bundle_sha256(), old_bundle_hash);
     let mut invalid = valid_bundle();
-    invalid.split_proof.counts_by_split.insert(Split::Test, 9);
+    invalid.split_proof.source_package_sha256 = Some(hex_hash(9));
     assert_eq!(
         invalid.seal().unwrap_err(),
-        DatasetError::InvalidInput("split_proof_count_mismatch")
+        DatasetError::InvalidInput("full_package_source_hash_present")
     );
 }
 

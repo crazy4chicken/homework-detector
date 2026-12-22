@@ -13,15 +13,17 @@ use crate::resolver::PackageAuthorizedContentResolver;
 use crate::sha256::sha256_hex;
 use crate::{
     Adjudication, DatasetError, DecodedPackage, EvaluationArtifactDigests, EvaluationBundle,
-    ExampleMetadata, PACKAGE_PROJECTION_VERSION, PackageProjection, PackageProofBinding, Split,
-    SplitProof, decode_package_files,
+    ExampleMetadata, PACKAGE_PROJECTION_VERSION, PackageKind, PackageProjection,
+    PackageProofBinding, Side, Split, decode_content_manifest_json, decode_exchange_json,
+    decode_package_files, decode_package_manifest, decode_split_proof_json,
 };
 
 /// Projection scope accepted by the package-to-bundle adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageProjectionMode {
-    /// Development-only handoff: rejects test rows, test proof keys, and test
-    /// content access.
+    /// Development-only handoff: accepts only `development_subset` packages
+    /// and rejects full packages, test rows, test content references,
+    /// held-out trigger ids, and test content access.
     DevelopmentOnly,
     /// B-controlled evaluation conversion: includes every validated split
     /// present in the package.
@@ -95,6 +97,7 @@ pub fn project_package_files(
 pub fn project_development_package_files(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<ProjectedPackage, DatasetError> {
+    preflight_development_files(files)?;
     let decoded = decode_package_files(files)?;
     project_validated_decoded_package(files, &decoded, PackageProjectionMode::DevelopmentOnly)
 }
@@ -109,6 +112,9 @@ pub fn project_decoded_package(
     decoded: &DecodedPackage,
     mode: PackageProjectionMode,
 ) -> Result<ProjectedPackage, DatasetError> {
+    if mode == PackageProjectionMode::DevelopmentOnly {
+        preflight_development_files(files)?;
+    }
     let validated = decode_package_files(files)?;
     if validated.digests != decoded.digests {
         return Err(DatasetError::InvalidInput(
@@ -144,17 +150,51 @@ fn project_validated_decoded_package(
     Ok(ProjectedPackage { bundle, resolver })
 }
 
-fn has_test_proof_key(proof: &SplitProof) -> bool {
-    proof.counts_by_split.contains_key(&Split::Test)
-        || proof.target_group_counts.contains_key(&Split::Test)
-        || proof.actual_group_counts.contains_key(&Split::Test)
-        || proof.target_example_counts.contains_key(&Split::Test)
-        || proof.group_count_deviations.contains_key(&Split::Test)
-        || proof.unit_assignments.contains_key(&Split::Test)
-        || proof
-            .hard_negative_class_counts
-            .values()
-            .any(|counts| counts.contains_key(&Split::Test))
+fn preflight_development_files(files: &BTreeMap<String, Vec<u8>>) -> Result<(), DatasetError> {
+    let get = |name: &str| -> Result<&[u8], DatasetError> {
+        files
+            .get(name)
+            .map(Vec::as_slice)
+            .ok_or(DatasetError::InvalidInput("missing_package_artifact"))
+    };
+    let manifest = decode_package_manifest(get("manifest.json")?)?;
+    if manifest.package_kind != PackageKind::DevelopmentSubset {
+        return Err(DatasetError::InvalidInput(
+            "full_package_in_development_projection",
+        ));
+    }
+    let exchange = decode_exchange_json(get("exchange.json")?)?;
+    if exchange
+        .examples
+        .iter()
+        .any(|row| row.split == Split::Test)
+    {
+        return Err(DatasetError::InvalidInput(
+            "test_split_in_development_projection",
+        ));
+    }
+    let split_proof = decode_split_proof_json(get("split_proof.json")?)?;
+    if split_proof.held_out_example_ids.is_some() {
+        return Err(DatasetError::InvalidInput(
+            "held_out_example_ids_in_development_projection",
+        ));
+    }
+    let content_manifest = decode_content_manifest_json(get("content_manifest.json")?)?;
+    let visible_ids: std::collections::BTreeSet<&str> = exchange
+        .examples
+        .iter()
+        .map(|row| row.example_id.as_str())
+        .collect();
+    if content_manifest
+        .entries
+        .iter()
+        .any(|entry| !visible_ids.contains(entry.example_id.as_str()))
+    {
+        return Err(DatasetError::InvalidInput(
+            "test_content_reference_in_development_projection",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_projection_mode(
@@ -162,6 +202,11 @@ fn validate_projection_mode(
     mode: PackageProjectionMode,
 ) -> Result<(), DatasetError> {
     if mode == PackageProjectionMode::DevelopmentOnly {
+        if decoded.manifest.package_kind != PackageKind::DevelopmentSubset {
+            return Err(DatasetError::InvalidInput(
+                "full_package_in_development_projection",
+            ));
+        }
         if decoded
             .exchange
             .examples
@@ -172,9 +217,25 @@ fn validate_projection_mode(
                 "test_split_in_development_projection",
             ));
         }
-        if has_test_proof_key(&decoded.split_proof) {
+        if decoded.split_proof.held_out_example_ids.is_some() {
             return Err(DatasetError::InvalidInput(
-                "test_proof_key_in_development_projection",
+                "held_out_example_ids_in_development_projection",
+            ));
+        }
+        let visible_ids: std::collections::BTreeSet<&str> = decoded
+            .exchange
+            .examples
+            .iter()
+            .map(|row| row.example_id.as_str())
+            .collect();
+        if decoded
+            .content_manifest
+            .entries
+            .iter()
+            .any(|entry| !visible_ids.contains(entry.example_id.as_str()))
+        {
+            return Err(DatasetError::InvalidInput(
+                "test_content_reference_in_development_projection",
             ));
         }
     }
@@ -185,11 +246,20 @@ fn build_bundle(
     decoded: &DecodedPackage,
     split_proof_sha256: String,
 ) -> Result<EvaluationBundle, DatasetError> {
+    let rows_by_id: BTreeMap<&str, &crate::SplitExample> = decoded
+        .exchange
+        .examples
+        .iter()
+        .map(|row| (row.example_id.as_str(), row))
+        .collect();
     let mut metadata = BTreeMap::new();
     let mut adjudications = BTreeMap::new();
     let mut strata = BTreeMap::new();
     let mut calibration_partition = BTreeMap::new();
     for (example_id, record) in &decoded.companion {
+        let row = rows_by_id
+            .get(example_id.as_str())
+            .ok_or(DatasetError::InvalidInput("missing_exchange_row"))?;
         metadata.insert(
             example_id.clone(),
             ExampleMetadata {
@@ -197,6 +267,7 @@ fn build_bundle(
                 synthetic: record.synthetic,
                 adjudication_id: record.adjudication_id.clone(),
                 component_id: record.component_id.clone(),
+                leakage_units: record.leakage_units.clone(),
             },
         );
         strata.insert(example_id.clone(), record.stratum.clone());
@@ -207,18 +278,39 @@ fn build_bundle(
             .annotations
             .get(&record.adjudication_id)
             .ok_or(DatasetError::InvalidInput("missing_annotation_record"))?;
-        adjudications.insert(
-            annotation.adjudication_id.clone(),
-            Adjudication {
-                adjudication_id: annotation.adjudication_id.clone(),
-                adjudicator: annotation.adjudicator.clone(),
-                adjudicated_on: annotation.adjudicated_on.clone(),
-                definition_version: annotation.definition_version.clone(),
-                rationale: annotation.rationale.clone(),
-                supporting_spans: annotation.supporting_spans.clone(),
-                group_id: annotation.group_id.clone(),
-            },
-        );
+        let same_order = annotation.left_id == row.left_id && annotation.right_id == row.right_id;
+        let swapped_order =
+            annotation.left_id == row.right_id && annotation.right_id == row.left_id;
+        if !same_order && !swapped_order {
+            return Err(DatasetError::InvalidInput("annotation_pair_mismatch"));
+        }
+        let mut supporting_spans = annotation.supporting_spans.clone();
+        if swapped_order {
+            for span in &mut supporting_spans {
+                span.side = match span.side {
+                    Side::Left => Side::Right,
+                    Side::Right => Side::Left,
+                };
+            }
+        }
+        let adjudication = Adjudication {
+            adjudication_id: annotation.adjudication_id.clone(),
+            definition_version: annotation.definition_version.clone(),
+            rationale: annotation.rationale.clone(),
+            supporting_spans,
+            group_id: annotation.group_id.clone(),
+        };
+        match adjudications.get(annotation.adjudication_id.as_str()) {
+            Some(existing) if *existing == adjudication => {}
+            Some(_) => {
+                return Err(DatasetError::InvalidInput(
+                    "reused_adjudication_side_mismatch",
+                ));
+            }
+            None => {
+                adjudications.insert(annotation.adjudication_id.clone(), adjudication);
+            }
+        }
     }
     for row in &decoded.exchange.examples {
         if !metadata.contains_key(&row.example_id) || !strata.contains_key(&row.example_id) {

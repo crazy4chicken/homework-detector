@@ -1,130 +1,100 @@
 //! Typed development-fixture record for the M1 model handoff (REQ-065).
 //!
-//! A fixture is either a real-content fixture (with a declared scope
-//! and no locked-test rows) or an explicitly synthetic development-only fixture
-//! with recorded generation provenance. It carries the six-field exchange and
-//! companion metadata only; adjudications and resolver access are not part of
-//! this record.
+//! A fixture carries the six-field exchange, fixture-format companion
+//! metadata, and fixture adjudications only. Adjudicator/date provenance,
+//! historical description/status notes, computed statistics, check booleans,
+//! and README files are not part of this record.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::validation::{is_iso_date, is_lower_sha256_hex, require_present, validate_scope};
-use crate::{DatasetError, DatasetScope, DatasetSplitExchange, ExampleMetadata, Split};
+use crate::validation::{
+    is_lower_sha256_hex, require_present, validate_adjudication, validate_token,
+};
+use crate::{Adjudication, DatasetError, DatasetSplitExchange, HardNegativeClass, Split};
 
-/// Recorded origin of a synthetic fixture. Raw content is never stored here.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GenerationProvenance {
-    pub generator_name: String,
-    pub generator_source: String,
-    pub generator_source_sha256: String,
-    pub command: String,
-    pub deterministic: bool,
-    pub seed: Option<String>,
-    pub generated_on: String,
-    pub method: String,
-}
-
-impl GenerationProvenance {
-    pub fn validate(&self) -> Result<(), DatasetError> {
-        require_present(&self.generator_name, "missing_generator_name")?;
-        require_present(&self.generator_source, "missing_generator_source")?;
-        if !is_lower_sha256_hex(&self.generator_source_sha256) {
-            return Err(DatasetError::InvalidInput(
-                "invalid_generator_source_sha256",
-            ));
-        }
-        require_present(&self.command, "missing_generator_command")?;
-        require_present(&self.generated_on, "missing_generated_on")?;
-        if !is_iso_date(&self.generated_on) {
-            return Err(DatasetError::InvalidInput("invalid_generated_on"));
-        }
-        require_present(&self.method, "missing_generation_method")?;
-        if let Some(seed) = &self.seed {
-            require_present(seed, "empty_generation_seed")?;
-        }
-        Ok(())
-    }
-}
-
-/// Minimal manifest identity expected from a standalone development fixture.
+/// Manifest identity of a standalone development fixture (schema version "2").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FixtureManifest {
-    pub package_id: String,
-    pub package_version: String,
     pub schema_version: String,
-    pub package_kind: crate::PackageKind,
+    pub fixture_version: String,
     pub ontology_version: String,
+    pub artifact_sha256: BTreeMap<String, String>,
+}
+
+/// Per-example fixture companion metadata retained beside the exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureMetadata {
+    pub hard_negative_class: Option<HardNegativeClass>,
+    pub synthetic: bool,
+    pub adjudication_id: String,
 }
 
 /// Versioned M1 development fixture handed to the model subproject.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevelopmentFixture {
-    pub fixture_id: String,
-    pub fixture_version: String,
-    pub ontology_version: String,
-    pub scope: Option<DatasetScope>,
-    /// Manifest identity carried by the standalone M1 sample.
     pub manifest: FixtureManifest,
-    /// Explicit expected fixture properties exercised by consumers.
-    pub expected_properties: BTreeMap<String, String>,
-    pub synthetic: bool,
-    pub generation_provenance: Option<GenerationProvenance>,
-    /// Opaque content reference (for example file ID or relative path) to the
-    /// expected SHA-256 of its immutable bytes.
-    pub content_hashes: BTreeMap<String, String>,
     pub exchange: DatasetSplitExchange,
-    pub metadata: BTreeMap<String, ExampleMetadata>,
+    pub metadata: BTreeMap<String, FixtureMetadata>,
+    pub adjudications: BTreeMap<String, Adjudication>,
 }
 
 impl DevelopmentFixture {
     pub fn validate(&self) -> Result<(), DatasetError> {
-        crate::validation::validate_token(&self.fixture_id, "missing_fixture_id")?;
-        crate::validation::validate_token(&self.fixture_version, "missing_fixture_version")?;
-        crate::validation::validate_token(&self.ontology_version, "missing_ontology_version")?;
-        if self.manifest.package_id != self.fixture_id
-            || self.manifest.package_version != self.fixture_version
-            || self.manifest.ontology_version != self.ontology_version
-            || self.manifest.schema_version != "1"
-            || self.manifest.package_kind != crate::PackageKind::Full
-        {
+        validate_token(
+            &self.manifest.fixture_version,
+            "missing_fixture_version",
+        )?;
+        validate_token(
+            &self.manifest.ontology_version,
+            "missing_ontology_version",
+        )?;
+        if self.manifest.schema_version != "2" {
             return Err(DatasetError::InvalidInput("fixture_manifest_mismatch"));
         }
-        if self.expected_properties.is_empty() {
-            return Err(DatasetError::InvalidInput("missing_expected_properties"));
+        if self.manifest.artifact_sha256.is_empty() {
+            return Err(DatasetError::InvalidInput("missing_artifact_sha256"));
         }
-        for (property, value) in &self.expected_properties {
-            require_present(property, "empty_expected_property_key")?;
-            require_present(value, "empty_expected_property_value")?;
-        }
-
-        if self.synthetic {
-            if self.scope.is_some() {
-                return Err(DatasetError::InvalidInput("synthetic_fixture_has_scope"));
-            }
-            let provenance = self
-                .generation_provenance
-                .as_ref()
-                .ok_or(DatasetError::InvalidInput("missing_generation_provenance"))?;
-            provenance.validate()?;
-        } else {
-            let scope = self
-                .scope
-                .as_ref()
-                .ok_or(DatasetError::InvalidInput("real_fixture_missing_scope"))?;
-            validate_scope(scope)?;
-            if let Some(provenance) = &self.generation_provenance {
-                provenance.validate()?;
+        for path in [
+            "adjudications.json",
+            "companion_metadata.json",
+            "content_manifest.json",
+            "exchange.json",
+        ] {
+            if !self.manifest.artifact_sha256.contains_key(path) {
+                return Err(DatasetError::InvalidInput(
+                    "missing_artifact_sha256_entry",
+                ));
             }
         }
-
-        if self.content_hashes.is_empty() {
-            return Err(DatasetError::InvalidInput("missing_content_hashes"));
-        }
-        for (reference, hash) in &self.content_hashes {
-            require_present(reference, "missing_content_hash_reference")?;
+        for (path, hash) in &self.manifest.artifact_sha256 {
+            if !matches!(
+                path.as_str(),
+                "adjudications.json"
+                    | "companion_metadata.json"
+                    | "content_manifest.json"
+                    | "exchange.json"
+                    | "strata.json"
+            ) {
+                return Err(DatasetError::InvalidInput(
+                    "unexpected_artifact_sha256_entry",
+                ));
+            }
             if !is_lower_sha256_hex(hash) {
-                return Err(DatasetError::InvalidInput("invalid_content_sha256"));
+                return Err(DatasetError::InvalidInput("invalid_artifact_sha256"));
             }
+        }
+
+        for (key, adjudication) in &self.adjudications {
+            require_present(key, "missing_adjudication_id")?;
+            if adjudication.adjudication_id != *key {
+                return Err(DatasetError::InvalidInput("adjudication_key_mismatch"));
+            }
+            if adjudication.definition_version != self.manifest.ontology_version {
+                return Err(DatasetError::InvalidInput(
+                    "adjudication_definition_version_mismatch",
+                ));
+            }
+            validate_adjudication(adjudication)?;
         }
 
         if self.exchange.examples.is_empty() {
@@ -147,25 +117,18 @@ impl DevelopmentFixture {
                     "fixture_contains_locked_test_rows",
                 ));
             }
-            if self.synthetic && row.split != Split::Train {
-                return Err(DatasetError::InvalidInput(
-                    "synthetic_fixture_outside_train",
-                ));
-            }
 
             let metadata = self
                 .metadata
                 .get(&row.example_id)
                 .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
-            if self.synthetic && !metadata.synthetic {
-                return Err(DatasetError::InvalidInput(
-                    "synthetic_fixture_row_not_marked_synthetic",
-                ));
-            }
             if metadata.synthetic && row.split != Split::Train {
                 return Err(DatasetError::InvalidInput("synthetic_row_outside_train"));
             }
             require_present(&metadata.adjudication_id, "missing_adjudication_id")?;
+            if !self.adjudications.contains_key(&metadata.adjudication_id) {
+                return Err(DatasetError::InvalidInput("missing_adjudication_record"));
+            }
         }
 
         if self.metadata.len() != row_ids.len()

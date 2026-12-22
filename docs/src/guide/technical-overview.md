@@ -73,7 +73,7 @@ flowchart TD
 
 - 服务端：Rust Axum 框架，utoipa 注解生成 OpenAPI 3.1
 - 前端：Vite + React + TypeScript
-- 编码器：正式部署使用离线的共享预训练神经编码器；`Qwen3-Embedding-0.6B` 为首选基线候选，选型、LoRA 与匹配冻结基座对照、校准流程见[数据与训练：从一次人工标注到模型分数](/guide/data-and-training)
+- 编码器：正式部署使用离线的共享预训练神经编码器；`Qwen3-Embedding-0.6B` 为首选基线候选，仅经受控对比替换；训练、选型与校准流程见[从作业标注到模型训练](/guide/data-and-training)
 - 数据存储：内容快照使用内容地址哈希，确保不可变性
 
 ### 3.2 版本管理
@@ -97,8 +97,8 @@ flowchart TD
 ## 4. 训练路线
 
 - **编码器**：正式部署使用离线共享预训练神经编码器处理文本、代码和混合内容；基座权重、tokenizer、预处理、池化与部署适配器均以标识和内容哈希固定。`Qwen3-Embedding-0.6B` 是首选基线候选，仅经受控对比替换。
-- **训练与选型**：LoRA 微调是必经对照臂，与相同基座权重、`train` 数据与排除项、评估协议和 scorer 配方绑定的冻结基座对照比较。选型只使用锁定 `train` 划分上按 `component_id` 互不交叉的内部验证：按验证 AP 取最优；AP 相同则取预注册匹配协议下冻结记录中的中位端到端推理延迟（`ms/pair`）更低者；仍相同按稳定候选 ID 决定。calibration 和 test 不参与拟合、调参或选型。
-- **校准与评估**：选定模型后，scorer 仅在 `train` 上拟合，Platt 校准仅在 calibration `fit` 上拟合，质量检查与目标精确率阈值仅在互不交叉的 calibration `check` 上完成；独立 test 评估在冻结后由评估方执行。完整的数据交接、字段说明、命令与核对步骤见[数据与训练：从一次人工标注到模型分数](/guide/data-and-training)。
+- **训练与选型**：LoRA 微调是训练期必经对照臂，与相同基座权重、`train` 数据与排除项、评估协议和 scorer 配方绑定的冻结基座对照比较；部署 LoRA 不是必须的。模型选型只使用锁定的 `train` 划分，calibration 和 test 不参与拟合、调参或选型。
+- **校准与评估**：选定模型后，scorer 在 `train` 上拟合，校准在 calibration 上拟合与检查，独立 test 评估在冻结后由评估方执行；原始分数、校准概率与风险带保持区分。切分、选型、校准、冻结与独立测试的规则以模型规范为准；公开数据准备、标注、切分与训练步骤见[从作业标注到模型训练](/guide/data-and-training)。
 
 ## 5. 约束与边界
 
@@ -110,6 +110,6 @@ flowchart TD
 ## 6. 参考文档
 
 - [架构规范 (architecture.spec.md)](https://github.com/crazy4chicken/homework-detector/blob/main/architecture.spec.md) - 根规范，包含所有技术约束
-- [数据与训练：从一次人工标注到模型分数](/guide/data-and-training) - 标注交接、训练、校准与核对命令
+- [从作业标注到模型训练](/guide/data-and-training) - 公开数据准备、标注、切分、训练、校准与独立评估流程
 - [公开 API 参考](/api/) - 自动生成的 API 文档
 - [核心概念](/guide/overview#core-concepts) - 用户视角的概念说明

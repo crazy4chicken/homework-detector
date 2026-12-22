@@ -133,6 +133,25 @@ class DebugEntryTests(unittest.TestCase):
         fixture = json.loads(default_fixture_path().read_text(encoding="utf-8"))
         self.assertTrue(fixture["synthetic"])
         self.assertEqual(fixture["fixture_id"], "synthetic-development-v1")
+        self.assertNotIn("description", fixture)
+        self.assertNotIn("split_proof", fixture)
+        self.assertEqual(
+            set(fixture),
+            {
+                "schema",
+                "fixture_id",
+                "synthetic",
+                "tolerance",
+                "submissions",
+                "examples",
+                "companion_metadata",
+                "strata",
+                "assignments",
+                "calibration_parts",
+                "evidence",
+                "expected",
+            },
+        )
         self.assertTrue(all(entry["synthetic"] for entry in fixture["companion_metadata"].values()))
         self.assertEqual(set(fixture["expected"]["typed_error_codes"].values()) >= {"invalid_media_type", "missing_feature"}, True)
 

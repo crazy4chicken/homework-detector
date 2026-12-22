@@ -24,6 +24,27 @@ from homework_model import (
 from homework_model.debug import default_artifact_dir
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "datasets" / "fixtures"
+_EXCHANGE_FIELDS = {"example_id", "left_id", "right_id", "label", "split", "source_group_id"}
+_MANIFEST_FIELDS = ["schema_version", "fixture_version", "ontology_version", "artifact_sha256"]
+_COMPANION_FIELDS = {"hard_negative_class", "synthetic", "adjudication_id"}
+_ADJUDICATION_FIELDS = {
+    "adjudication_id",
+    "definition_version",
+    "rationale",
+    "supporting_spans",
+    "group_id",
+}
+_SPAN_FIELDS = {"side", "file_id", "content_sha256", "start_byte", "end_byte"}
+_CONTENT_FIELDS = {
+    "file_id",
+    "submission_id",
+    "path",
+    "media_type",
+    "language",
+    "content_sha256",
+    "byte_length",
+    "synthetic",
+}
 
 
 def _load_fixture(name: str) -> dict:
@@ -61,6 +82,8 @@ def _load_fixture(name: str) -> dict:
     return {
         "root": root,
         "manifest": manifest,
+        "exchange": exchange,
+        "raw_meta": raw_meta,
         "examples": examples,
         "companion": companion,
         "content_manifest": content_manifest,
@@ -86,12 +109,55 @@ class DatasetsSyntheticDevelopmentFixtureTests(unittest.TestCase):
     def _check_fixture(self, name: str, expected_examples: int, expected_files: int) -> None:
         fixture = self.fixtures[name]
         root = fixture["root"]
+        manifest = fixture["manifest"]
         examples = fixture["examples"]
         companion = fixture["companion"]
+        self.assertEqual(list(manifest), _MANIFEST_FIELDS)
+        self.assertEqual(manifest["schema_version"], "2")
+        self.assertEqual(manifest["fixture_version"], "1.0.0")
+        self.assertEqual(manifest["ontology_version"], "homework-ontology/1")
+        self.assertFalse((root / "README.md").exists())
+
+        artifact_sha256 = manifest["artifact_sha256"]
+        expected_artifacts = {
+            "exchange.json",
+            "companion_metadata.json",
+            "adjudications.json",
+            "content_manifest.json",
+        }
+        if (root / "strata.json").exists():
+            expected_artifacts.add("strata.json")
+        self.assertEqual(set(artifact_sha256), expected_artifacts)
+        self.assertEqual(list(artifact_sha256), sorted(expected_artifacts))
+        for artifact_name in sorted(expected_artifacts):
+            digest = hashlib.sha256((root / artifact_name).read_bytes()).hexdigest()
+            self.assertEqual(artifact_sha256[artifact_name], digest, artifact_name)
+
+        self.assertEqual(list(fixture["exchange"]), ["examples"])
+        for row in fixture["exchange"]["examples"]:
+            self.assertEqual(set(row), _EXCHANGE_FIELDS)
         self.assertEqual(len(examples), expected_examples)
         self.assertTrue(all(example.split == Split.TRAIN for example in examples))
         self.assertEqual(set(companion), {example.example_id for example in examples})
         self.assertTrue(all(entry.synthetic for entry in companion.values()))
+        for example_id, entry in fixture["raw_meta"].items():
+            self.assertEqual(set(entry), _COMPANION_FIELDS, example_id)
+            self.assertIs(entry["synthetic"], True)
+            self.assertIn(entry["adjudication_id"], fixture["adjudications"])
+        for adjudication_id, record in fixture["adjudications"].items():
+            self.assertEqual(set(record), _ADJUDICATION_FIELDS, adjudication_id)
+            self.assertEqual(record["adjudication_id"], adjudication_id)
+            self.assertEqual(record["definition_version"], manifest["ontology_version"])
+            self.assertIsInstance(record["rationale"], str)
+            self.assertTrue(record["rationale"])
+            self.assertIsInstance(record["supporting_spans"], list)
+            self.assertTrue(
+                record["group_id"] is None
+                or (isinstance(record["group_id"], str) and record["group_id"])
+            )
+            for span_record in record["supporting_spans"]:
+                self.assertEqual(set(span_record), _SPAN_FIELDS)
+
         files = fixture["content_manifest"]["files"]
         self.assertEqual(len(files), expected_files)
 
@@ -99,6 +165,7 @@ class DatasetsSyntheticDevelopmentFixtureTests(unittest.TestCase):
         file_by_id: dict[str, dict] = {}
         submission_files: dict[str, list[dict]] = {}
         for entry in files:
+            self.assertEqual(set(entry), _CONTENT_FIELDS, entry.get("path"))
             raw = _file_bytes(root, entry)
             self.assertEqual(len(raw), entry["byte_length"], entry["path"])
             self.assertEqual(hashlib.sha256(raw).hexdigest(), entry["content_sha256"], entry["path"])

@@ -1,286 +1,257 @@
-# 数据与训练：从一对提交到可复核的模型
+# 从作业标注到模型训练
 
-这份文档说明两件连续的工作：把公开的原始提交整理成可复核的标注，再用这些标注训练、选择、校准和评估模型。训练、评估与演示只使用公开数据集；相似度不能证明抄袭，模型结果只供人工审查。
+两篇报告里出现了一模一样的整段文字，两份 Python 作业也有几行一模一样的代码。训练时，前一对可能是正例，后一对却可能是负例。区别在哪？
 
-## 模型学的是什么
+打开 `datasets/fixtures/m1-synthetic-v2/`，可以找到三对特意构造的作业。把它们放在一起看，就能理解这个项目希望模型学会什么。
 
-模型分成三层：共享编码器把文本、代码和混合内容编码成向量；评分器把成对的内容特征合成为原始分数；校准器在支持的分层和分数范围内把原始分数转成复制阳性概率。
+| 样本 | `content/` 下的两个文件 | 已知情况 | 训练时怎么用 |
+| --- | --- | --- | --- |
+| `syn2-ex-001` | `syn2-file-001.txt` 和 `syn2-file-002.txt` | 生成器把同一段盐沼调查记录插进两篇不同的文章 | 作为复制正例 |
+| `syn2-ex-007` | `syn2-file-013.py` 和 `syn2-file-014.py` | 两边相同的是常见的导入语句 | 作为共同来源负例 |
+| `syn2-ex-017` | `syn2-file-033.txt` 和 `syn2-file-034.txt` | 两边有一句相同的普通表述，出处不明 | 留下证据，不拿它教模型判断正负 |
 
-正式运行使用离线的共享预训练神经编码器，`Qwen3-Embedding-0.6B` 是首选基线，只有经过相同切分、相同数据、相同评估口径和相同评分器训练方式的受控比较才能替换。文本、代码和混合内容共用同一套权重、分词器和预处理；一对提交的两侧使用相同方向编码。
+这三对合成样本可以用来练习标注。正式训练用公开作业数据，目标是把值得人工复核的作业对排到前面。输入一批作业后，系统会比较其中的作业对，给出分数和能回到原文查看的证据。分数本身不能判定谁抄了谁。
 
-训练方式有两种：冻结预训练编码器，或在其权重旁加 LoRA 适配器。LoRA 只更新附加的低秩适配矩阵，基础权重保持冻结；适配器属于编码器版本的一部分，对两侧作用相同。部署 LoRA 不是必须的，但训练时必须训练 LoRA 方案并与匹配的冻结基础方案比较。
+**如果你负责标注**，从第 1 节开始，交付的是原文、逐对判断和可定位的证据。**如果你已经拿到开发子包**，从[第 4 节](#prepare)开始。想了解神经网络究竟学了什么，可以直接看[第 5 节](#encoder)。
 
-评分器只看内容特征，不看提交 ID、作者、时间、文件名、顺序或标签。训练时 `copying_positive` 记为 1，其他已裁决负例记为 0，`uncertain` 不参与；逻辑损失监督评分器调整权重和偏置，让复制阳性得分更高、负例得分更低。校准只回答“这样的分数大致对应多大概率”，不负责选模型，也不产生风险等级。
+## 1. 先把原始作业整理成一次可比较的提交
 
-## 需要准备哪些公开文件，它们放在哪
+一份作业可以有多个文件。比如一份程序作业包含说明文档和三个源文件，它们共用一个 `submission_id`，各有一个 `file_id`。后续判断的是两份提交之间的关系，证据才具体落到某个文件上。
 
-从一个作业范围开始：作业与 cohort、原始提交、待审配对和已有裁决。原始 UTF-8 文件是唯一内容来源，只读保存原始字节，不要用会改写换行或编码的编辑器重新保存。
+先挑出同一道作业题，把题目说明、发给大家的起始代码、参考资料和允许协作的规则放在手边。标注时要靠它们区分哪些重合是题目本来就要求的。按下面的顺序整理：
 
-把每个提交对和判断整理到一个带版本的包目录：原始文件由 `manifest.json` 为每个 `file_id` 声明的 `path` 指向（常见形式是 `content/<submission_id>/<file_id>`）；`exchange.json` 保存每个配对的六字段记录；`annotations.json` 保存裁决、理由和 span；`companion_metadata.json` 保存硬负类、组件、分层和校准分区；`content_manifest.json` 与 `digests.json` 固定内容哈希和摘要；`split_proof.json` 记录切分证明。完整包包含 `train`、`calibration`、`test`；交给训练侧的是只含 `train` 和 `calibration` 的 `development_subset`，`test` 的标签、gold spans、内容和引用都不进入开发包。
+1. 给题目一个 `assignment_id`，列出这批数据包含的班级或教学批次 `cohort_ids`。每份提交都要能对应到其中一个批次。
+2. 给提交和文件分配稳定的编号。知道同一作者交过多份作业时，用同一个 `author_key` 串起来；不知道就省略。这个编号用于分组，不参与评分。
+3. 保存收到的 UTF-8 原文件。记录相对路径和内容类型。不要先格式化代码、统一换行或清除空格：下一步要在这些字节上截取证据。
+4. 建立待标注的配对表。每行一个 `example_id`，写明左、右提交编号和来源组 `source_group_id`。交换左右不会产生一个新样本。除了明显相似的作业，也要挑选容易被误判的模板、公共代码和正常独立作业。
 
-仓库中的 `datasets/fixtures/m1-synthetic-v2/` 是**合成**的历史格式演练夹具：只有 `train` 行，没有正式包要求的 `component_id`、`stratum`、`calibration_part`，裁决由生成器完成，目录结构也不是正式 canonical 包。它只用来练习字段和字节定位，不能当作真实训练包或效果证据。
+下面给出一种本地摆放方式。父目录可以换，后面的命令按这组路径写。原始工作区与打包输出分开，避免把标注草稿一起装进数据包。
 
-::: details 包内文件与字段字典
-
-- `exchange.json` 的每条记录固定为 `example_id`、`left_id`、`right_id`、`label`、`split`、`source_group_id`。
-- `annotations.json` 按 `adjudication_id` 记录：`adjudication_id`、`left_id`、`right_id`、`group_id`、`label`、`hard_negative_class`、`adjudicator`、`adjudicated_on`、`definition_version`、`rationale`、`supporting_spans`。
-- `companion_metadata.json` 为每个 example 提供 `hard_negative_class`、`synthetic`、`adjudication_id`、`component_id`、`stratum` 和 `calibration_part`；`stratum` 含 `modality`、`language`、`length_regime`、`cohort_size_regime`、`group_size_regime`、`assignment_family`；`calibration_part` 仅 `calibration` 行分为 `fit` 或 `check`，`train` 和 `test` 行没有校准分区（为 `null`）。
-- `content_manifest.json` 把 example/side/file 关联到整文件 SHA-256 和字节长度，不嵌入原文；`manifest.json` 声明包版本、`package_kind`、scope、提交和原始文件路径；`split_proof.json` 和 `digests.json` 固定切分与摘要。
-- 六种硬负类字符串是 `StarterFileOrTemplate`、`CommonLibraryOrBoilerplate`、`CitedOrLicensedMaterial`、`PermittedGroupWork`、`PriorYearAuthorizedReuse`、`GeneratedCode`；只有确知来源时才填写，否则保持 `null`。
-- 训练读取 exchange 的标签和划分、companion metadata 的组件/分层/校准分区，以及内容清单和 manifest 指向的原始 UTF-8 内容。`annotations.json` 是包根必需文件并由摘要校验，但训练标签来自 exchange 行。
-:::
-
-## 示例：跟着 `syn2-ex-001` 走一遍
-
-在 `datasets/fixtures/m1-synthetic-v2/` 中，`exchange.json` 把 `syn2-ex-001` 标为 `copying_positive`、`split: "train"`，左右提交是 `syn2-sub-001` 和 `syn2-sub-002`；`companion_metadata.json` 指向 `syn2-adj-001` 并标明合成。`adjudications.json` 记录裁决者是 `synthetic-fixture-generator`、日期 `2026-12-21`、定义版本 `homework-ontology/1`，并说明这是生成器为合成开发样例做的标注，不是对真实学生作品的人工裁决。
-
-两份文件分别是 `content/syn2-sub-001/syn2-file-001.txt`（1162 字节）和 `content/syn2-sub-002/syn2-file-002.txt`（1086 字节）。它们第 7 行都是同一段 280 个 ASCII 字符的 salt marsh 正文，对应原始字节区间 `[662, 942)` 和 `[572, 852)`，切片 SHA-256 都是 `e8ceaacec39477ce5becbbd004d188f25e91cc7835f71997105d0f441b11610d`。两份文件整体不同，但这一段逐字相同：
-
-> The salt marsh behind the ferry depot floods twice each day, and the survey team mapped how water moved through its narrow channels. They placed numbered stakes along the bank, noted the direction of the current at each stake, and compared those notes with the height of the tide.
-
-高相似度只是线索。逐段检查重合是否来自课程起始模板、公共库或样板、引用或许可材料、允许的小组协作、往年授权复用或生成内容。某一段有合法来源，只解释那一段，不能据此把整对判成负例；还要复核其余重合有没有无法解释的实质复制。`syn2-ex-001` 的共享内容是一整段连续正文，不是模板占位，两侧文件在共享段之外也不同，因此示例判为 `copying_positive`。
-
-把判断写进标注时，记录 `label`、`hard_negative_class`（只在确知来源时填写六个准确值之一，否则 `null`）、裁决者、日期、定义版本、`rationale` 和每侧至少一个 `supporting_spans`。span 由 `side`、`file_id`、`content_sha256`、`start_byte`、`end_byte` 组成，指向原始文件中的半开字节区间；`content_sha256` 是整文件哈希，`start_byte` 为零基起点，`end_byte` 为开放终点，要求 `start_byte < end_byte`。span 不是行号，也不是字符数。
-
-真实标注时，先记录 1-based 行号和该行正文的 0-based Unicode scalar 列号（不含行结束符），再用[附录](#appendix-byte-coordinates)的脚本从原始字节换算成区间，并核对文件哈希、切片哈希和重复出现位置。CRLF 的两个字节都计入偏移；重复文本要写清目标出现的行和列；非 ASCII 列按 Unicode scalar 计数。文件被重存、换行或哈希改变后，旧坐标和旧 span 就失效，必须重新读取原始字节生成。span 只用于人工复核和证据定位，标签与 span 不进入训练特征。
-
-::: details syn2-ex-001 的原始 JSON、整文件哈希与 span
-
-```json
-{"example_id":"syn2-ex-001","left_id":"syn2-sub-001","right_id":"syn2-sub-002","label":"copying_positive","split":"train","source_group_id":"syn2-group-001"}
+```text
+datasets/
+  raw/                         原始提交、题目材料和标注工作表
+  packages/
+    full/                      完整包，交给独立评估方
+    development_subset/        开发子包，交给训练方
+model/
+  artifacts-dev/               本次开发训练的输出
 ```
 
-```json
-{"hard_negative_class":null,"synthetic":true,"adjudication_id":"syn2-adj-001"}
+一包最多 500 份提交，单文件最多 1 MiB，原始内容合计最多 32 MiB。超限时回到整理环节调整范围，保留完整文件。
+
+## 2. 标一对作业：圈出哪里相同，再回答为什么
+
+### 2.1 用原文得到准确的证据位置
+
+在 `syn2-ex-001` 的两篇文章里搜索 `The salt marsh behind the ferry depot`。两段话都在第 7 行，但前六行的长度不同。只写“第 7 行相同”，程序没法知道这一行里具体哪一段是证据。
+
+标注时可以复制选中的原文，让程序在原文件里找出它的所有出现位置。下面从仓库根目录运行。第一次使用先用 `uv` 准备模型项目的 Python 环境：
+
+```sh
+(cd model && uv sync --locked)
 ```
 
-`adjudications.json` 中的 `syn2-adj-001` 给出裁决者 `synthetic-fixture-generator`、日期 `2026-12-21`、定义版本 `homework-ontology/1`，理由原文是：
-
-> Synthetic development-only annotation for a copying_positive long English text pair with a shared paragraph late in both files. This record was generated for a pure synthetic development-only fixture and is not a human adjudication of real student work.
-
-整文件哈希与长度：
-
-- 左：`content/syn2-sub-001/syn2-file-001.txt`，1162 字节，`0d2127f64e9c9f990290629b69a115c513f2065674be4acd9468af9f639c98d5`
-- 右：`content/syn2-sub-002/syn2-file-002.txt`，1086 字节，`156b14ed0db56bbf4b6deeec8ba90b3f7883ca3bbd6e9f3fc2d38b78a4c1e648`
-- 共享切片：`[662, 942)` 和 `[572, 852)`，各 280 字节，sha256 `e8ceaacec39477ce5becbbd004d188f25e91cc7835f71997105d0f441b11610d`
-
-```json
-[
-  {
-    "side": "left",
-    "file_id": "syn2-file-001",
-    "content_sha256": "0d2127f64e9c9f990290629b69a115c513f2065674be4acd9468af9f639c98d5",
-    "start_byte": 662,
-    "end_byte": 942
-  },
-  {
-    "side": "right",
-    "file_id": "syn2-file-002",
-    "content_sha256": "156b14ed0db56bbf4b6deeec8ba90b3f7883ca3bbd6e9f3fc2d38b78a4c1e648",
-    "start_byte": 572,
-    "end_byte": 852
-  }
-]
-```
-:::
-
-## 五个标签与冲突裁决
-
-五个规范标签是：`copying_positive`（存在无法由合法来源解释的实质复制，需要人工审查证据）、`shared_source_negative`（重合可由共同来源解释）、`permitted_collaboration_negative`（重合来自政策允许的小组协作）、`unrelated_negative`（没有值得标注的相关证据且没有相反证据）、`uncertain`（确有需要确认的重合，但来源、许可或允许性查不清，或证据矛盾）。不要用“相似度不低”或单一来源解释来猜正例或负例。
-
-`uncertain` 也是一条完整裁决：保留可解析的 span、日期、裁决者和理由，说明还缺什么证据；它不进入训练拟合，也不计入正负指标分母。冲突指同一个无序提交对（交换左右仍是同一对）或同一个 `group_id` 出现不同标签，不要按模型分数挑一个。人工复核后写入新的裁决记录和冲突解决记录，保留所有旧 `adjudication_id`、最终标签、解决人、日期、版本和理由；旧记录不原地修改。导出开发子集时必须保留冲突解决所需的全部历史裁决，不能丢掉旧记录，也不能把 `test` 裁决或行加回子集来掩盖缺失。
-
-::: details 冲突解决记录字段
-
-冲突解决记录包含 `conflict_key`、`prior_adjudication_ids`、`resolved_adjudication_id`、`resolved_label`、`resolving_adjudicator`、`resolved_on`、`definition_version` 和 `rationale`，其中 `prior_adjudication_ids` 至少保留两个旧裁决。
-:::
-
-## 打包、切分与交接
-
-切分以不可拆分的组件为单位：共享来源组、已登记的泄漏关联、完全相同的内容哈希或达到近重复阈值的文本归入同一组件，记录在 `companion_metadata.json` 的 `component_id`。同一组件不会跨 `train`、`calibration`、`test`；`train` 用于模型训练和内部验证，`calibration` 用于校准拟合与检查，`test` 锁定到冻结后的独立评估。
-
-正式包由数据集代码构造，不能只在 `exchange.json` 里删掉 `test` 行。开发子集要移除所有只被 `test` 引用的提交、文件、配套信息、裁决、标签、gold spans 和内容引用；`split_proof.json` 去掉所有 `test` 键和计数，保留 `train`/`calibration` 计数与校准 `fit`/`check` 组件；`manifest.json` 使用新的包版本和 `package_kind: "development_subset"`，所有摘要重新计算。遇到包内残留 `test` 内容、`test` 键或校准分区交叉时，停止并回到数据交接修正来源，不要绕过检查。
-
-## 运行训练：五个步骤
-
-### 1. 先固定 `train` 内部的验证切分
-
-把 `train` 按 `component_id` 分成互不重叠的内部训练集和内部验证集，并立即固定。这样所有方案都在同一批组件上比较，验证集不会提前进入训练，同一组件的内容也不会同时出现在两边。
-
-### 2. 训练冻结基础与 LoRA 两个编码器方案，以及评分器和基线
-
-**先训练两个编码器方案。**
-
-- **冻结基础方案**：固定共享预训练编码器的权重、分词器、预处理和池化，只在内部训练集上用标签训练评分器。
-- **LoRA 方案**：沿用同一基础权重和分词器，只训练额外加上的低秩适配矩阵，基础权重保持冻结，再按相同方式训练评分器。适配器记录版本和哈希，属于编码器版本的一部分；去掉适配器后，预训练编码器仍是完整合规的编码器。
-
-**评分器只看五个内容特征。** 正则化逻辑回归学习这五个特征的权重和偏置；原始分数是偏置加各特征乘权之和，再经 sigmoid 用于训练。`copying_positive` 记为 1，其他已裁决负例记为 0，`uncertain` 不参与；逻辑损失衡量预测与标签的偏差，并据此调整权重和偏置。
-
-| 读者问题 | 含义 |
-| --- | --- |
-| 两边有多少相同的连续文字？ | `bilateral_min_coverage`：两侧至少 5 个非空白字符的精确匹配去重覆盖的较小值 |
-| 字符片段有多相似？ | `max_char5_jaccard`：分块间非空白字符 5-gram 集合 Jaccard 最大值 |
-| 编码向量有多接近？ | `max_cosine`：共享编码器分块余弦的最大值 |
-| 这对比同 cohort 常见配对异常多少？ | `robust_cohort_anomaly`：相对同 cohort 参照配对相似度中位数的稳健异常度 |
-| 异常度信号可用吗？ | `missingness_flag`：异常度不可用时为 1，否则为 0 |
-
-缺失信号不能补零当作低风险：异常度不可用时记为 `0` 且 `missingness_flag=1`；其他必需信号缺失的样例标记为 `not_evaluated`，不评分。
-
-**对照用来回答“提升从哪里来”。** 匹配的冻结基础方案与 LoRA 方案共用基础权重、训练数据、评分器训练方式和评估口径，唯一差别是有没有 LoRA，用来判断内部验证集上的提升是否确实来自 LoRA。完全哈希、词面相似度等简单基线和正则化逻辑回归基线用于确认更复杂的编码器是否真的带来提升。每个方案记录训练数据版本、基础模型与分词器版本、适配器版本与哈希、超参数、随机种子和计算成本；拟合和调参只用内部训练集，选择只看内部验证集。合成样例只能作为内部训练集的补充，不进入内部验证、校准或测试，也不进入正式指标。
-
-### 3. 选出要部署的编码器
-
-在固定内部验证集上比较各方案的平均精确率（AP，按不同分数阈值分步求和，分数相同的阈值不拆开），其他条件保持一致。AP 完全并列时，用事先登记并冻结的匹配推理成本——相同输入、硬件、运行时、批设置和重复次数下每对端到端延迟的中位数（ms/pair）——取更低者；如果并列方案的计时记录缺失或测量条件不匹配，必须先按同一预登记条件重新测量并冻结，才能继续选择，不能用其他指标顶替。仍精确相等才按稳定候选 ID 升序。规则在看到结果前确定，避免事后改变标准。
-
-模型选择完成前，`calibration` 和 `test` 都不参与拟合、调参或选择；选定要部署的编码器后，才开始校准。这样验证结果不会被校准或测试信息污染。
-
-### 4. 在独立校准集上拟合校准并冻结产物
-
-- **评分器**：只用 `train` 完成最终拟合。
-- **校准拟合**：只用 `calibration` 的 `fit` 分区拟合 Platt 映射 `sigmoid(slope * raw_score + intercept)`。
-- **校准检查**：在互不交叉的 `check` 分区评估质量并选定目标精确率阈值（默认 90%）。每个支持分层（含 `global`）在 `fit`/`check` 两侧都至少需要 20 个正例、20 个负例和 5 个按 `component_id` 计数的独立组；Brier 和 log loss 不劣于常数 base-rate predictor 且分箱计数完整，才输出数值概率，否则只输出 `uncalibrated`。
-- **冻结**：把编码器、评分器、校准器、质量报告和阈值一起固定。`calibration` 在这里只用于校准拟合与检查，不参与模型选择；`test` 没有校准分区，只在冻结后用于独立评估。
-
-### 5. 冻结后做独立评估
-
-由不参与拟合、选模和调阈值的一方在保留的 `test` 上评估冻结产物：读取 `test` 的交换记录、配套信息、侧别方向映射、分层、切分证明、gold spans、内容解析和覆盖记录，不重新拟合、不选模、不调阈值。评估结果用于最终报告；如果需要改变模型、校准或阈值，应产生新版本并重新独立评估。
-
-## 怎样读结果
-
-### 校准报告
-
-读 `calibration_report.json` 时问自己四个问题：
-
-1. **阈值能用吗？** 先看阈值状态；报告里的目标精确率始终是 `target_precision`（默认 `0.90`），阈值不可用时只说明原因，不会改变目标。
-2. **每个分层有足够支持吗？** 确认 `fit`/`check` 两侧都达到最小正例、负例和独立组数；不支持的分层只输出 `uncalibrated`。
-3. **概率质量比“常数预测”更好吗？** 只有在留出检查上不劣于常数 base-rate predictor 且分箱计数完整时才输出数值概率；数据不足时的数值是 `null`，不是 0。
-4. **分数在适用范围内吗？** 范围外、不支持或质量不通过时没有概率；完全由共同来源或允许协作解释的对返回 `fully_explained`，不生成概率、区间或风险带。
-
-只有评分器绑定通过、全局质量通过且 `global` 有支持时质量状态才是 `"verified"`，阈值状态还要阈值可用。`uncalibrated` 和 `fully_explained` 都不是低风险；风险带由下游审查系统决定，模型不输出风险带。
-
-::: details 校准报告字段
-
-- `threshold`：`status` 为 `"available"` 时才有 `raw_score_threshold`、`achieved_check_precision`、`check_positive_recall`、`check_pairs_at_or_above` 和 `check_positives_at_or_above`；为 `"unavailable"` 时这些值为 `null` 或 0，`target_precision` 仍是 `0.90`，`reason` 说明原因。
-- `support`、`supported_strata`、`unsupported_strata`：每个支持分层（含 `global`）在 `fit`/`check` 两侧各需至少 20 个正例、20 个负例和 5 个按 `component_id` 计数的独立组。
-- `quality`、`stratum_quality`：`status`、`n_held_out`、`brier`、`log_loss`、`ece`、`interval_coverage`、`reliability_bins` 及常数 base-rate predictor 的 Brier/log loss；`insufficient_data` 时数值为 `null`。
-- `applicability_domain`：支持分层在 `fit` 上的原始分数范围；`excluded`：因 `uncertain`、合成或 `not_evaluated` 被排除的样例数。
-:::
-
-### 独立评估报告
-
-读独立评估报告时按四个问题核对：
-
-1. **模型在没见过的 `test` 上排序靠前吗？** 先看数据集构成、标签、排除项和切分来源，再看排序和审查容量指标，并与覆盖范围一起读。
-2. **这些数字可信、适用于谁吗？** 看不确定性区间和切片；独立组不足时区间不可用，缺少分层标签时切片不可用，都不当作 0 或默认值。
-3. **错误集中在哪里，证据能复核吗？** 看硬负例假阳性、群体过合并和假高风险、候选模式漏报，以及证据偏移和哈希有效性；未评估的配对不是低风险。
-4. **比较和缺口清楚吗？** 看校准结果、缺失的消融族和计算成本；缺失结果标明原因，不当作已运行。
-
-任何 `null`、`unavailable`、`insufficient_data` 或 `unknown` 都表示输入不足或不可用，不是零，也不是低风险。评分和报告只提供人工审查证据；相似度不能证明抄袭，最终判断和后果由授权审查者负责。
-
-::: details 独立评估报告指标与字段
-
-- 排序与容量：`average_precision`、`pr_auc`、每个 assignment 的 top-10 精确率/召回率、`recall_at_k`、`precision_at_capacity` 和冻结阈值下的目标精确率召回；check 上无可用阈值时标为 `unavailable_on_calibration`，回退到 AP、top-10 和序数结果。
-- 不确定性：按 `component_id` 的 95% 聚类 bootstrap（默认 1000 次、种子 42）；少于 5 个独立组时状态为 `ci_unavailable`。
-- 切片：`modality`、`language`、`length`、`cohort_size`、`assignment_family` 和组规模；缺失标签报告不可用。
-- 错误与证据：六个硬负类的假阳性率、大型群体的过合并/假高风险率、`incomplete_coverage` 与配对/复制阳性召回、span 的精确率/召回率/平均 IoU/偏移有效性和哈希有效性；偏移/哈希有效性要求 100%。
-- 校准与消融：校准状态计数、支持范围、适用域、`ablation_matrix_missing` 和确定性计算计数器（与只用于选型的推理成本不同）。
-:::
-
-## 附录：把行和列换算成原始字节坐标 {#appendix-byte-coordinates}
-
-下面脚本只使用 Python 标准库，需要在已准备好的 `model/.venv` 环境中从仓库根目录运行。它不读取历史 `adjudications.json`，也不需要预先知道字节偏移；通过 `Path.read_bytes()` 建立行、Unicode scalar 和原始字节的映射，核对文件长度、SHA-256、严格 UTF-8 和 CRLF 边界，再把标准 span JSON 输出到 stdout，诊断信息输出到 stderr。`CASES` 里当前是 `syn2-ex-001` 的两侧；真实任务只需替换路径、`file_id`、期望哈希、长度和起止行列。
-
-::: details 展开：可运行的原始字节坐标检查（在已准备好的 `model/.venv` 环境中从仓库根目录执行）
+这段代码直接读取仓库里的两份作业，取左侧第 7 行作为选中的文字，打印两侧可以写入 `supporting_spans` 的记录。换成自己的作业时，修改文件路径和 `selected` 即可。
 
 ```sh
 model/.venv/bin/python - <<'PY'
-import hashlib, json, sys
+from hashlib import sha256
+import json
 from pathlib import Path
 
-ROOT = Path.cwd()
-CASES = [
-    ("left", "syn2-file-001",
-     "datasets/fixtures/m1-synthetic-v2/content/syn2-sub-001/syn2-file-001.txt",
-     "0d2127f64e9c9f990290629b69a115c513f2065674be4acd9468af9f639c98d5",
-     1162, (7, 0), (7, 280)),
-    ("right", "syn2-file-002",
-     "datasets/fixtures/m1-synthetic-v2/content/syn2-sub-002/syn2-file-002.txt",
-     "156b14ed0db56bbf4b6deeec8ba90b3f7883ca3bbd6e9f3fc2d38b78a4c1e648",
-     1086, (7, 0), (7, 280)),
+root = Path('datasets/fixtures/m1-synthetic-v2/content')
+files = [
+    ('left', root / 'syn2-sub-001/syn2-file-001.txt'),
+    ('right', root / 'syn2-sub-002/syn2-file-002.txt'),
 ]
-
-def fail(message):
-    raise SystemExit(message)
-
-def index_lines(raw):
-    text = raw.decode("utf-8")
-    byte_at = [0]
-    for char in text:
-        byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
-    lines, start, number = [], 0, 1
-    while start < len(text):
-        end = start
-        while end < len(text) and text[end] not in "\r\n":
-            end += 1
-        nxt = end
-        if end < len(text):
-            nxt = end + (2 if text[end] == "\r" and end + 1 < len(text) and text[end + 1] == "\n" else 1)
-        lines.append((number, start, end, byte_at[start:end + 1]))
-        start, number = nxt, number + 1
-    return lines
-
-def resolve(lines, position):
-    line_no, column = position
-    for number, start, end, offsets in lines:
-        if number == line_no:
-            if not 0 <= column <= end - start:
-                fail(f"column {column} out of range on line {line_no}")
-            return offsets[column]
-    fail(f"line {line_no} not found")
-
-def occurrences(data, piece):
-    result, at = [], data.find(piece)
-    while at >= 0:
-        result.append(at)
-        at = data.find(piece, at + 1)
-    return result
-
-spans, root = [], ROOT.resolve()
-for side, file_id, rel_path, expected_sha, expected_len, start_pos, end_pos in CASES:
-    path = (ROOT / rel_path).resolve(strict=True)
-    path.relative_to(root)
+selected = files[0][1].read_bytes().splitlines()[6]
+if not selected:
+    raise ValueError('Select a non-empty passage')
+for side, path in files:
     raw = path.read_bytes()
-    if len(raw) != expected_len or hashlib.sha256(raw).hexdigest() != expected_sha:
-        fail(f"{side} {file_id}: hash or length mismatch")
-    lines = index_lines(raw)
-    start_byte, end_byte = resolve(lines, start_pos), resolve(lines, end_pos)
-    if not 0 <= start_byte < end_byte <= len(raw):
-        fail(f"{side} {file_id}: invalid byte range")
-    piece = raw[start_byte:end_byte]
-    try:
-        piece.decode("utf-8")
-    except UnicodeDecodeError:
-        fail(f"{side} {file_id}: range splits a UTF-8 scalar")
-    for offset in (start_byte, end_byte):
-        if 0 < offset < len(raw) and raw[offset - 1:offset] == b"\r" and raw[offset:offset + 1] == b"\n":
-            fail(f"{side} {file_id}: range splits CRLF")
-    crlf = raw.count(b"\r\n")
-    lf = raw.count(b"\n") - crlf
-    cr = raw.count(b"\r") - crlf
-    print(
-        f"{side} {file_id}: bytes={len(raw)} crlf={crlf} lf={lf} cr={cr} "
-        f"span=[{start_byte},{end_byte}) slice_sha256={hashlib.sha256(piece).hexdigest()} "
-        f"repeats={occurrences(raw, piece)}",
-        file=sys.stderr,
-    )
-    spans.append({
-        "side": side, "file_id": file_id, "content_sha256": expected_sha,
-        "start_byte": start_byte, "end_byte": end_byte,
-    })
-
-spans.sort(key=lambda item: (item["side"], item["file_id"], item["start_byte"], item["end_byte"]))
-print(json.dumps(spans, ensure_ascii=False, indent=2))
+    digest = sha256(raw).hexdigest()
+    start = raw.find(selected)
+    if start < 0:
+        raise ValueError(f'Passage not found: {path}')
+    while start >= 0:
+        print(json.dumps(dict(side=side, file_id=path.stem,
+                              content_sha256=digest, start_byte=start,
+                              end_byte=start + len(selected))))
+        start = raw.find(selected, start + 1)
 PY
 ```
 
-:::
+这两份文件的编号恰好与不带扩展名的文件名一致。处理自己的文件时，`file_id` 要用清单里登记的编号。核对结果如下：
+
+| 侧别 | 文件编号 | 起点 | 终点（不含） | 证据长度 |
+| --- | --- | ---: | ---: | ---: |
+| 左 | `syn2-file-001` | 662 | 942 | 280 字节 |
+| 右 | `syn2-file-002` | 572 | 852 | 280 字节 |
+
+`content_sha256` 取整个文件的摘要，用来确认阅读证据时打开的仍是标注时那一版。`start_byte` 从 0 开始，`end_byte` 指向证据之后的第一个字节。中文字符常占多个字节，所以不能直接把编辑器里的字符数当成偏移量。
+
+如果程序打印了多个位置，逐个查看上下文，只保留真正支持判断的片段。遇到改名、改写、挪动代码等情况，在两边分别选择能说明对应关系的文字，分别定位；左右证据长度可以不同。一对作业可以有多处证据，所有标签都至少要留一处有效片段。
+
+### 2.2 对照题目材料选标签
+
+先把题面原文、模板和允许复用的材料标出来，再看剩下的相似处。一个公共函数能解释一小段重合，却解释不了两份代码里另外几处相同的特殊错误。标注理由要说明你如何处理这些差异。
+
+| 看完两份作业和参考材料后，能做出什么判断？ | `label` |
+| --- | --- |
+| 有实质复制证据，已核对的公共来源和协作规则无法解释 | `copying_positive` |
+| 相同部分能追溯到共同材料，例如题目模板或标准代码 | `shared_source_negative` |
+| 作业规则明确允许这种合作，重合范围也符合规则 | `permitted_collaboration_negative` |
+| 两份作业各自独立，检查过的相似处不足以建立关联 | `unrelated_negative` |
+| 证据有冲突、资料不足，无法判断相似处从何而来 | `uncertain` |
+
+回到第一对样本，我们知道整段文字是生成器特意插入的。换成真实作业，如果这段话本来就印在题目里，应标为共同来源负例；如果拿不到题目材料，又找不到其他支持判断的证据，就先标为 `uncertain`。同样的 280 字节，在不同背景下可以对应不同标签。
+
+对容易被模型误报的负例，再用 `hard_negative_class` 说明原因：起始文件或模板用 `StarterFileOrTemplate`，公共库或惯用代码用 `CommonLibraryOrBoilerplate`，引用材料用 `CitedOrLicensedMaterial`，允许的小组协作用 `PermittedGroupWork`，允许复用的往年材料用 `PriorYearAuthorizedReuse`，生成代码用 `GeneratedCode`。没有对应类别时填 `null`。这些类别用于后续分别统计误报。
+
+### 2.3 把判断和证据放在一起
+
+以 `syn2-ex-001` 为例，在 `exchange.json` 找到左右提交，再在 `companion_metadata.json` 用样本编号查到 `adjudication_id`，最后打开夹具的 `adjudications.json` 查看 `syn2-adj-001`。这三步把“哪一对”“用哪次判断”“证据在哪里”连在一起。正式包把裁决和冲突记录统一放在 `annotations.json`。
+
+标注者每完成一对，交给打包程序的内容是：
+
+- 本次判断的唯一编号 `adjudication_id`、`left_id`、`right_id`。已确认属于同一组的裁决共用 `group_id`，其余填 `null`。
+- 上一步选出的标签和硬负类，以及采用的标签定义版本 `definition_version`，这里使用 `homework-ontology/1`。
+- `rationale`：用一两句话说明最有辨别力的重合在哪里、查过哪些共同来源、为什么选这个标签。若仍不确定，写明还缺哪份材料。
+- `supporting_spans`：把核对过的片段按侧别、文件编号、起点和终点顺序排好。对于无关负例，保留检查过、能说明差异的片段。
+
+如果同一对或同一组出现相互冲突的标签，先取回原文和各次证据重新判断。保留原记录，另建一条最终裁决，用 `conflict_resolutions` 把冲突键、历次裁决编号、最终编号、最终标签、定义版本和解决理由连起来。样本只引用最终裁决，旧判断不能作为额外训练样本重复计算。
+
+## 3. 把有关联的作业分在一起，再交付数据
+
+### 3.1 哪些关系需要人来补？
+
+如果训练集里有甲和乙的作业，测试集里又拿乙去和丙比较，模型就已经见过测试内容了。即使每行的 `example_id` 都不同，测出来的效果也可能偏高。
+
+打包程序会连接共用提交、作者、来源组、已确认组和相同文件的样本，并从原文计算近重复关系。关系可以传递：甲连着乙、乙连着丙，三者就分在一起。这个不能再拆开的集合称为一个**连通分量**，由 `component_id` 标识。
+
+你只要补充程序从已有字段里看不出来的已知关系。每个样本都有一个 `leakage_units` 数组，通常填 `[]`。确实掌握额外信息时，把同一个关系编号填到关联样本上：
+
+| 已知关系 | `kind` | `id` 怎么取 |
+| --- | --- | --- |
+| 确认作者相同，但提交缺少作者编号 | `Author` | 沿用该作者的 `author_key` |
+| 多份改写来自同一份已确认的传播答案 | `CopyingCluster` | 这份传播答案共用一个编号 |
+| 多份作业用过同一模板，内容变化大到无法直接匹配 | `SharedSourceTemplate` | 这份模板共用一个编号 |
+
+共用模板的作业可以是负例，却仍要一起切分。标签回答“应不应该作为复制正例”，分组回答“把它们拆开会不会让模型提前见过答案”。
+
+### 3.2 完整包交给谁，训练方又拿走什么？
+
+数据负责人先确定要留作独立测试的时间段或开课批次，再用 `datasets/` 的分组切分器处理原文和关联信息。含合成样本的分量只进 `train`，指定留出的分量进 `test`。如果两条约束落在同一分量上，先查明样本之间的关联，不能拆开这个分量来凑比例。
+
+其余分量按固定种子和分组策略分配，目标比例是训练 70%、校准 15%、测试 15%。实际样本数受分量大小影响。校准部分再按分量分成 `fit` 和 `check`，前者拟合概率映射，后者检查映射是否可靠。
+
+数据负责人使用 `datasets/` 的 Rust 接口完成以下操作：
+
+1. 用 `build_full_package_files` 组装完整包，调用 `write_package_files` 写入 `datasets/packages/full/`。完整包的 `package_kind` 为 `full`，清单版本为 `"3"`。
+2. 用 `read_package_files` 读回文件，交给 `decode_full_package_files` 校验。程序从原文重算摘要、关联分量、切分顺序和校准分区，逐项比对结果。检查失败时从对应的提交、裁决或关联记录修正，重新构包。
+3. 用 `build_development_subset_files` 从通过验证的完整包派生 `development_subset`，写入同名目录。它的清单版本为 `"2"`，只含训练和校准分量，以及这些分量需要的原文、证据和裁决历史。
+4. 把完整包留给独立评估方。训练方只拿开发子包，并通过另一个可信渠道收到该子包的 `package_sha256`。接收方先比对交接摘要，再让读取程序逐个验证包内文件。
+
+两个目录的文件布局相同。检查交付物时，可以按下面这张表找数据：
+
+| 文件 | 用它回答的问题 |
+| --- | --- |
+| `manifest.json` 和它引用的原始文件（通常在 `content/`） | 这批作业来自哪道题？每份作业的原文在哪？ |
+| `exchange.json` | 每一对是谁、标签是什么、分到哪里？ |
+| `annotations.json` | 为什么这么标？证据和历次判断在哪？ |
+| `companion_metadata.json` | 每一对属于哪个分量、哪个评估切片、哪个校准分区？ |
+| `content_manifest.json` | 两侧提交的所有文件能否逐一对应到原始字节？ |
+| `split_proof.json` | 用了哪套切分规则和种子？开发子包由哪个完整包派生？ |
+| `digests.json` | 实际收到的文件和交接时是否一致？ |
+
+开发子包保留留出方式 `held_out_unit_kind`，不包含测试样本编号 `held_out_example_ids`，也不带测试原文或标签。只从完整包的表里删掉几行，会把其余文件中的测试信息一起交出去。
+
+## 4. 先用开发子包跑通评分器训练 {#prepare}
+
+下面这一轮使用固定的哈希编码器，训练的是**评分器和校准器**。目的是确认从读取作业到写出参数的整条流程能在同一批数据上跑通。仓库里的两套合成夹具只有训练样本，练习标注时够用，缺少这一步需要的独立校准数据。
+
+从仓库根目录开始，沿用第 1 节的路径。若直接从这里开始，先执行 `(cd model && uv sync --locked)`。
+
+```sh
+cd model
+uv run --locked python -m homework_model smoke --package ../datasets/packages/development_subset
+uv run --locked python -m homework_model train-development-package \
+  --package ../datasets/packages/development_subset \
+  --artifacts artifacts-dev
+uv run --locked python -m homework_model verify-handoff --artifacts artifacts-dev
+```
+
+第一条 Python 命令检查文件能否正确读取和编码。第二条用 `train` 拟合评分器，用 `calibration` 完成校准和检查。第三条核对模型产物的身份和摘要。
+
+打开 `artifacts-dev/`。`encoder.json` 标明算向量时用的编码器，`scorer.json` 保存把特征组合成分数的参数，`calibrator.json` 保存分数到概率的映射，`manifest.json` 把这些产物和运行环境关联起来。再单独读 `calibration_report.json`，检查哪些分层有足够数据支持概率输出。文件齐全并不意味着每个分层都能给出可靠概率。
+
+## 5. 正式训练：比较冻结基座和 LoRA 微调 {#encoder}
+
+正式训练要回答一个具体问题：让编码器在作业对上继续学习，能否比直接使用预训练向量更好地把复制样本排到前面？为此要在同一份数据上训练和比较两套方案。
+
+### 第一步：从训练集内部留出验证集
+
+仅打开 `train`，按 `component_id` 固定内部训练和内部验证两份清单。两份清单不能共用分量。合成数据只作内部训练补充，`uncertain` 不参与正负拟合。此时不要拿 `calibration` 挑模型，否则后面用它检查概率时，得到的结果会偏乐观。
+
+记录子包摘要、内部划分、随机种子、基座和 tokenizer 版本。两套方案使用相同的样本顺序、预处理、评分器训练方法和评估口径。这样最终差异才主要来自编码器的训练方式。
+
+### 第二步：把两份作业变成可以比较的向量
+
+文本和代码共用一个预训练编码器，首选基座是 `Qwen3-Embedding-0.6B`。左右两份作业走完全相同的处理步骤：
+
+1. 对用于计算的副本做 NFKC 规范化、Unicode 大小写折叠和空白合并。原文件继续保留，供证据定位。
+2. 按 256 个 Unicode 标量值切成片段，相邻片段重叠 64 个。这样一段被复制的文字即使横跨切分边界，也有机会在相邻窗口中完整出现。
+3. 用同一套 tokenizer 和编码器处理两边的片段。比较片段向量时，取最相似的局部匹配，同时保留字面重合和全文覆盖信息。开头那段盐沼调查文字正好说明了为什么要看局部：两篇文章的其他段落可以完全不同。
+
+### 第三步：训练两个候选方案
+
+**冻结基座。** 固定预训练权重，对内部训练集编码，提取每对作业的特征，只拟合下一节的评分器。这一轮给出基线：完全不修改编码器，单靠已有表示能做到什么程度？
+
+**LoRA 微调。** 从相同的基座重新开始。选定要适配的权重矩阵，冻结原矩阵 `W`，在旁边加两个可训练的小矩阵 `A` 和 `B`。前向计算使用 `W + s × BA`，其中 `s` 是缩放系数。选择较小的秩，能让参与更新的参数量远少于整个基座。
+
+每批取内部训练集里的作业对和标签，左右两侧共用同一个适配器。用两侧输出计算训练目标，反向传播时只更新适配器参数。模板、公共导入等负例在这里尤其重要：如果训练数据只有整段复制和完全无关两种情况，单看字面重合就足以把它们分开，模型很难学到何时应该降低优先级。
+
+把适配层、秩、缩放、损失函数、优化器、学习率、批大小、训练轮次和种子随实验记录。保存适配器后，用它重新编码作业，重新计算向量相关特征，并按基线的配方另训一个评分器。复用冻结基座的向量会让这次对比失去意义。
+
+### 第四步：为每套编码器拟合评分器
+
+评分器收到的是一对作业的五个数。它看不到作者名、提交编号、文件名或标注者选中的证据位置。
+
+| 特征 | 它区分什么情况？ |
+| --- | --- |
+| `bilateral_min_coverage` | 把匹配的非空白字符 5 元组覆盖的位置去重，取两边覆盖率的较小值。短模板与整篇复制的覆盖程度不同。 |
+| `max_char5_jaccard` | 找出两边字符 5 元组集合最接近的片段，衡量局部字面重合。 |
+| `max_cosine` | 找出向量余弦相似度最高的片段，补充对改写内容的识别。 |
+| `robust_cohort_anomaly` | 与同批作业对的相似度中位数相比，这一对有多突出？用中位绝对偏差 MAD 调整尺度。 |
+| `missingness_flag` | 参照对不足 10、MAD 为零或参照值无效时，异常度记为 0，此项记为 1，避免把缺少参照误当作表现普通。 |
+
+将 `copying_positive` 转成 1，三个已确定的负类转成 0。每个批次都要有可用于训练的正负样本。缺少必需内容特征的作业对标作 `not_evaluated`，单独统计覆盖情况。
+
+评分器使用带正则化的逻辑回归。先算五个特征的加权和再加偏置，得到 `raw_score`。训练时通过 sigmoid 把它变成拟合目标所需的数值，根据预测和标签的差距更新权重。`model/src/homework_model/training.py` 的默认配方是全批量更新 600 次，学习率 1，L2 系数 0.001。这些参数属于评分器，不能拿来当 LoRA 超参数。
+
+### 第五步：用同一份内部验证集选出方案
+
+分别用两套编码器和各自的评分器给验证集打分，按分数从高到低排列。每向下多看一组同分样本，统计找到了多少正例、已看到的样本中有多少是真正例。平均精度 `average_precision`（AP）把这条排序曲线概括成一个数，正例越集中在前面，AP 通常越高。
+
+优先选 AP 较高的方案。若完全相同，用事先约定、在相同硬件和批设置下测得的端到端推理成本比较；成本也相同时按候选编号排序。LoRA 要参加比较，部署版本则由比较结果决定。选型后在 `train` 内完成最终拟合，固定编码器、适配器和评分器参数。
+
+## 6. 用没参加选型的作业校准分数
+
+排序好和概率准是两件事。比如一个模型把所有原始分数都放大十倍，排序完全不变，但直接套 sigmoid 得出的数值会大幅变化。要解释分数，需要另外一批已知标签的作业。
+
+1. **在 `calibration/fit` 上拟合。** 这里的 `fit` 指 `calibration_part` 取值，不是磁盘子目录。对已冻结的评分器收集 `raw_score` 和标签，拟合 Platt 映射 `sigmoid(slope × raw_score + intercept)`。
+2. **在 `calibration/check` 上检查。** 对每个准备输出概率的范围，`fit` 和 `check` 两侧各需至少 20 个正例、20 个负例、5 个独立分量。检查分箱计数，以及 Brier 分数和对数损失是否都不劣于只预测基础正例率的基线。支持量或质量不足时，保留排序分数，标记 `uncalibrated`。
+3. **确定复核阈值。** 按同分组扫描 `check` 中的候选阈值，在满足目标精确率（默认 90%）的阈值中选最低者。这里的 90% 指选出的队列中正例所占比例，不能直接换成“分数大于 0.9”。没有达标阈值就记录不可用，保留排序供人工查看。
+
+把选出的编码器版本、适配器及摘要、评分器、校准器、校准报告、阈值和适用范围一起冻结。到这里，训练方的工作结束。
+
+## 7. 独立测试：最终要看哪几类错误？
+
+独立评估方核对完整包和模型产物的版本与摘要，取出此前留存的 `test`，按冻结配置跑一次完整检测。阅读结果时按这个顺序检查：
+
+1. **哪些作业对根本没被比较？** 对照全部应比较的作业对、候选召回和未评分原因。先弄清漏掉了哪些，再看已经打分的样本。
+2. **优先看的作业对选得准吗？** 查看 AP、每道作业前 10 对的精确率和召回率，以及在固定人工复核容量下能找回多少正例。阈值沿用校准阶段的结果。
+3. **哪类正常作业最容易被误报？** 分开查看模板、公共库、引用、允许协作、往年复用和生成代码。再按语言、文本或代码、长度和班级规模拆开看，避免总体平均值掩盖局部问题。
+4. **复核者能找到证据吗？** 把返回的区间切回原文件，校验摘要和坐标，再与人工标注的片段比较覆盖、精确率和交并比。排序靠前但指错段落，也是一种需要记录的失败。
+
+报告按连通分量而非单行样本估计不确定性。对支持量不足的分层明确标明缺少数据。若测试暴露了新问题，把它作为下一轮数据收集或训练的依据，重新生成版本并独立评估；本轮测试结果保留原样。

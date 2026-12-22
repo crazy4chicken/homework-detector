@@ -398,7 +398,6 @@ def _evaluate_test_split(
         file_content_resolver=resolve,
         mode="exhaustive",
         fully_explained_ids=fully_explained,
-        split_proof=dict(fixture.get("split_proof", {})),
     )
     evaluator = ModelEvaluator(
         scorer=built.scorer,

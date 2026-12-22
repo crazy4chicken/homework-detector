@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::sha256::sha256_hex;
 use crate::{
     Adjudication, CalibrationPart, DatasetError, DatasetScope, IngestedDataset, Label,
-    LabeledExample, Split, SplitProof, SupportingSpan,
+    LabeledExample, Split, SupportingSpan,
 };
 
 pub(crate) fn is_present(value: &str) -> bool {
@@ -24,16 +24,12 @@ pub(crate) fn require_present(value: &str, reason: &'static str) -> Result<(), D
 
 /// A dataset scope is usable only when its fields are complete.
 ///
-/// Missing, blank, or absent scope data is treated as unauthorized:
-/// it cannot establish any scope over data.
-pub(crate) fn validate_scope(authorization: &DatasetScope) -> Result<(), DatasetError> {
-    let complete = is_present(&authorization.scope_id)
-        && is_present(&authorization.assignment_id)
-        && !authorization.cohort_ids.is_empty()
-        && authorization
-            .cohort_ids
-            .iter()
-            .all(|cohort| is_present(cohort));
+/// Missing, blank, or absent scope data cannot establish a grouping scope
+/// over data and is rejected as out of scope.
+pub(crate) fn validate_scope(scope: &DatasetScope) -> Result<(), DatasetError> {
+    let complete = is_present(&scope.assignment_id)
+        && !scope.cohort_ids.is_empty()
+        && scope.cohort_ids.iter().all(|cohort| is_present(cohort));
 
     if complete {
         Ok(())
@@ -78,42 +74,6 @@ pub(crate) fn component_id_for_members(members: &BTreeSet<&str>) -> String {
     format!("component-{}", sha256_hex(&bytes))
 }
 
-/// Validate an ISO calendar date in the exact `YYYY-MM-DD` form.
-pub(crate) fn is_iso_date(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-    if !bytes
-        .iter()
-        .enumerate()
-        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
-    {
-        return false;
-    }
-    let Ok(year) = value[0..4].parse::<u32>() else {
-        return false;
-    };
-    let Ok(month) = value[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = value[8..10].parse::<u32>() else {
-        return false;
-    };
-    if year == 0 || !(1..=12).contains(&month) {
-        return false;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return false,
-    };
-    (1..=days_in_month).contains(&day)
-}
-
 pub(crate) fn validate_span(span: &SupportingSpan) -> Result<(), DatasetError> {
     require_present(&span.file_id, "missing_span_file_id")?;
     if !is_lower_sha256_hex(&span.content_sha256) {
@@ -127,11 +87,6 @@ pub(crate) fn validate_span(span: &SupportingSpan) -> Result<(), DatasetError> {
 
 pub(crate) fn validate_adjudication(adjudication: &Adjudication) -> Result<(), DatasetError> {
     require_present(&adjudication.adjudication_id, "missing_adjudication_id")?;
-    require_present(&adjudication.adjudicator, "missing_adjudicator")?;
-    require_present(&adjudication.adjudicated_on, "missing_adjudicated_on")?;
-    if !is_iso_date(&adjudication.adjudicated_on) {
-        return Err(DatasetError::InvalidInput("invalid_adjudicated_on"));
-    }
     require_present(
         &adjudication.definition_version,
         "missing_definition_version",
@@ -187,25 +142,17 @@ pub(crate) fn validate_group_label<'a>(
     }
 }
 
-/// Reconcile actual component split/calibration assignments with the proof.
+/// Validate stored component split and calibration-part consistency.
 ///
-/// Components may not cross splits or fit/check partitions. The proof's
-/// calibration component IDs, group counts, example counts, and actual
-/// per-split component counts must match the assigned exchange rows.
-pub(crate) fn validate_component_partition_proof<'a, I>(
-    rows: I,
-    proof: &SplitProof,
-) -> Result<(), DatasetError>
+/// Components may not cross splits or fit/check partitions, and only
+/// calibration rows may carry a calibration part. Full component
+/// reconstruction and allocation replay belong to the split/package layers.
+pub(crate) fn validate_component_partition<'a, I>(rows: I) -> Result<(), DatasetError>
 where
     I: IntoIterator<Item = (Split, &'a str, Option<CalibrationPart>)>,
 {
     let mut component_splits: BTreeMap<&'a str, Split> = BTreeMap::new();
     let mut component_parts: BTreeMap<&'a str, CalibrationPart> = BTreeMap::new();
-    let mut fit_components: BTreeSet<&'a str> = BTreeSet::new();
-    let mut check_components: BTreeSet<&'a str> = BTreeSet::new();
-    let mut fit_examples = 0u64;
-    let mut check_examples = 0u64;
-
     for (split, component_id, part) in rows {
         require_present(component_id, "missing_component_id")?;
         match component_splits.get(component_id) {
@@ -226,77 +173,15 @@ where
                     component_parts.insert(component_id, part);
                 }
             }
-            match part {
-                CalibrationPart::Fit => {
-                    fit_components.insert(component_id);
-                    fit_examples += 1;
-                }
-                CalibrationPart::Check => {
-                    check_components.insert(component_id);
-                    check_examples += 1;
-                }
-            }
         } else if part.is_some() {
             return Err(DatasetError::InvalidInput("calibration_part_mismatch"));
         }
     }
-
-    let mut actual_group_counts: BTreeMap<Split, u64> = BTreeMap::new();
-    for split in component_splits.values() {
-        *actual_group_counts.entry(*split).or_insert(0) += 1;
-    }
-    for split in [Split::Train, Split::Calibration, Split::Test] {
-        let expected = proof.actual_group_counts.get(&split).copied().unwrap_or(0);
-        let actual = actual_group_counts.get(&split).copied().unwrap_or(0);
-        if expected != actual {
-            return Err(DatasetError::InvalidInput(
-                "split_proof_group_count_mismatch",
-            ));
-        }
-    }
-
-    if proof.calibration_fit_component_ids.len() != fit_components.len()
-        || !fit_components.iter().all(|actual| {
-            proof
-                .calibration_fit_component_ids
-                .iter()
-                .any(|id| id.as_str() == *actual)
-        })
-    {
-        return Err(DatasetError::InvalidInput(
-            "calibration_fit_component_ids_mismatch",
-        ));
-    }
-    if proof.calibration_check_component_ids.len() != check_components.len()
-        || !check_components.iter().all(|actual| {
-            proof
-                .calibration_check_component_ids
-                .iter()
-                .any(|id| id.as_str() == *actual)
-        })
-    {
-        return Err(DatasetError::InvalidInput(
-            "calibration_check_component_ids_mismatch",
-        ));
-    }
-    if proof.calibration_fit_group_count != fit_components.len() as u64
-        || proof.calibration_check_group_count != check_components.len() as u64
-    {
-        return Err(DatasetError::InvalidInput(
-            "calibration_group_count_mismatch",
-        ));
-    }
-    if proof.calibration_fit_example_count != fit_examples
-        || proof.calibration_check_example_count != check_examples
-    {
-        return Err(DatasetError::InvalidInput(
-            "calibration_example_count_mismatch",
-        ));
-    }
     Ok(())
 }
 
-/// Validate a batch against the authorization scope and the label ontology.
+/// Validate a batch against the declared assignment/cohort grouping scope and
+/// the label ontology.
 ///
 /// Validation covers traceable human adjudication, resolvable raw-span
 /// references, scope enforcement, and rejection of conflicting labels for the
@@ -339,11 +224,6 @@ pub(crate) fn validate_batch(
 
         if !authorized_cohorts.contains(example.left_cohort_id.as_str())
             || !authorized_cohorts.contains(example.right_cohort_id.as_str())
-        {
-            return Err(DatasetError::Unauthorized);
-        }
-        if example.left_cohort_id != example.right_cohort_id
-            && !authorization.cross_cohort_authorized
         {
             return Err(DatasetError::Unauthorized);
         }

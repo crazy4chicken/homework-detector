@@ -54,7 +54,7 @@ Operating rules for this repository. The product detects copying risk in text an
 Any change must keep these invariants true; update the owning spec and tests if a requirement touches them, never weaken them silently.
 
 - **Shared encoder:** text and code submissions pass through one shared encoder path; equivalent normalized inputs must produce equivalent representations and comparison scores regardless of submission type.
-- **Cohort-aware comparison:** comparisons respect cohort boundaries (course, assignment, term, or whatever the owning spec defines). Do not replace cohort-scoped comparison with a naive global comparison or leak evidence across cohorts.
+- **Cohort-aware comparison:** comparisons respect declared cohort boundaries (course, assignment, term, or whatever the owning spec defines); cohorts and assignment are exact grouping keys, not authorization, and offline dataset and research workflows enforce declared assignment and cohort scope, including cross-cohort comparison within that grouping scope. Do not replace cohort-scoped comparison with a naive global comparison or leak evidence across cohorts.
 - **Evidence for human review:** outputs are review evidence, not verdicts. Never present a score as proof of misconduct, never auto-penalize, and always keep the evidence (matched spans, similarity basis, caveats) inspectable by a human reviewer.
 - **Determinism:** identical inputs and configuration produce identical results. No hidden randomness, clock dependence, or order-dependent scoring.
 - **Thresholds and metrics:** do not tune, reinterpret, or silently change similarity thresholds, normalization, or scoring outside an approved spec update.

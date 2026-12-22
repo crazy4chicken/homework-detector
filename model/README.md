@@ -1,6 +1,6 @@
 # homework-model
 
-`homework-model` 是作业查重系统的 Python 模型子项目，提供共享编码器边界、固定对称特征、原始浮点打分、训练与校准、评估器，以及离线命令入口。完整的数据交接、字段说明、训练步骤与逐步核对命令见[数据与训练：从一次人工标注到模型分数](../docs/src/guide/data-and-training.md)。
+`homework-model` 是作业查重系统的 Python 模型子项目，提供共享编码器边界、固定对称特征、原始浮点打分、训练与校准、评估器，以及离线命令入口。完整的数据交接、字段说明、训练步骤与逐步核对命令见[从作业标注到模型训练](../docs/src/guide/data-and-training.md)。
 
 ## 训练路线
 
@@ -46,15 +46,15 @@ uv run --locked python -m unittest discover -s tests
 uv run --locked python -m homework_model compare
 uv run --locked python -m homework_model verify-handoff --artifacts <out-dir>
 uv run --locked python -m homework_model report
-uv run --locked python -m homework_model smoke --package <pilot-package-dir>
+uv run --locked python -m homework_model smoke --package <package-dir>
 uv run --locked python -m homework_model train-development-package --package <development-subset-dir> --artifacts <out-dir>
 ```
 
 - `compare` 读取合成夹具，只在 `train` 划分上评分并比较候选编码器/基线；输出是合成单元结构证据，不是正式模型选型。
 - `verify-handoff --artifacts <out-dir>` 校验冻结目录的清单、`encoder.json`/`scorer.json`/`calibrator.json` 三个产物文件的哈希与 ID、评估器版本、容差记录以及 `uv.lock` 摘要。若清单的 `artifacts` 声明了 `calibration_report`，它还会按清单中的可信摘要与 schema 校验 `calibration_report.json` 的原始文件字节、校准产物与 scorer 绑定（`calibration_report.verified` 检查项与 `calibration_report` 摘要输出）；文件缺失、摘要或 schema 不符、绑定不一致均报类型化错误。通过校验只证明报告绑定可用，不表示校准质量已通过或存在可用的冻结阈值；`quality_status`/`threshold_status` 仍以报告验证结果为准。清单不是 JSON 对象、缺少或畸形 `artifacts` 条目、`file` 路径逃出目录、`artifact_id` 与已加载产物不符、容差非有限/为负/非数值时，分别报 `ArtifactError`（`invalid_manifest`、`invalid_artifact_entry`、`invalid_artifact_path`、`artifact_id_mismatch`、`invalid_tolerance`）；直接调用 `homework_model.debug.load_frozen_bundle` 也返回同类类型化错误。未声明该条目的旧版合成冻结包（含仓库附带产物）保持可校验，仅报告绑定需由 `load_verified_calibration` 等公开加载器按可信摘要取得。
 - `report` 仅在合成单元夹具上生成完整 `EvaluationReport` JSON，用于检查评估器输出字段与可序列化性，不是正式评估报告。
-- `smoke` 对供应的范围受控包执行结构编码 smoke：按 256 Unicode scalar / overlap 64 分块并截至内容末尾、每批 16 chunks，用编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存，不运行 scorer/evaluator、拟合或选型。它会解析 manifest 声明的全部文件，不得对包含 held-out 或 `test` 数据的包运行。
-- `train-development-package` 只接受 `package_kind: "development_subset"` 的只读包，读取 `exchange.json` 的 `train`/`calibration` 行、`companion_metadata.json`（含 `component_id`、stratum 和 `calibration_part`）与 `content_manifest.json` 指向的原始 UTF-8 内容；配对两侧先按不透明 submission ID 升序排列（ID 不进入特征）。它用固定哈希编码器产物提取固定五特征，在 `train` 上训练线性 scorer，并让生成的开发 scorer 显式声明 `feature_schema_version: "v1"` 与 `missingness_rule: "unavailable_anomaly_zero_flag_one_v1"`。训练时 `uncertain`、显式 `not_evaluated` 及缺少必需信号的 `train` 行不计入拟合；calibration 中标记为 `synthetic` 或 `not_evaluated` 的行不评分也不进入校准拟合与分母，`uncertain` 同样排除。Platt 校准仅在 calibration `fit` 上拟合，在互不交叉的 `check` 上评估质量与目标精确率阈值。它拒绝任何 test 行或 split proof/test key，不读取 test 标签、gold spans 或内容；写出 `encoder.json`、`scorer.json`、`calibrator.json`、`calibration_report.json` 与 `manifest.json` 到 `--artifacts`，清单记录 `train_exclusions` 与 `calibration_exclusions`，stdout 返回 `ok`、`package_id`、`artifacts_dir`、`scorer_artifact_id`、`calibrator_artifact_id`、`calibration_quality_status`、`supported_strata` 与 `unsupported_strata`。该命令使用的仍是合成哈希编码器，只用于本地结构验证；不训练 LoRA 或预训练编码器，开发产物不构成真实数据、正式部署或效果证据。
+- `smoke` 对供应的只读 `development_subset` 包（`package_kind: "development_subset"`，manifest `schema_version: "2"`）执行结构编码 smoke：预检在读取任何内容前拒绝完整包、`test` 行、`test` 内容引用与 held-out 触发 ID（存在 `held_out_example_ids` 键即拒绝）；按 256 Unicode scalar / overlap 64 分块并截至内容末尾、每批 16 chunks，用编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存，不运行 scorer/evaluator、拟合或选型。它会通过只读解析器校验包契约与 manifest 声明的全部文件（路径、UTF-8、哈希、长度与 assignment/cohort 分组键）。
+- `train-development-package` 只接受 `package_kind: "development_subset"`（manifest `schema_version: "2"`）的只读包；预检在任何开发内容读取前拒绝完整包、`test` 行、`test` 内容引用与 held-out 触发 ID。它要求 `split_proof.json` 保留 `held_out_unit_kind` 且完全省略 `held_out_example_ids`，只做可见范围校验（可见组件不交叉、synthetic 仅限 `train`、calibration `fit`/`check` 顺序与分区、可见补充 `leakage_units`，不引用任何 test 行/ID/内容）。它读取 `exchange.json` 的 `train`/`calibration` 行、`companion_metadata.json`（含 `hard_negative_class`、`synthetic`、`adjudication_id`、`component_id`、必需的补充 `leakage_units`、`stratum` 和 `calibration_part`）与 `content_manifest.json` 指向的原始 UTF-8 内容；配对两侧先按不透明 submission ID 升序排列（ID 不进入特征）。它用固定哈希编码器产物提取固定五特征，在 `train` 上训练线性 scorer，并让生成的开发 scorer 显式声明 `feature_schema_version: "v1"` 与 `missingness_rule: "unavailable_anomaly_zero_flag_one_v1"`。训练时 `uncertain`、显式 `not_evaluated` 及缺少必需信号的 `train` 行不计入拟合；calibration 中标记为 `synthetic` 或 `not_evaluated` 的行不评分也不进入校准拟合与分母，`uncertain` 同样排除。Platt 校准仅在 calibration `fit` 上拟合，在互不交叉的 `check` 上评估质量与目标精确率阈值。它拒绝旧版、未知或多余字段及版本（含 `null`），也不读取 test 标签、gold spans 或内容；写出 `encoder.json`、`scorer.json`、`calibrator.json`、`calibration_report.json` 与 `manifest.json` 到 `--artifacts`，清单记录 `train_exclusions` 与 `calibration_exclusions`，stdout 返回 `ok`、`package_id`、`artifacts_dir`、`scorer_artifact_id`、`calibrator_artifact_id`、`calibration_quality_status`、`supported_strata` 与 `unsupported_strata`。该命令使用的仍是合成哈希编码器，只用于本地结构验证；不训练 LoRA 或预训练编码器，开发产物不构成真实数据、正式部署或效果证据。
 - `freeze` 仅在确认合成单元夹具变化需要新版本时使用，重新生成合成夹具期望与 `model/artifacts/`，不读取或写入正式开发包：
 
 ```bash
@@ -71,7 +71,7 @@ uv run --locked python -m homework_model freeze
   - `calibration.py`：`fit`/`check` 分区的 Platt 校准、分层支持规则与 `Calibrator`
   - `evaluation.py`：`ModelEvaluator`、`EvaluationReport`、指标/切片/聚类 bootstrap/证据/排除与消融注册表
   - `selection.py`：`train` 划分上的确定性候选编码器/基线结构对比
-  - `pilot_package.py`、`development_package.py`：只读包解析与 `development_subset` 训练/校准入口
+  - `pilot_package.py`、`development_package.py`：只读包解析器（完整包 `schema_version: "3"` 与 `development_subset` `schema_version: "2"`）与 `development_subset` 训练/校准入口
   - `smoke.py`、`handoff.py`：结构编码 smoke 与冻结产物清单校验
   - `debug.py`、`__main__.py`：离线命令入口与合成产物重建；`load_frozen_bundle` 对清单、路径、产物 ID 与哈希错误统一报类型化 `ArtifactError`
 - `artifacts/`：合成单元夹具的冻结产物，按规范化 JSON 字节的 SHA-256 固定；随仓库附带的 `scorer.json` 是不声明特征契约的 parity-only 夹具

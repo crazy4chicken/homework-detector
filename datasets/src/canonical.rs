@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use crate::sha256::sha256_hex;
 use crate::{
     Adjudication, CalibrationPart, ContentManifest, DatasetScope, DatasetSplitExchange,
-    EvaluationBundle, ExampleMetadata, ExampleStratum, ForcedConstraints, HardNegativeClass,
-    HeldOutUnitKind, LeakageUnitKind, Side, Split, SplitProof,
+    EvaluationBundle, ExampleMetadata, ExampleStratum, HardNegativeClass, HeldOutUnitKind,
+    LeakageUnit, LeakageUnitKind, PackageKind, Side, SplitProof,
 };
 
 /// SHA-256 digests recorded in `SplitProof`.
@@ -88,6 +88,25 @@ fn held_out_kind_name(kind: HeldOutUnitKind) -> &'static str {
     }
 }
 
+fn push_leakage_units(output: &mut String, units: &[LeakageUnit]) {
+    let mut sorted: Vec<&LeakageUnit> = units.iter().collect();
+    sorted.sort_by(|left, right| {
+        (left.kind, left.id.as_str()).cmp(&(right.kind, right.id.as_str()))
+    });
+    output.push('[');
+    for (index, unit) in sorted.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str("{\"kind\":");
+        push_json_string(output, leakage_unit_kind_name(unit.kind));
+        output.push_str(",\"id\":");
+        push_json_string(output, &unit.id);
+        output.push('}');
+    }
+    output.push(']');
+}
+
 fn exchange_json(exchange: &DatasetSplitExchange) -> String {
     let mut rows: Vec<_> = exchange.examples.iter().collect();
     rows.sort_by(|left, right| left.example_id.cmp(&right.example_id));
@@ -133,6 +152,8 @@ fn metadata_json(metadata: &BTreeMap<String, ExampleMetadata>) -> String {
         push_json_string(&mut output, &entry.adjudication_id);
         output.push_str(",\"component_id\":");
         push_json_string(&mut output, &entry.component_id);
+        output.push_str(",\"leakage_units\":");
+        push_leakage_units(&mut output, &entry.leakage_units);
         output.push('}');
     }
     output.push('}');
@@ -148,10 +169,6 @@ fn adjudications_json(adjudications: &BTreeMap<String, Adjudication>) -> String 
         push_json_string(&mut output, key);
         output.push_str(":{\"adjudication_id\":");
         push_json_string(&mut output, &adjudication.adjudication_id);
-        output.push_str(",\"adjudicator\":");
-        push_json_string(&mut output, &adjudication.adjudicator);
-        output.push_str(",\"adjudicated_on\":");
-        push_json_string(&mut output, &adjudication.adjudicated_on);
         output.push_str(",\"definition_version\":");
         push_json_string(&mut output, &adjudication.definition_version);
         output.push_str(",\"rationale\":");
@@ -211,9 +228,7 @@ fn content_manifest_json(manifest: &ContentManifest) -> String {
 }
 
 fn scope_json(scope: &DatasetScope) -> String {
-    let mut output = String::from("{\"scope_id\":");
-    push_json_string(&mut output, &scope.scope_id);
-    output.push_str(",\"assignment_id\":");
+    let mut output = String::from("{\"assignment_id\":");
     push_json_string(&mut output, &scope.assignment_id);
     output.push_str(",\"cohort_ids\":[");
     let mut cohorts: Vec<&String> = scope.cohort_ids.iter().collect();
@@ -225,9 +240,7 @@ fn scope_json(scope: &DatasetScope) -> String {
         }
         push_json_string(&mut output, cohort);
     }
-    output.push_str("],\"cross_cohort_authorized\":");
-    push_bool(&mut output, scope.cross_cohort_authorized);
-    output.push('}');
+    output.push_str("]}");
     output
 }
 
@@ -366,51 +379,6 @@ pub(crate) fn linked_projection_sha256(
     hash_canonical_json(&preimage)
 }
 
-fn split_u64_map_json(output: &mut String, counts: &BTreeMap<crate::Split, u64>) {
-    output.push('{');
-    for (index, (split, count)) in counts.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        push_json_string(output, split.as_str());
-        output.push(':');
-        output.push_str(&count.to_string());
-    }
-    output.push('}');
-}
-
-fn split_i64_map_json(output: &mut String, counts: &BTreeMap<crate::Split, i64>) {
-    output.push('{');
-    for (index, (split, count)) in counts.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        push_json_string(output, split.as_str());
-        output.push(':');
-        output.push_str(&count.to_string());
-    }
-    output.push('}');
-}
-
-fn string_array_json(values: &[String]) -> String {
-    let mut output = String::from("[");
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        push_json_string(&mut output, value);
-    }
-    output.push(']');
-    output
-}
-
-fn forced_constraints_json(forced: &ForcedConstraints) -> String {
-    format!(
-        "{{\"synthetic_components_to_train\":{},\"held_out_components_to_test\":{}}}",
-        forced.synthetic_components_to_train, forced.held_out_components_to_test
-    )
-}
-
 pub(crate) fn split_proof_json(proof: &SplitProof) -> String {
     let mut output = String::from("{\"policy_version\":");
     push_json_string(&mut output, &proof.policy_version);
@@ -420,97 +388,31 @@ pub(crate) fn split_proof_json(proof: &SplitProof) -> String {
     push_json_string(&mut output, &proof.ontology_version);
     output.push_str(",\"near_duplicate_version\":");
     push_json_string(&mut output, &proof.near_duplicate_version);
-
-    output.push_str(",\"counts_by_split\":{");
-    for (index, (split, count)) in proof.counts_by_split.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        push_json_string(&mut output, split.as_str());
-        output.push(':');
-        output.push_str(&count.to_string());
-    }
-    output.push_str("},\"unit_assignments\":{");
-    for (index, (split, units)) in proof.unit_assignments.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        push_json_string(&mut output, split.as_str());
-        output.push_str(":[");
-        for (unit_index, unit) in units.iter().enumerate() {
-            if unit_index > 0 {
-                output.push(',');
-            }
-            output.push_str("{\"kind\":");
-            push_json_string(&mut output, leakage_unit_kind_name(unit.kind));
-            output.push_str(",\"id\":");
-            push_json_string(&mut output, &unit.id);
-            output.push('}');
-        }
-        output.push(']');
-    }
-
-    output.push_str("},\"target_group_counts\":");
-    split_u64_map_json(&mut output, &proof.target_group_counts);
-    output.push_str(",\"actual_group_counts\":");
-    split_u64_map_json(&mut output, &proof.actual_group_counts);
-    output.push_str(",\"target_example_counts\":");
-    split_u64_map_json(&mut output, &proof.target_example_counts);
-    output.push_str(",\"group_count_deviations\":");
-    split_i64_map_json(&mut output, &proof.group_count_deviations);
-    output.push_str(",\"forced_constraints\":");
-    output.push_str(&forced_constraints_json(&proof.forced_constraints));
-    output.push_str(",\"hard_negative_class_counts\":{");
-    for (class_index, class) in HardNegativeClass::ALL.iter().enumerate() {
-        if class_index > 0 {
-            output.push(',');
-        }
-        push_json_string(&mut output, hard_negative_name(*class));
-        output.push_str(":{");
-        let mut first_split = true;
-        for split in [Split::Train, Split::Calibration, Split::Test] {
-            let Some(count) = proof
-                .hard_negative_class_counts
-                .get(class)
-                .and_then(|counts| counts.get(&split))
-            else {
-                continue;
-            };
-            if !first_split {
-                output.push(',');
-            }
-            first_split = false;
-            push_json_string(&mut output, split.as_str());
-            output.push(':');
-            output.push_str(&count.to_string());
-        }
-        output.push('}');
-    }
-    output.push('}');
-    output.push_str(",\"calibration_fit_component_ids\":");
-    output.push_str(&string_array_json(&proof.calibration_fit_component_ids));
-    output.push_str(",\"calibration_check_component_ids\":");
-    output.push_str(&string_array_json(&proof.calibration_check_component_ids));
-    output.push_str(&format!(
-        ",\"calibration_fit_group_count\":{},\"calibration_check_group_count\":{},\"calibration_fit_example_count\":{},\"calibration_check_example_count\":{}",
-        proof.calibration_fit_group_count,
-        proof.calibration_check_group_count,
-        proof.calibration_fit_example_count,
-        proof.calibration_check_example_count
-    ));
-    output.push_str(",\"blocked_or_unsupported_strata\":");
-    output.push_str(&string_array_json(&proof.blocked_or_unsupported_strata));
-    output.push_str(",\"zero_crossing_verified\":");
-    push_bool(&mut output, proof.zero_crossing_verified);
-    output.push_str(",\"near_duplicate_edges_crossing_splits\":");
-    output.push_str(&proof.near_duplicate_edges_crossing_splits.to_string());
-    output.push_str(",\"synthetic_train_only_verified\":");
-    push_bool(&mut output, proof.synthetic_train_only_verified);
     output.push_str(",\"held_out_unit_kind\":");
     match proof.held_out_unit_kind {
         Some(kind) => push_json_string(&mut output, held_out_kind_name(kind)),
         None => output.push_str("null"),
     }
+    if proof.package_kind == PackageKind::Full {
+        output.push_str(",\"held_out_example_ids\":");
+        match &proof.held_out_example_ids {
+            Some(ids) => {
+                output.push('[');
+                for (index, id) in ids.iter().enumerate() {
+                    if index > 0 {
+                        output.push(',');
+                    }
+                    push_json_string(&mut output, id);
+                }
+                output.push(']');
+            }
+            None => output.push_str("null"),
+        }
+    }
+    output.push_str(",\"immutable_version\":");
+    push_json_string(&mut output, &proof.immutable_version);
+    output.push_str(",\"package_kind\":");
+    push_json_string(&mut output, proof.package_kind.as_str());
     output.push_str(",\"exchange_sha256\":");
     push_json_string(&mut output, &proof.exchange_sha256);
     output.push_str(",\"metadata_sha256\":");
@@ -519,23 +421,10 @@ pub(crate) fn split_proof_json(proof: &SplitProof) -> String {
     push_json_string(&mut output, &proof.adjudication_sha256);
     output.push_str(",\"content_manifest_sha256\":");
     push_json_string(&mut output, &proof.content_manifest_sha256);
-    output.push_str(",\"immutable_version\":");
-    push_json_string(&mut output, &proof.immutable_version);
-    output.push_str(",\"package_kind\":");
-    push_json_string(&mut output, proof.package_kind.as_str());
-    for (name, value) in [
-        ("source_package_sha256", &proof.source_package_sha256),
-        (
-            "source_split_proof_sha256",
-            &proof.source_split_proof_sha256,
-        ),
-    ] {
-        output.push_str(&format!(",\"{name}\":"));
-        match value {
-            Some(digest) => push_json_string(&mut output, digest),
-            None => output.push_str("null"),
-        }
-    }
+    output.push_str(",\"source_package_sha256\":");
+    push_optional_string(&mut output, proof.source_package_sha256.as_deref());
+    output.push_str(",\"source_split_proof_sha256\":");
+    push_optional_string(&mut output, proof.source_split_proof_sha256.as_deref());
     output.push('}');
     output
 }

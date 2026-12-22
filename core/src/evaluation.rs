@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use homework_datasets::{
     AuthorizedContentResolver, CalibrationPart, ContentManifestEntry, ContentRequest, DatasetError,
     DatasetScope, EvaluationBundle, ExampleMetadata, ExampleStratum, Label as DatasetLabel,
-    Side as ExchangeSide, Split, SplitExample, SplitProof,
+    PackageKind, Side as ExchangeSide, Split, SplitExample, SplitProof,
 };
 pub use homework_datasets::{PACKAGE_PROJECTION_VERSION, PackageProjection, PackageProofBinding};
 use sha2::{Digest, Sha256 as Hasher};
@@ -268,9 +268,10 @@ pub(crate) type VerifiedContentKey = (String, ExchangeSide, String, String);
 /// `run_pipeline` and before any content resolution; the projection also calls
 /// it before reading evidence or outcomes. It never resolves content.
 ///
-/// This adapter is limited to verified `train` and `calibration` split inputs.
-/// It rejects a `test` split and any `test` exchange row
-/// (`evaluation_test_split_rejected`), invalid bundle sealing, proof, or linked
+/// This adapter is limited to verified `development_subset` packages with
+/// `train` and `calibration` split inputs. It rejects a `full` package
+/// (`evaluation_full_package_rejected`), a `test` split and any `test` exchange
+/// row (`evaluation_test_split_rejected`), invalid bundle sealing, proof, or linked
 /// projection provenance (`evaluation_bundle_invalid`), scope mismatches
 /// (`evaluation_scope_mismatch`), an empty selected split
 /// (`evaluation_split_empty`), prepared population submissions that are
@@ -306,6 +307,18 @@ fn preflight_evaluation(
     input_snapshot_sha256: &str,
 ) -> Result<(), DetectionError> {
     verify_bundle_provenance(bundle)?;
+    if bundle.split_proof.package_kind != PackageKind::DevelopmentSubset {
+        return Err(evaluation_error(
+            "evaluation_full_package_rejected",
+            "development evaluation adapter accepts only development_subset packages and rejects full packages",
+        ));
+    }
+    if bundle.split_proof.held_out_example_ids.is_some() {
+        return Err(evaluation_error(
+            "evaluation_bundle_invalid",
+            "development_subset evaluation bundle must not carry held-out trigger example identifiers",
+        ));
+    }
     if split == Split::Test
         || bundle
             .exchange
@@ -390,13 +403,6 @@ fn verify_bundle_run_scope(
         return Err(evaluation_error(
             "evaluation_scope_mismatch",
             "bundle cohort set does not match the prepared run scope",
-        ));
-    }
-    let run_cross_cohort_authorized = run.scope().cross_cohort_authorization_id.is_some();
-    if bundle.scope.cross_cohort_authorized != run_cross_cohort_authorized {
-        return Err(evaluation_error(
-            "evaluation_scope_mismatch",
-            "bundle cross-cohort authorization does not match the prepared run scope",
         ));
     }
     Ok(())
@@ -1562,7 +1568,23 @@ impl<'a> EvaluationInput<'a> {
                     "authorized content resolution failed for an evidence file",
                 )
             })?;
-            if resolved.scope_id.as_str() != bundle.scope.scope_id.as_str()
+            let manifest_entry = manifest_by_example_side
+                .get(&(example_id, exchange_side))
+                .and_then(|entries| entries.get(file_id))
+                .copied()
+                .ok_or_else(|| {
+                    evaluation_error(
+                        "evaluation_content_manifest_mismatch",
+                        "evidence file is missing from the selected content manifest",
+                    )
+                })?;
+            let cohort_covered = bundle
+                .scope
+                .cohort_ids
+                .iter()
+                .any(|cohort| cohort.as_str() == manifest_entry.cohort_id.as_str());
+            if resolved.assignment_id.as_str() != bundle.scope.assignment_id.as_str()
+                || !cohort_covered
                 || resolved.example_id.as_str() != example_id
                 || resolved.side != exchange_side
                 || resolved.file_id.as_str() != file_id
