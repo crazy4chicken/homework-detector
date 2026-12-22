@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::resolver::is_safe_package_path;
 use crate::sha256::sha256_hex;
 use crate::validation::validate_span;
-use crate::validation::{is_sha256_hex, require_present, validate_authorization};
+use crate::validation::{is_sha256_hex, require_present, validate_scope};
 use crate::{
-    CalibrationPart, DatasetError, DatasetSplitExchange, ExampleStratum, HardNegativeClass,
-    IngestionAuthorization, Label, Side, SupportingSpan,
+    CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange, ExampleStratum,
+    HardNegativeClass, Label, Side, SupportingSpan,
 };
 
 /// Root-owned hard per-run limits (REQ-062).
@@ -151,7 +151,7 @@ pub struct PackageManifest {
     pub package_version: String,
     pub schema_version: String,
     pub ontology_version: String,
-    pub authorization: IngestionAuthorization,
+    pub scope: DatasetScope,
     pub submissions: Vec<PackageSubmission>,
 }
 
@@ -166,7 +166,7 @@ impl PackageManifest {
             return Err(DatasetError::InvalidInput("invalid_package_schema_version"));
         }
         require_present(&self.ontology_version, "missing_ontology_version")?;
-        validate_authorization(&self.authorization)?;
+        validate_scope(&self.scope)?;
 
         if self.submissions.is_empty() {
             return Err(DatasetError::InvalidInput("empty_submissions"));
@@ -174,12 +174,8 @@ impl PackageManifest {
         if self.submissions.len() > MAX_SUBMISSIONS {
             return Err(DatasetError::InvalidInput("submission_limit_exceeded"));
         }
-        let authorized_cohorts: BTreeSet<&str> = self
-            .authorization
-            .cohort_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let authorized_cohorts: BTreeSet<&str> =
+            self.scope.cohort_ids.iter().map(String::as_str).collect();
         let mut submission_ids: BTreeSet<&str> = BTreeSet::new();
         let mut file_ids: BTreeSet<&str> = BTreeSet::new();
         let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -200,7 +196,7 @@ impl PackageManifest {
                 return Err(DatasetError::InvalidInput("duplicate_submission_id"));
             }
             if !authorized_cohorts.contains(submission.cohort_id.as_str())
-                || submission.assignment_id != self.authorization.assignment_id
+                || submission.assignment_id != self.scope.assignment_id
             {
                 return Err(DatasetError::Unauthorized);
             }
@@ -431,8 +427,8 @@ impl PackageSubmission {
 impl PackageManifest {
     /// Deterministic compact JSON accepted by the shared M1 pilot resolver.
     pub fn to_json_string(&self) -> String {
-        let authorization = &self.authorization;
-        let cohort_ids = authorization
+        let scope = &self.scope;
+        let cohort_ids = scope
             .cohort_ids
             .iter()
             .map(|cohort| json_quote(cohort))
@@ -445,22 +441,19 @@ impl PackageManifest {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"authorization\":{{\"authorization_id\":{},\"policy_version\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{},\"authorized_by\":{},\"authorized_on\":{}}},\"submissions\":[{}]}}",
+            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"scope\":{{\"scope_id\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{}}},\"submissions\":[{}]}}",
             json_quote(&self.schema_version),
             json_quote(&self.package_id),
             json_quote(&self.package_version),
             json_quote(&self.ontology_version),
-            json_quote(&authorization.authorization_id),
-            json_quote(&authorization.policy_version),
-            json_quote(&authorization.assignment_id),
+            json_quote(&scope.scope_id),
+            json_quote(&scope.assignment_id),
             cohort_ids,
-            if authorization.cross_cohort_authorized {
+            if scope.cross_cohort_authorized {
                 "true"
             } else {
                 "false"
             },
-            json_quote(&authorization.authorized_by),
-            json_quote(&authorization.authorized_on),
             submissions
         )
     }

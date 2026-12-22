@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 
 use crate::sha256::sha256_hex;
 use crate::{
-    Adjudication, CalibrationPart, ContentManifest, DatasetSplitExchange, EvaluationBundle,
-    ExampleMetadata, ExampleStratum, ForcedConstraints, HardNegativeClass, HeldOutUnitKind,
-    IngestionAuthorization, LeakageUnitKind, Side, SplitProof,
+    Adjudication, CalibrationPart, ContentManifest, DatasetScope, DatasetSplitExchange,
+    EvaluationBundle, ExampleMetadata, ExampleStratum, ForcedConstraints, HardNegativeClass,
+    HeldOutUnitKind, LeakageUnitKind, Side, SplitProof,
 };
 
 /// SHA-256 digests recorded in `SplitProof`.
@@ -208,26 +208,20 @@ fn content_manifest_json(manifest: &ContentManifest) -> String {
     output
 }
 
-fn authorization_json(authorization: &IngestionAuthorization) -> String {
-    let mut output = String::from("{\"authorization_id\":");
-    push_json_string(&mut output, &authorization.authorization_id);
-    output.push_str(",\"policy_version\":");
-    push_json_string(&mut output, &authorization.policy_version);
+fn scope_json(scope: &DatasetScope) -> String {
+    let mut output = String::from("{\"scope_id\":");
+    push_json_string(&mut output, &scope.scope_id);
     output.push_str(",\"assignment_id\":");
-    push_json_string(&mut output, &authorization.assignment_id);
+    push_json_string(&mut output, &scope.assignment_id);
     output.push_str(",\"cohort_ids\":[");
-    for (index, cohort) in authorization.cohort_ids.iter().enumerate() {
+    for (index, cohort) in scope.cohort_ids.iter().enumerate() {
         if index > 0 {
             output.push(',');
         }
         push_json_string(&mut output, cohort);
     }
     output.push_str("],\"cross_cohort_authorized\":");
-    push_bool(&mut output, authorization.cross_cohort_authorized);
-    output.push_str(",\"authorized_by\":");
-    push_json_string(&mut output, &authorization.authorized_by);
-    output.push_str(",\"authorized_on\":");
-    push_json_string(&mut output, &authorization.authorized_on);
+    push_bool(&mut output, scope.cross_cohort_authorized);
     output.push('}');
     output
 }
@@ -412,8 +406,8 @@ fn bundle_json(bundle: &EvaluationBundle) -> String {
     push_json_string(&mut output, &bundle.bundle_id);
     output.push_str(",\"bundle_version\":");
     push_json_string(&mut output, &bundle.bundle_version);
-    output.push_str(",\"authorization\":");
-    output.push_str(&authorization_json(&bundle.authorization));
+    output.push_str(",\"scope\":");
+    output.push_str(&scope_json(&bundle.scope));
     output.push_str(",\"ontology_version\":");
     push_json_string(&mut output, &bundle.ontology_version);
     output.push_str(",\"policy_version\":");

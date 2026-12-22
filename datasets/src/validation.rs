@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Adjudication, DatasetError, IngestedDataset, IngestionAuthorization, Label, LabeledExample,
+    Adjudication, DatasetError, DatasetScope, IngestedDataset, Label, LabeledExample,
     SupportingSpan,
 };
 
@@ -22,18 +22,13 @@ pub(crate) fn require_present(value: &str, reason: &'static str) -> Result<(), D
     }
 }
 
-/// An authorization is usable only when its scope record is complete.
+/// A dataset scope is usable only when its fields are complete.
 ///
-/// Missing, blank, or absent authorization data is treated as unauthorized:
+/// Missing, blank, or absent scope data is treated as unauthorized:
 /// it cannot establish any scope over data.
-pub(crate) fn validate_authorization(
-    authorization: &IngestionAuthorization,
-) -> Result<(), DatasetError> {
-    let complete = is_present(&authorization.authorization_id)
-        && is_present(&authorization.policy_version)
+pub(crate) fn validate_scope(authorization: &DatasetScope) -> Result<(), DatasetError> {
+    let complete = is_present(&authorization.scope_id)
         && is_present(&authorization.assignment_id)
-        && is_present(&authorization.authorized_by)
-        && is_present(&authorization.authorized_on)
         && !authorization.cohort_ids.is_empty()
         && authorization
             .cohort_ids
@@ -87,11 +82,11 @@ pub(crate) fn validate_adjudication(adjudication: &Adjudication) -> Result<(), D
 /// references, scope enforcement, and rejection of conflicting labels for the
 /// same unordered pair or adjudication group before acceptance.
 pub(crate) fn validate_batch(
-    authorization: &IngestionAuthorization,
+    authorization: &DatasetScope,
     ontology_version: &str,
     examples: &[LabeledExample],
 ) -> Result<(), DatasetError> {
-    validate_authorization(authorization)?;
+    validate_scope(authorization)?;
     require_present(ontology_version, "missing_ontology_version")?;
     if examples.is_empty() {
         return Err(DatasetError::InvalidInput("empty_examples"));
@@ -181,9 +176,5 @@ pub(crate) fn validate_batch(
 /// records can be constructed directly, so splitting cannot assume ingestion
 /// already accepted them.
 pub(crate) fn validate_ingested(dataset: &IngestedDataset) -> Result<(), DatasetError> {
-    validate_batch(
-        &dataset.authorization,
-        &dataset.ontology_version,
-        &dataset.examples,
-    )
+    validate_batch(&dataset.scope, &dataset.ontology_version, &dataset.examples)
 }

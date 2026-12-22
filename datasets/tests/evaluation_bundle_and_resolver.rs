@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use homework_datasets::{
     AccessDecision, Adjudication, AuthorizedContentResolver, ByteRange, CalibrationPart,
     ContentAccessLogEntry, ContentManifest, ContentManifestEntry, ContentRequest, DatasetError,
-    DatasetSplitExchange, DevelopmentFixture, EvaluationBundle, EvaluationReport,
+    DatasetScope, DatasetSplitExchange, DevelopmentFixture, EvaluationBundle, EvaluationReport,
     EvaluationReportStatus, EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus,
     ExampleMetadata, ExampleStratum, ForcedConstraints, GenerationProvenance, HardNegativeClass,
-    HeldOutUnitKind, InMemoryAuthorizedContentResolver, IngestionAuthorization, Label, LeakageUnit,
-    LeakageUnitKind, ReportValue, ResolvedContent, Side, Split, SplitExample, SplitProof,
-    StoredContentFile, StoredExampleContent, SupportingSpan, is_safe_package_path,
+    HeldOutUnitKind, InMemoryAuthorizedContentResolver, Label, LeakageUnit, LeakageUnitKind,
+    ReportValue, ResolvedContent, Side, Split, SplitExample, SplitProof, StoredContentFile,
+    StoredExampleContent, SupportingSpan, is_safe_package_path,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -17,15 +17,12 @@ fn hex_hash(seed: u8) -> String {
     format!("{seed:064x}")
 }
 
-fn authorization() -> IngestionAuthorization {
-    IngestionAuthorization {
-        authorization_id: "bundle-auth-1".to_owned(),
-        policy_version: "authorization-policy/1".to_owned(),
+fn authorization() -> DatasetScope {
+    DatasetScope {
+        scope_id: "bundle-auth-1".to_owned(),
         assignment_id: "bundle-assignment".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned(), "cohort-b".to_owned()],
         cross_cohort_authorized: false,
-        authorized_by: "fixture-authorizer".to_owned(),
-        authorized_on: "2026-12-21".to_owned(),
     }
 }
 
@@ -166,7 +163,7 @@ fn valid_bundle() -> EvaluationBundle {
     let mut bundle = EvaluationBundle {
         bundle_id: "bundle-fixture-1".to_owned(),
         bundle_version: "1.0.0".to_owned(),
-        authorization: authorization(),
+        scope: authorization(),
         ontology_version: ONTOLOGY.to_owned(),
         policy_version: "grouped-split/1".to_owned(),
         seed: "bundle-seed-v1".to_owned(),
@@ -372,11 +369,11 @@ fn bundle_authorization_must_cover_cohorts_and_allow_cross_cohort_use() {
     }
     assert_invalid(&cross_cohort, DatasetError::Unauthorized);
 
-    cross_cohort.authorization.cross_cohort_authorized = true;
+    cross_cohort.scope.cross_cohort_authorized = true;
     assert_eq!(cross_cohort.validate(), Ok(()));
 
     let mut out_of_scope_cross = valid_bundle();
-    out_of_scope_cross.authorization.cross_cohort_authorized = true;
+    out_of_scope_cross.scope.cross_cohort_authorized = true;
     for entry in &mut out_of_scope_cross.content_manifest.entries {
         if entry.example_id == "bundle-ex-1" && entry.side == Side::Right {
             entry.cohort_id = "cohort-z".to_owned();
@@ -574,7 +571,7 @@ fn resolver_returns_verified_full_content_or_excerpt_without_logging_raw_content
         .resolve(&auth, &full_request(Side::Left, "left-file", SHA_ALPHA))
         .expect("full content should resolve");
     assert_eq!(full.bytes, b"alpha beta gamma delta");
-    assert_eq!(full.authorization_id, "bundle-auth-1");
+    assert_eq!(full.scope_id, "bundle-auth-1");
     assert_eq!(full.example_id, "res-example-1");
     assert_eq!(full.side, Side::Left);
     assert_eq!(full.file_id, "left-file");
@@ -840,7 +837,7 @@ fn resolved_content_debug_redaction_and_access_log_field_shape() {
     assert_eq!(value.bytes.len(), 22);
     let log_entry: &ContentAccessLogEntry = &resolver.access_log()[0];
     assert_eq!(log_entry.example_id, "res-example-1");
-    assert_eq!(log_entry.authorization_id, "bundle-auth-1");
+    assert_eq!(log_entry.scope_id, "bundle-auth-1");
     assert_eq!(log_entry.expected_content_sha256, SHA_ALPHA);
     assert_eq!(log_entry.requested_range, None);
 }
@@ -1012,7 +1009,7 @@ fn valid_synthetic_fixture() -> DevelopmentFixture {
         fixture_id: "fixture-synthetic-unit-test".to_owned(),
         fixture_version: "1.0.0".to_owned(),
         ontology_version: ONTOLOGY.to_owned(),
-        authorization: None,
+        scope: None,
         synthetic: true,
         generation_provenance: Some(valid_provenance()),
         content_hashes: BTreeMap::from([
@@ -1027,7 +1024,7 @@ fn valid_synthetic_fixture() -> DevelopmentFixture {
 fn valid_real_fixture() -> DevelopmentFixture {
     let mut fixture = valid_synthetic_fixture();
     fixture.synthetic = false;
-    fixture.authorization = Some(authorization());
+    fixture.scope = Some(authorization());
     fixture.generation_provenance = None;
     for metadata in fixture.metadata.values_mut() {
         metadata.synthetic = false;
@@ -1052,23 +1049,19 @@ fn development_fixture_requires_authorization_or_generation_provenance() {
     );
 
     let mut synthetic_with_authorization = valid_synthetic_fixture();
-    synthetic_with_authorization.authorization = Some(authorization());
+    synthetic_with_authorization.scope = Some(authorization());
     assert_eq!(
         synthetic_with_authorization.validate(),
-        Err(DatasetError::InvalidInput(
-            "synthetic_fixture_has_authorization"
-        ))
+        Err(DatasetError::InvalidInput("synthetic_fixture_has_scope"))
     );
 
     let real = valid_real_fixture();
     assert_eq!(real.validate(), Ok(()));
     let mut real_without_authorization = valid_real_fixture();
-    real_without_authorization.authorization = None;
+    real_without_authorization.scope = None;
     assert_eq!(
         real_without_authorization.validate(),
-        Err(DatasetError::InvalidInput(
-            "real_fixture_missing_authorization"
-        ))
+        Err(DatasetError::InvalidInput("real_fixture_missing_scope"))
     );
 
     let mut bad_provenance = valid_synthetic_fixture();

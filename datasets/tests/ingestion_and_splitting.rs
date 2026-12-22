@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use homework_datasets::{
-    Adjudication, AuthorizedDatasetIngestor, AuthorizedIngestor, CalibrationPart, DatasetError,
-    DatasetSplitResult, DeterministicGroupedSplitter, ExampleMetadata, HardNegativeClass,
-    HeldOutUnitKind, IngestedDataset, IngestionAuthorization, IngestionBatch, Label,
-    LabeledExample, LeakageSafeSplitter, LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy,
-    SupportingSpan,
+    Adjudication, CalibrationPart, DatasetError, DatasetIngestor, DatasetScope, DatasetSplitResult,
+    DefaultDatasetIngestor, DeterministicGroupedSplitter, ExampleMetadata, HardNegativeClass,
+    HeldOutUnitKind, IngestedDataset, IngestionBatch, Label, LabeledExample, LeakageSafeSplitter,
+    LeakageUnit, LeakageUnitKind, Side, Split, SplitPolicy, SupportingSpan,
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
@@ -15,15 +14,12 @@ fn sha256_hex() -> String {
     "0123456789abcdef".repeat(4)
 }
 
-fn authorization() -> IngestionAuthorization {
-    IngestionAuthorization {
-        authorization_id: "fixture-authorization-1".to_owned(),
-        policy_version: "fixture-authorization-policy/1".to_owned(),
+fn authorization() -> DatasetScope {
+    DatasetScope {
+        scope_id: "fixture-authorization-1".to_owned(),
         assignment_id: "fixture-assignment".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned(), "cohort-b".to_owned()],
         cross_cohort_authorized: false,
-        authorized_by: "fixture-authorizer".to_owned(),
-        authorized_on: "2026-12-21".to_owned(),
     }
 }
 
@@ -69,7 +65,7 @@ fn policy(seed: &str) -> SplitPolicy {
 }
 
 fn ingest_result(examples: Vec<LabeledExample>) -> Result<IngestedDataset, DatasetError> {
-    AuthorizedDatasetIngestor.ingest(
+    DefaultDatasetIngestor.ingest(
         &authorization(),
         IngestionBatch {
             ontology_version: ONTOLOGY.to_owned(),
@@ -182,7 +178,7 @@ fn accepts_complete_traceable_labels_and_preserves_them_exactly() {
         });
     let submitted = examples.clone();
 
-    let accepted = AuthorizedDatasetIngestor
+    let accepted = DefaultDatasetIngestor
         .ingest(
             &authorization(),
             IngestionBatch {
@@ -193,7 +189,7 @@ fn accepts_complete_traceable_labels_and_preserves_them_exactly() {
         .expect("complete adjudicated labels should be accepted");
 
     assert_eq!(accepted.examples, submitted);
-    assert_eq!(accepted.authorization, authorization());
+    assert_eq!(accepted.scope, authorization());
     assert_eq!(accepted.ontology_version, ONTOLOGY);
     assert_eq!(accepted.examples[1].label, Label::SharedSourceNegative);
     assert_eq!(
@@ -324,7 +320,7 @@ fn rejects_unauthorized_and_out_of_scope_cohorts() {
     let mut cross_authorization = authorization();
     cross_authorization.cross_cohort_authorized = true;
     assert!(
-        AuthorizedDatasetIngestor
+        DefaultDatasetIngestor
             .ingest(
                 &cross_authorization,
                 IngestionBatch {
@@ -341,19 +337,15 @@ fn rejects_unauthorized_and_out_of_scope_cohorts() {
     assert!(ingest_result(vec![same_other_cohort]).is_ok());
 
     for mutate in [
-        (|value: &mut IngestionAuthorization| value.authorization_id.clear())
-            as fn(&mut IngestionAuthorization),
-        |value: &mut IngestionAuthorization| value.policy_version.clear(),
-        |value: &mut IngestionAuthorization| value.assignment_id.clear(),
-        |value: &mut IngestionAuthorization| value.authorized_by.clear(),
-        |value: &mut IngestionAuthorization| value.authorized_on.clear(),
-        |value: &mut IngestionAuthorization| value.cohort_ids.clear(),
-        |value: &mut IngestionAuthorization| value.cohort_ids.push(" ".to_owned()),
+        (|value: &mut DatasetScope| value.scope_id.clear()) as fn(&mut DatasetScope),
+        |value: &mut DatasetScope| value.assignment_id.clear(),
+        |value: &mut DatasetScope| value.cohort_ids.clear(),
+        |value: &mut DatasetScope| value.cohort_ids.push(" ".to_owned()),
     ] {
         let mut incomplete = authorization();
         mutate(&mut incomplete);
         assert_eq!(
-            AuthorizedDatasetIngestor.ingest(
+            DefaultDatasetIngestor.ingest(
                 &incomplete,
                 IngestionBatch {
                     ontology_version: ONTOLOGY.to_owned(),
@@ -443,7 +435,7 @@ fn rejects_structurally_invalid_examples() {
     );
 
     assert_eq!(
-        AuthorizedDatasetIngestor.ingest(
+        DefaultDatasetIngestor.ingest(
             &authorization(),
             IngestionBatch {
                 ontology_version: " ".to_owned(),
@@ -793,7 +785,7 @@ fn splitter_revalidates_directly_constructed_datasets_and_policy() {
         example("direct-5", "left-d5", "right-d5", Label::UnrelatedNegative),
     ];
     let dataset = IngestedDataset {
-        authorization: authorization(),
+        scope: authorization(),
         ontology_version: ONTOLOGY.to_owned(),
         examples: base_examples,
     };

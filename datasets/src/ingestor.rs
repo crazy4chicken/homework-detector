@@ -1,11 +1,9 @@
-//! Reference std-only implementation of the authorized ingestion port.
+//! Reference std-only implementation of the dataset ingestion port.
 
 use crate::validation::validate_batch;
-use crate::{
-    AuthorizedIngestor, DatasetError, IngestedDataset, IngestionAuthorization, IngestionBatch,
-};
+use crate::{DatasetError, DatasetIngestor, DatasetScope, IngestedDataset, IngestionBatch};
 
-/// Strict authorized-ingestion adapter for the typed REQ-027/REQ-028 boundary.
+/// Strict dataset-ingestion adapter for the typed REQ-027/REQ-028 boundary.
 ///
 /// It accepts a batch only when the authorization scope covers every example
 /// and every label carries a complete, traceable human adjudication with valid
@@ -13,17 +11,17 @@ use crate::{
 /// never normalizes labels, invents a hard-negative class, or derives a label
 /// from a score.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AuthorizedDatasetIngestor;
+pub struct DefaultDatasetIngestor;
 
-impl AuthorizedIngestor for AuthorizedDatasetIngestor {
+impl DatasetIngestor for DefaultDatasetIngestor {
     fn ingest(
         &self,
-        authorization: &IngestionAuthorization,
+        scope: &DatasetScope,
         batch: IngestionBatch,
     ) -> Result<IngestedDataset, DatasetError> {
-        validate_batch(authorization, &batch.ontology_version, &batch.examples)?;
+        validate_batch(scope, &batch.ontology_version, &batch.examples)?;
         Ok(IngestedDataset {
-            authorization: authorization.clone(),
+            scope: scope.clone(),
             ontology_version: batch.ontology_version,
             examples: batch.examples,
         })

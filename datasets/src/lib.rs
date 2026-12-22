@@ -26,7 +26,7 @@ pub use bundle::{
 };
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, GenerationProvenance};
-pub use ingestor::AuthorizedDatasetIngestor;
+pub use ingestor::DefaultDatasetIngestor;
 pub use package::{
     ConflictResolutionRecord, MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES,
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
@@ -44,16 +44,13 @@ pub use splitter::{
     CalibrationPart, DeterministicGroupedSplitter, ForcedConstraints, GroupedSplitPlan,
 };
 
-/// Authorization scope for ingesting labeled examples (REQ-006, REQ-046).
+/// Assignment/cohort data scope for ingesting labeled examples (REQ-006, REQ-046).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IngestionAuthorization {
-    pub authorization_id: String,
-    pub policy_version: String,
+pub struct DatasetScope {
+    pub scope_id: String,
     pub assignment_id: String,
     pub cohort_ids: Vec<String>,
     pub cross_cohort_authorized: bool,
-    pub authorized_by: String,
-    pub authorized_on: String,
 }
 
 /// Exact label ontology (REQ-027).
@@ -156,10 +153,10 @@ pub struct IngestionBatch {
     pub examples: Vec<LabeledExample>,
 }
 
-/// Validated dataset accepted within the authorization scope.
+/// Validated dataset accepted within the declared data scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestedDataset {
-    pub authorization: IngestionAuthorization,
+    pub scope: DatasetScope,
     pub ontology_version: String,
     pub examples: Vec<LabeledExample>,
 }
@@ -239,11 +236,11 @@ pub enum DatasetError {
     SplitLeakage,
 }
 
-/// Authorized ingestion port.
-pub trait AuthorizedIngestor {
+/// Dataset ingestion port.
+pub trait DatasetIngestor {
     fn ingest(
         &self,
-        authorization: &IngestionAuthorization,
+        scope: &DatasetScope,
         batch: IngestionBatch,
     ) -> Result<IngestedDataset, DatasetError>;
 }

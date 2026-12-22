@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::sha256::sha256_hex;
-use crate::validation::{is_sha256_hex, require_present, validate_authorization};
-use crate::{DatasetError, IngestionAuthorization, Side};
+use crate::validation::{is_sha256_hex, require_present, validate_scope};
+use crate::{DatasetError, DatasetScope, Side};
 
 /// Zero-based, half-open raw byte range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub struct ContentRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedContent {
     pub bytes: Vec<u8>,
-    pub authorization_id: String,
+    pub scope_id: String,
     pub example_id: String,
     pub side: Side,
     pub file_id: String,
@@ -49,7 +49,7 @@ impl fmt::Debug for ResolvedContent {
                 "bytes",
                 &format_args!("<{} bytes redacted>", self.bytes.len()),
             )
-            .field("authorization_id", &self.authorization_id)
+            .field("scope_id", &self.scope_id)
             .field("example_id", &self.example_id)
             .field("side", &self.side)
             .field("file_id", &self.file_id)
@@ -71,7 +71,7 @@ pub enum AccessDecision {
 /// identity mappings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentAccessLogEntry {
-    pub authorization_id: String,
+    pub scope_id: String,
     pub example_id: String,
     pub side: Side,
     pub file_id: String,
@@ -90,7 +90,7 @@ pub struct ContentAccessLogEntry {
 pub trait AuthorizedContentResolver {
     fn resolve(
         &mut self,
-        authorization: &IngestionAuthorization,
+        authorization: &DatasetScope,
         request: &ContentRequest,
     ) -> Result<ResolvedContent, DatasetError>;
 
@@ -212,11 +212,11 @@ fn expected_hash_is_valid(request: &ContentRequest) -> bool {
 
 fn resolve_inner(
     examples: &[StoredExampleContent],
-    authorization: &IngestionAuthorization,
+    authorization: &DatasetScope,
     request: &ContentRequest,
     revoked_examples: &BTreeSet<String>,
 ) -> Result<ResolvedContent, DatasetError> {
-    validate_authorization(authorization)?;
+    validate_scope(authorization)?;
     require_present(&request.example_id, "missing_example_id")?;
     require_present(&request.file_id, "missing_content_file_id")?;
     if !expected_hash_is_valid(request) {
@@ -273,7 +273,7 @@ fn resolve_inner(
     let end = end_byte as usize;
     Ok(ResolvedContent {
         bytes: file.bytes[start..end].to_vec(),
-        authorization_id: authorization.authorization_id.clone(),
+        scope_id: authorization.scope_id.clone(),
         example_id: example.example_id.clone(),
         side: file.side,
         file_id: file.file_id.clone(),
@@ -294,7 +294,7 @@ fn denial_reason(error: &DatasetError) -> &'static str {
 impl AuthorizedContentResolver for InMemoryAuthorizedContentResolver {
     fn resolve(
         &mut self,
-        authorization: &IngestionAuthorization,
+        authorization: &DatasetScope,
         request: &ContentRequest,
     ) -> Result<ResolvedContent, DatasetError> {
         let outcome = resolve_inner(
@@ -308,7 +308,7 @@ impl AuthorizedContentResolver for InMemoryAuthorizedContentResolver {
             Err(error) => (AccessDecision::Denied, denial_reason(error)),
         };
         self.access_log.push(ContentAccessLogEntry {
-            authorization_id: authorization.authorization_id.clone(),
+            scope_id: authorization.scope_id.clone(),
             example_id: request.example_id.clone(),
             side: request.side,
             file_id: request.file_id.clone(),

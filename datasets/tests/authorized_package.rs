@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use homework_datasets::{
-    CalibrationPart, ConflictResolutionRecord, DatasetError, DatasetSplitExchange, ExampleStratum,
-    IngestionAuthorization, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
+    CalibrationPart, ConflictResolutionRecord, DatasetError, DatasetScope, DatasetSplitExchange,
+    ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
     PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageManifest,
     PackageSubmission, Side, Split, SplitExample, SupportingSpan,
     validate_annotations_and_companion, validate_conflict_resolutions,
@@ -12,15 +12,12 @@ const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f
 const SHA_HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const SHA_NON_UTF8: &str = "b3d510ef04275ca8e698e5b3cbb0ece3949ef9252f0cdc839e9ee347409a2209";
 
-fn authorization() -> IngestionAuthorization {
-    IngestionAuthorization {
-        authorization_id: "package-auth-1".to_owned(),
-        policy_version: "authorization-policy/1".to_owned(),
+fn authorization() -> DatasetScope {
+    DatasetScope {
+        scope_id: "package-auth-1".to_owned(),
         assignment_id: "assignment-1".to_owned(),
         cohort_ids: vec!["cohort-a".to_owned()],
         cross_cohort_authorized: false,
-        authorized_by: "fixture-authorizer".to_owned(),
-        authorized_on: "2026-12-21".to_owned(),
     }
 }
 
@@ -41,7 +38,7 @@ fn valid_manifest() -> PackageManifest {
         package_version: "1.0.0".to_owned(),
         schema_version: "1".to_owned(),
         ontology_version: "homework-ontology/1".to_owned(),
-        authorization: authorization(),
+        scope: authorization(),
         submissions: vec![PackageSubmission {
             submission_id: "submission-1".to_owned(),
             author_key: Some("author-key-1".to_owned()),

@@ -6,12 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::validation::{
-    is_sha256_hex, require_present, validate_adjudication, validate_authorization,
-};
+use crate::validation::{is_sha256_hex, require_present, validate_adjudication, validate_scope};
 use crate::{
-    Adjudication, CalibrationPart, DatasetError, DatasetSplitExchange, ExampleMetadata,
-    ForcedConstraints, IngestionAuthorization, LeakageUnit, Side, Split,
+    Adjudication, CalibrationPart, DatasetError, DatasetScope, DatasetSplitExchange,
+    ExampleMetadata, ForcedConstraints, LeakageUnit, Side, Split,
 };
 
 /// Per-example slice tags carried beside the exchange, keyed by `example_id`.
@@ -214,7 +212,7 @@ impl SplitProof {
 pub struct EvaluationBundle {
     pub bundle_id: String,
     pub bundle_version: String,
-    pub authorization: IngestionAuthorization,
+    pub scope: DatasetScope,
     pub ontology_version: String,
     pub policy_version: String,
     pub seed: String,
@@ -241,7 +239,7 @@ impl EvaluationBundle {
         require_present(&self.ontology_version, "missing_ontology_version")?;
         require_present(&self.policy_version, "missing_policy_version")?;
         require_present(&self.seed, "missing_seed")?;
-        validate_authorization(&self.authorization)?;
+        validate_scope(&self.scope)?;
         self.split_proof.validate()?;
 
         if self.split_proof.policy_version != self.policy_version {
@@ -270,12 +268,8 @@ impl EvaluationBundle {
             validate_adjudication(adjudication)?;
         }
 
-        let authorized_cohorts: BTreeSet<&str> = self
-            .authorization
-            .cohort_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let authorized_cohorts: BTreeSet<&str> =
+            self.scope.cohort_ids.iter().map(String::as_str).collect();
 
         // Validate manifest entries and derive per-example left/right cohorts.
         let mut manifest_keys: BTreeSet<(String, Side, String)> = BTreeSet::new();
@@ -337,7 +331,7 @@ impl EvaluationBundle {
             let right_cohort = right_cohorts
                 .get(row.example_id.as_str())
                 .ok_or(DatasetError::InvalidInput("missing_content_reference"))?;
-            if left_cohort != right_cohort && !self.authorization.cross_cohort_authorized {
+            if left_cohort != right_cohort && !self.scope.cross_cohort_authorized {
                 return Err(DatasetError::Unauthorized);
             }
 
