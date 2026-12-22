@@ -13,6 +13,7 @@ mod canonical;
 mod fixture;
 mod ingestor;
 mod json;
+mod near_duplicate;
 mod package;
 mod reader;
 mod report;
@@ -29,6 +30,7 @@ pub use bundle::{
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, GenerationProvenance};
 pub use ingestor::DefaultDatasetIngestor;
+pub use near_duplicate::{NearDuplicateEdge, NearDuplicateResult, detect_near_duplicates};
 pub use package::{
     ConflictResolutionRecord, MAX_DECODED_BYTES_PER_FILE, MAX_SUBMISSIONS, MAX_TOTAL_DECODED_BYTES,
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
@@ -49,6 +51,7 @@ pub use resolver::{
     InMemoryAuthorizedContentResolver, ResolvedContent, StoredContentFile, StoredExampleContent,
     is_safe_package_path,
 };
+mod unicode_tables;
 pub use run::{EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus};
 pub use splitter::{
     CalibrationPart, DeterministicGroupedSplitter, ForcedConstraints, GroupedSplitPlan,
