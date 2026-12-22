@@ -20,6 +20,8 @@
 
 仓库中的 `datasets/fixtures/m1-synthetic-v2/` 是**合成**的历史格式演练夹具：只有 `train` 行，没有正式包要求的 `component_id`、`stratum`、`calibration_part`，裁决由生成器完成，目录结构也不是正式 canonical 包。它只用来练习字段和字节定位，不能当作真实训练包或效果证据。
 
+仓库中的 `datasets/fixtures/real-samples-v1/` 是**真实内容、临时 AI 对比标注**的开发夹具，沿用上述历史夹具的目录约定：它把两份真实答题文件按小问/编号整理成 19 对文本和 C++ 答案，原始文件副本、逐对相似度、来源范围和标签分布详见该夹具的 `README.md`。其中裁决者字段明确写为 `ai-coding-agent-provisional-review`，不是人工裁决；它同样不是正式 canonical 包，不能作为 M1/M2 验收证据，也不能用于正式训练、校准、阈值拟合或评估结论。正式人工复核后，应按正式包格式另行生成带真实人工裁决、组件和分组切分的版本。
+
 ::: details 包内文件与字段字典
 
 - `exchange.json` 的每条记录固定为 `example_id`、`left_id`、`right_id`、`label`、`split`、`source_group_id`。

@@ -1,0 +1,518 @@
+{
+  "fixture_id": "real-homework-samples-v1",
+  "fixture_version": "1.0.0",
+  "fixture_directory": "real-samples-v1",
+  "status": "provisional-agent-review",
+  "synthetic": false,
+  "real_content": true,
+  "real_content_note": "Unmodified excerpts from two user-supplied real answer files. No answer text was generated or rewritten by the importer. This is a development fixture, not a canonical locked package or acceptance evidence.",
+  "annotation_provenance": {
+    "adjudicator": "ai-coding-agent-provisional-review",
+    "adjudicated_on": "2026-12-22",
+    "human_adjudication": false,
+    "description": "Labels and similarity measurements were produced by an AI coding agent comparing each candidate with the reference of the same sub-question/number, at the user's explicit direction. No human adjudication has occurred. Records are provisional and must be replaced or confirmed by human review before formal use.",
+    "thresholds": {
+      "copying_positive": {
+        "normalized_sequence_ratio_at_least": 0.9,
+        "longest_common_normalized_substring_chars_at_least": 200
+      },
+      "uncertain": {
+        "normalized_sequence_ratio_at_least": 0.5
+      },
+      "low_similarity_code": "shared_source_negative with hard_negative_class CommonLibraryOrBoilerplate",
+      "low_similarity_text": "unrelated_negative"
+    },
+    "label_rule_note": "This provisional rule was requested by the user for this fixture. It is not a replacement for the repository ontology and must never create or upgrade a label in a formally accepted dataset; copying_positive was not assigned to any pair."
+  },
+  "source_provenance": {
+    "files": [
+      {
+        "source_name": "原答案.txt",
+        "package_path": "source/original-answer.txt",
+        "byte_length": 7418,
+        "content_sha256": "4c9f037696bc1c34cb1ed518f087e60a6ba299824ee96922d3129be9a92acfa8"
+      },
+      {
+        "source_name": "对比.txt",
+        "package_path": "source/comparison-answer.txt",
+        "byte_length": 16508,
+        "content_sha256": "8500e0c7ebea27963f341c8bd3149dc0cb7631adabbb433d50f53fbd9d0f54b3"
+      }
+    ],
+    "extraction": "Original answer bodies were sliced as exact LF lines 4-18, 21-30, 33-43, 57-92, 95-123, 126-158 and 161-179 from 原答案.txt. Comparison candidates were sliced as exact CRLF lines 4-16, 18-26, 28-40, 43-47, 50-54, 57-60, 63-68, 71-74, 77-79, 96-121, 124-153, 156-186, 188-219, 221-249, 254-288, 290-321, 325-351, 353-380 and 382-411 from 对比.txt. Numbering-only lines and section separators were excluded. The unfinished starter stub and empty item '5.' were not turned into pairs. Each extracted file contains one complete answer or one complete class Solution implementation with its original line endings.",
+    "pairing": "User-selected pairing: Q1 candidates by sub-question 1/2/3 against the original answer to the same sub-question (3+3+3=9 pairs); Q2 complete implementations by numbered section 1/2/3/4 against the original implementation with the same number (2+3+2+3=10 pairs). 19 pairs total; left is the original, right is the comparison candidate.",
+    "source_group_id_meaning": "One group per paired reference (real-group-q1-1..3 and real-group-q2-1..4) denotes the shared reference used for comparison, not proven common authorship."
+  },
+  "generation_provenance": {
+    "generator_name": "homework-datasets/real-samples-importer/1",
+    "generator_source": "datasets/scripts/generate_real_samples.py",
+    "generator_source_sha256": "1d8e2139399dc967642d6488c81d8e0f523e0142b3226cff40cf9cd412300077",
+    "command": "python datasets/scripts/generate_real_samples.py --check",
+    "deterministic": true,
+    "seed": null,
+    "generated_on": "2026-12-22",
+    "method": "Deterministic extraction, hashing, formatting and similarity measurement over the two byte-exact real source files. Adjudication rationales are generated from the provisional label rule and measured values; answer content is never generated. Labels are provisional AI-agent comparisons and not a human adjudication."
+  },
+  "ontology_version": "homework-ontology/1",
+  "label_values": [
+    "copying_positive",
+    "shared_source_negative",
+    "permitted_collaboration_negative",
+    "unrelated_negative",
+    "uncertain"
+  ],
+  "hard_negative_values": [
+    "StarterFileOrTemplate",
+    "CommonLibraryOrBoilerplate",
+    "CitedOrLicensedMaterial",
+    "PermittedGroupWork",
+    "PriorYearAuthorizedReuse",
+    "GeneratedCode"
+  ],
+  "splits_present": [
+    "train"
+  ],
+  "split_scope_note": "All rows are stage-marked train for development-only structural work. No grouped split lock, calibration partition, or test split is claimed for this fixture.",
+  "coverage_features": [
+    "19 real answer pairs across 3 Chinese natural-language sub-questions and 4 C++ rotateRight implementations",
+    "source bytes preserved from a UTF-8 LF original answer file and a UTF-8 CRLF comparison answer file",
+    "provisional automated labels covering uncertain, unrelated_negative and shared_source_negative",
+    "per-pair normalized similarity metrics recorded in similarity_analysis",
+    "per-example strata tags with unavailable cohort and assignment metadata marked unknown/short_answer"
+  ],
+  "usage_restrictions": [
+    "development-only provisional fixture; not M1/M2 acceptance evidence",
+    "labels are AI-agent provisional review, not human adjudication; not for formal training, calibration, threshold fitting, or evaluation claims",
+    "contains no copying_positive or permitted_collaboration_negative rows and covers none of those classes",
+    "no locked-test data, no resolver access, and no claim that a score proves copying"
+  ],
+  "contents": {
+    "exchange": "exchange.json",
+    "companion_metadata": "companion_metadata.json",
+    "adjudications": "adjudications.json",
+    "content_manifest": "content_manifest.json",
+    "strata": "strata.json",
+    "content_root": "content",
+    "source_root": "source",
+    "readme": "README.md"
+  },
+  "similarity_analysis": {
+    "scope": "Each comparison candidate is measured only against its paired reference. Ratios are difflib.SequenceMatcher similarities on normalized sequences; they are analysis metadata, not model outputs or proof of misconduct.",
+    "text_normalization": "Unicode lowercase, keep only alphanumeric characters.",
+    "code_normalization": "Remove // and /* */ comments and all whitespace; token ratio uses identifiers, numbers and punctuation tokens after the same comment removal.",
+    "thresholds": {
+      "copying_positive": {
+        "normalized_sequence_ratio_at_least": 0.9,
+        "longest_common_normalized_substring_chars_at_least": 200
+      },
+      "uncertain": {
+        "normalized_sequence_ratio_at_least": 0.5
+      }
+    },
+    "pairs": [
+      {
+        "example_id": "real-ex-001",
+        "paired_reference_id": "ref-q1-1",
+        "candidate_id": "cmp-q1-1-1",
+        "topic": "Q1.1",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 323,
+          "candidate_normalized_chars": 385,
+          "normalized_sequence_ratio": 0.562147,
+          "longest_common_normalized_substring_chars": 13,
+          "char_5gram_jaccard": 0.097436,
+          "char_5gram_containment": 0.202128
+        }
+      },
+      {
+        "example_id": "real-ex-002",
+        "paired_reference_id": "ref-q1-1",
+        "candidate_id": "cmp-q1-1-2",
+        "topic": "Q1.1",
+        "label": "unrelated_negative",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 323,
+          "candidate_normalized_chars": 351,
+          "normalized_sequence_ratio": 0.394659,
+          "longest_common_normalized_substring_chars": 13,
+          "char_5gram_jaccard": 0.112319,
+          "char_5gram_containment": 0.219858
+        }
+      },
+      {
+        "example_id": "real-ex-003",
+        "paired_reference_id": "ref-q1-1",
+        "candidate_id": "cmp-q1-1-3",
+        "topic": "Q1.1",
+        "label": "unrelated_negative",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 323,
+          "candidate_normalized_chars": 375,
+          "normalized_sequence_ratio": 0.492837,
+          "longest_common_normalized_substring_chars": 13,
+          "char_5gram_jaccard": 0.064892,
+          "char_5gram_containment": 0.138298
+        }
+      },
+      {
+        "example_id": "real-ex-004",
+        "paired_reference_id": "ref-q1-2",
+        "candidate_id": "cmp-q1-2-1",
+        "topic": "Q1.2",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 453,
+          "candidate_normalized_chars": 322,
+          "normalized_sequence_ratio": 0.510968,
+          "longest_common_normalized_substring_chars": 10,
+          "char_5gram_jaccard": 0.041841,
+          "char_5gram_containment": 0.09434
+        }
+      },
+      {
+        "example_id": "real-ex-005",
+        "paired_reference_id": "ref-q1-2",
+        "candidate_id": "cmp-q1-2-2",
+        "topic": "Q1.2",
+        "label": "unrelated_negative",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 453,
+          "candidate_normalized_chars": 272,
+          "normalized_sequence_ratio": 0.267586,
+          "longest_common_normalized_substring_chars": 7,
+          "char_5gram_jaccard": 0.011679,
+          "char_5gram_containment": 0.030303
+        }
+      },
+      {
+        "example_id": "real-ex-006",
+        "paired_reference_id": "ref-q1-2",
+        "candidate_id": "cmp-q1-2-3",
+        "topic": "Q1.2",
+        "label": "unrelated_negative",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 453,
+          "candidate_normalized_chars": 195,
+          "normalized_sequence_ratio": 0.274691,
+          "longest_common_normalized_substring_chars": 5,
+          "char_5gram_jaccard": 0.003241,
+          "char_5gram_containment": 0.010526
+        }
+      },
+      {
+        "example_id": "real-ex-007",
+        "paired_reference_id": "ref-q1-3",
+        "candidate_id": "cmp-q1-3-1",
+        "topic": "Q1.3",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 347,
+          "candidate_normalized_chars": 277,
+          "normalized_sequence_ratio": 0.657051,
+          "longest_common_normalized_substring_chars": 17,
+          "char_5gram_jaccard": 0.12758,
+          "char_5gram_containment": 0.25
+        }
+      },
+      {
+        "example_id": "real-ex-008",
+        "paired_reference_id": "ref-q1-3",
+        "candidate_id": "cmp-q1-3-2",
+        "topic": "Q1.3",
+        "label": "unrelated_negative",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 347,
+          "candidate_normalized_chars": 164,
+          "normalized_sequence_ratio": 0.399217,
+          "longest_common_normalized_substring_chars": 6,
+          "char_5gram_jaccard": 0.020877,
+          "char_5gram_containment": 0.0625
+        }
+      },
+      {
+        "example_id": "real-ex-009",
+        "paired_reference_id": "ref-q1-3",
+        "candidate_id": "cmp-q1-3-3",
+        "topic": "Q1.3",
+        "label": "unrelated_negative",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "text_alnum_lowercase",
+          "reference_normalized_chars": 347,
+          "candidate_normalized_chars": 211,
+          "normalized_sequence_ratio": 0.408602,
+          "longest_common_normalized_substring_chars": 10,
+          "char_5gram_jaccard": 0.040777,
+          "char_5gram_containment": 0.101449
+        }
+      },
+      {
+        "example_id": "real-ex-010",
+        "paired_reference_id": "ref-q2-1",
+        "candidate_id": "cmp-q2-1-1",
+        "topic": "Q2.1",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 388,
+          "candidate_normalized_chars": 297,
+          "normalized_sequence_ratio": 0.712409,
+          "token_sequence_ratio": 0.726073,
+          "reference_token_count": 162,
+          "candidate_token_count": 141,
+          "longest_common_normalized_substring_chars": 65,
+          "char_5gram_jaccard": 0.28133,
+          "char_5gram_containment": 0.466102
+        }
+      },
+      {
+        "example_id": "real-ex-011",
+        "paired_reference_id": "ref-q2-1",
+        "candidate_id": "cmp-q2-1-2",
+        "topic": "Q2.1",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 388,
+          "candidate_normalized_chars": 383,
+          "normalized_sequence_ratio": 0.715953,
+          "token_sequence_ratio": 0.717949,
+          "reference_token_count": 162,
+          "candidate_token_count": 150,
+          "longest_common_normalized_substring_chars": 99,
+          "char_5gram_jaccard": 0.307317,
+          "char_5gram_containment": 0.475472
+        }
+      },
+      {
+        "example_id": "real-ex-012",
+        "paired_reference_id": "ref-q2-2",
+        "candidate_id": "cmp-q2-2-1",
+        "topic": "Q2.2",
+        "label": "shared_source_negative",
+        "hard_negative_class": "CommonLibraryOrBoilerplate",
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 366,
+          "candidate_normalized_chars": 292,
+          "normalized_sequence_ratio": 0.43769,
+          "token_sequence_ratio": 0.38488,
+          "reference_token_count": 151,
+          "candidate_token_count": 140,
+          "longest_common_normalized_substring_chars": 65,
+          "char_5gram_jaccard": 0.244216,
+          "char_5gram_containment": 0.439815
+        }
+      },
+      {
+        "example_id": "real-ex-013",
+        "paired_reference_id": "ref-q2-2",
+        "candidate_id": "cmp-q2-2-2",
+        "topic": "Q2.2",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 366,
+          "candidate_normalized_chars": 338,
+          "normalized_sequence_ratio": 0.519886,
+          "token_sequence_ratio": 0.510067,
+          "reference_token_count": 151,
+          "candidate_token_count": 147,
+          "longest_common_normalized_substring_chars": 83,
+          "char_5gram_jaccard": 0.287129,
+          "char_5gram_containment": 0.460317
+        }
+      },
+      {
+        "example_id": "real-ex-014",
+        "paired_reference_id": "ref-q2-2",
+        "candidate_id": "cmp-q2-2-3",
+        "topic": "Q2.2",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 366,
+          "candidate_normalized_chars": 313,
+          "normalized_sequence_ratio": 0.571429,
+          "token_sequence_ratio": 0.482759,
+          "reference_token_count": 151,
+          "candidate_token_count": 139,
+          "longest_common_normalized_substring_chars": 65,
+          "char_5gram_jaccard": 0.258065,
+          "char_5gram_containment": 0.435146
+        }
+      },
+      {
+        "example_id": "real-ex-015",
+        "paired_reference_id": "ref-q2-3",
+        "candidate_id": "cmp-q2-3-1",
+        "topic": "Q2.3",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 427,
+          "candidate_normalized_chars": 448,
+          "normalized_sequence_ratio": 0.598857,
+          "token_sequence_ratio": 0.597101,
+          "reference_token_count": 166,
+          "candidate_token_count": 179,
+          "longest_common_normalized_substring_chars": 84,
+          "char_5gram_jaccard": 0.224609,
+          "char_5gram_containment": 0.388514
+        }
+      },
+      {
+        "example_id": "real-ex-016",
+        "paired_reference_id": "ref-q2-3",
+        "candidate_id": "cmp-q2-3-2",
+        "topic": "Q2.3",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 427,
+          "candidate_normalized_chars": 436,
+          "normalized_sequence_ratio": 0.736964,
+          "token_sequence_ratio": 0.773256,
+          "reference_token_count": 166,
+          "candidate_token_count": 178,
+          "longest_common_normalized_substring_chars": 65,
+          "char_5gram_jaccard": 0.229508,
+          "char_5gram_containment": 0.378378
+        }
+      },
+      {
+        "example_id": "real-ex-017",
+        "paired_reference_id": "ref-q2-4",
+        "candidate_id": "cmp-q2-4-1",
+        "topic": "Q2.4",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 272,
+          "candidate_normalized_chars": 363,
+          "normalized_sequence_ratio": 0.771654,
+          "token_sequence_ratio": 0.755245,
+          "reference_token_count": 134,
+          "candidate_token_count": 152,
+          "longest_common_normalized_substring_chars": 65,
+          "char_5gram_jaccard": 0.307902,
+          "char_5gram_containment": 0.525581
+        }
+      },
+      {
+        "example_id": "real-ex-018",
+        "paired_reference_id": "ref-q2-4",
+        "candidate_id": "cmp-q2-4-2",
+        "topic": "Q2.4",
+        "label": "shared_source_negative",
+        "hard_negative_class": "CommonLibraryOrBoilerplate",
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 272,
+          "candidate_normalized_chars": 442,
+          "normalized_sequence_ratio": 0.492997,
+          "token_sequence_ratio": 0.629139,
+          "reference_token_count": 134,
+          "candidate_token_count": 168,
+          "longest_common_normalized_substring_chars": 65,
+          "char_5gram_jaccard": 0.237164,
+          "char_5gram_containment": 0.451163
+        }
+      },
+      {
+        "example_id": "real-ex-019",
+        "paired_reference_id": "ref-q2-4",
+        "candidate_id": "cmp-q2-4-3",
+        "topic": "Q2.4",
+        "label": "uncertain",
+        "hard_negative_class": null,
+        "metrics": {
+          "method": "cpp_comments_and_whitespace_stripped",
+          "reference_normalized_chars": 272,
+          "candidate_normalized_chars": 365,
+          "normalized_sequence_ratio": 0.756672,
+          "token_sequence_ratio": 0.754448,
+          "reference_token_count": 134,
+          "candidate_token_count": 147,
+          "longest_common_normalized_substring_chars": 95,
+          "char_5gram_jaccard": 0.452308,
+          "char_5gram_containment": 0.683721
+        }
+      }
+    ]
+  },
+  "counts": {
+    "total_examples": 19,
+    "total_submissions": 26,
+    "total_content_files": 26,
+    "examples_by_label": {
+      "shared_source_negative": 2,
+      "uncertain": 11,
+      "unrelated_negative": 6
+    },
+    "examples_by_hard_negative_class": {
+      "StarterFileOrTemplate": 0,
+      "CommonLibraryOrBoilerplate": 2,
+      "CitedOrLicensedMaterial": 0,
+      "PermittedGroupWork": 0,
+      "PriorYearAuthorizedReuse": 0,
+      "GeneratedCode": 0,
+      "none": 17
+    },
+    "examples_by_modality": {
+      "code": 10,
+      "text": 9
+    },
+    "examples_by_language": {
+      "zh-CN": 19
+    },
+    "examples_by_length_regime": {
+      "long": 13,
+      "medium": 3,
+      "short": 3
+    },
+    "examples_by_cohort_size_regime": {
+      "unknown": 19
+    },
+    "examples_by_group_size_regime": {
+      "pair": 19
+    },
+    "examples_by_assignment_family": {
+      "programming": 10,
+      "short_answer": 9
+    }
+  },
+  "artifact_sha256": {
+    "exchange.json": "3174510b318c7e7dadc950501eed31bd3ffc9ff8738992f6657c15248250cfbf",
+    "companion_metadata.json": "2ab87a17bfda7590593fe56afe6c5bd2248b7c558e0f19eb3c9f9d98ee0820fd",
+    "adjudications.json": "8e606480150f4afcb7f316eb185a53b74c182c946f8630fbe1b37d056f5f6085",
+    "content_manifest.json": "df6ef998f07d8fca169a8e4f8586967c943a36859287ef36147b66f6b2778cc8",
+    "strata.json": "84a4d79d90cbf553273eb0587a5ff0c540b1b475daa95f719fa3b5697f5485d4",
+    "checksum_note": "SHA-256 over the exact bytes of this fixture file. Content is real, but labels are provisional automated review by an AI coding agent, not human adjudications."
+  },
+  "artifact_hash_verification": "Recompute SHA-256 over the exact bytes of each named file and every content file; this manifest does not contain its own hash. Raw source hashes are in source_provenance."
+}

@@ -1,0 +1,156 @@
+{
+  "examples": [
+    {
+      "example_id": "real-ex-001",
+      "left_id": "ref-q1-1",
+      "right_id": "cmp-q1-1-1",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q1-1"
+    },
+    {
+      "example_id": "real-ex-002",
+      "left_id": "ref-q1-1",
+      "right_id": "cmp-q1-1-2",
+      "label": "unrelated_negative",
+      "split": "train",
+      "source_group_id": "real-group-q1-1"
+    },
+    {
+      "example_id": "real-ex-003",
+      "left_id": "ref-q1-1",
+      "right_id": "cmp-q1-1-3",
+      "label": "unrelated_negative",
+      "split": "train",
+      "source_group_id": "real-group-q1-1"
+    },
+    {
+      "example_id": "real-ex-004",
+      "left_id": "ref-q1-2",
+      "right_id": "cmp-q1-2-1",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q1-2"
+    },
+    {
+      "example_id": "real-ex-005",
+      "left_id": "ref-q1-2",
+      "right_id": "cmp-q1-2-2",
+      "label": "unrelated_negative",
+      "split": "train",
+      "source_group_id": "real-group-q1-2"
+    },
+    {
+      "example_id": "real-ex-006",
+      "left_id": "ref-q1-2",
+      "right_id": "cmp-q1-2-3",
+      "label": "unrelated_negative",
+      "split": "train",
+      "source_group_id": "real-group-q1-2"
+    },
+    {
+      "example_id": "real-ex-007",
+      "left_id": "ref-q1-3",
+      "right_id": "cmp-q1-3-1",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q1-3"
+    },
+    {
+      "example_id": "real-ex-008",
+      "left_id": "ref-q1-3",
+      "right_id": "cmp-q1-3-2",
+      "label": "unrelated_negative",
+      "split": "train",
+      "source_group_id": "real-group-q1-3"
+    },
+    {
+      "example_id": "real-ex-009",
+      "left_id": "ref-q1-3",
+      "right_id": "cmp-q1-3-3",
+      "label": "unrelated_negative",
+      "split": "train",
+      "source_group_id": "real-group-q1-3"
+    },
+    {
+      "example_id": "real-ex-010",
+      "left_id": "ref-q2-1",
+      "right_id": "cmp-q2-1-1",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-1"
+    },
+    {
+      "example_id": "real-ex-011",
+      "left_id": "ref-q2-1",
+      "right_id": "cmp-q2-1-2",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-1"
+    },
+    {
+      "example_id": "real-ex-012",
+      "left_id": "ref-q2-2",
+      "right_id": "cmp-q2-2-1",
+      "label": "shared_source_negative",
+      "split": "train",
+      "source_group_id": "real-group-q2-2"
+    },
+    {
+      "example_id": "real-ex-013",
+      "left_id": "ref-q2-2",
+      "right_id": "cmp-q2-2-2",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-2"
+    },
+    {
+      "example_id": "real-ex-014",
+      "left_id": "ref-q2-2",
+      "right_id": "cmp-q2-2-3",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-2"
+    },
+    {
+      "example_id": "real-ex-015",
+      "left_id": "ref-q2-3",
+      "right_id": "cmp-q2-3-1",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-3"
+    },
+    {
+      "example_id": "real-ex-016",
+      "left_id": "ref-q2-3",
+      "right_id": "cmp-q2-3-2",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-3"
+    },
+    {
+      "example_id": "real-ex-017",
+      "left_id": "ref-q2-4",
+      "right_id": "cmp-q2-4-1",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-4"
+    },
+    {
+      "example_id": "real-ex-018",
+      "left_id": "ref-q2-4",
+      "right_id": "cmp-q2-4-2",
+      "label": "shared_source_negative",
+      "split": "train",
+      "source_group_id": "real-group-q2-4"
+    },
+    {
+      "example_id": "real-ex-019",
+      "left_id": "ref-q2-4",
+      "right_id": "cmp-q2-4-3",
+      "label": "uncertain",
+      "split": "train",
+      "source_group_id": "real-group-q2-4"
+    }
+  ]
+}

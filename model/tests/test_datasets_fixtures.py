@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import unittest
+from collections import Counter
 from pathlib import Path
 
 from homework_model import (
@@ -159,6 +160,130 @@ class DatasetsSyntheticDevelopmentFixtureTests(unittest.TestCase):
 
     def test_v2_synthetic_development_fixture_is_loadable_structurally(self) -> None:
         self._check_fixture("m1-synthetic-v2", expected_examples=22, expected_files=44)
+
+
+class DatasetsRealAnswerSampleFixtureTests(unittest.TestCase):
+    """Real answer text/code in the historical fixture layout with provisional AI labels."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _load_fixture("real-samples-v1")
+        root = cls.fixture["root"]
+        cls.manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        cls.files = {
+            entry["file_id"]: entry for entry in cls.fixture["content_manifest"]["files"]
+        }
+
+    def test_real_fixture_declares_provisional_agent_labels_and_real_content(self) -> None:
+        manifest = self.manifest
+        self.assertTrue(manifest["real_content"])
+        self.assertFalse(manifest["synthetic"])
+        self.assertEqual(manifest["status"], "provisional-agent-review")
+        provenance = manifest["annotation_provenance"]
+        self.assertFalse(provenance["human_adjudication"])
+        self.assertEqual(provenance["adjudicator"], "ai-coding-agent-provisional-review")
+        self.assertIn("not a human adjudication", manifest["generation_provenance"]["method"].lower())
+        self.assertIn("development-only", " ".join(manifest["usage_restrictions"]))
+
+    def test_real_fixture_contains_nineteen_pairs_and_byte_exact_content(self) -> None:
+        root = self.fixture["root"]
+        examples = self.fixture["examples"]
+        companion = self.fixture["companion"]
+        self.assertEqual(len(examples), 19)
+        self.assertEqual(len(self.files), 26)
+        self.assertEqual(
+            Counter(example.label.value for example in examples),
+            {"uncertain": 11, "unrelated_negative": 6, "shared_source_negative": 2},
+        )
+        self.assertEqual(set(companion), {example.example_id for example in examples})
+        self.assertTrue(all(not entry.synthetic for entry in companion.values()))
+        self.assertTrue(all(entry.adjudication_id for entry in companion.values()))
+        for example in examples:
+            self.assertEqual(example.split, Split.TRAIN)
+            self.assertTrue(example.left_id.startswith("ref-q"))
+            self.assertTrue(example.right_id.startswith("cmp-"))
+            self.assertTrue(example.left_id.split("-")[1] == example.right_id.split("-")[1])
+            self.assertTrue(example.left_id.split("-")[2] == example.right_id.split("-")[2])
+            self.assertTrue(example.source_group_id.startswith("real-group-"))
+        for entry in self.files.values():
+            raw = (root / entry["path"]).read_bytes()
+            self.assertEqual(len(raw), entry["byte_length"])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), entry["content_sha256"])
+            raw.decode("utf-8")
+            self.assertFalse(entry["synthetic"])
+            if entry["submission_id"].startswith("ref-"):
+                self.assertNotIn(b"\r", raw)
+            else:
+                self.assertIn(b"\r\n", raw)
+                self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+
+    def test_real_fixture_source_copies_match_recorded_hashes_and_extraction(self) -> None:
+        root = self.fixture["root"]
+        source_rows = self.manifest["source_provenance"]["files"]
+        self.assertEqual(
+            {row["source_name"] for row in source_rows},
+            {"原答案.txt", "对比.txt"},
+        )
+        by_path = {}
+        for row in source_rows:
+            raw = (root / row["package_path"]).read_bytes()
+            self.assertEqual(len(raw), row["byte_length"])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), row["content_sha256"])
+            by_path[row["source_name"]] = raw
+        self.assertEqual(len(by_path["原答案.txt"]), 7418)
+        self.assertEqual(len(by_path["对比.txt"]), 16508)
+
+    def test_real_fixture_labels_and_spans_resolve_to_annotation_records(self) -> None:
+        examples = self.fixture["examples"]
+        annotations = self.fixture["adjudications"]
+        for example in examples:
+            annotation = annotations[self.fixture["companion"][example.example_id].adjudication_id]
+            self.assertEqual(annotation["adjudicator"], "ai-coding-agent-provisional-review")
+            self.assertEqual(annotation["definition_version"], "homework-ontology/1")
+            self.assertEqual(annotation["adjudicated_on"], "2026-12-22")
+            self.assertTrue(annotation["rationale"])
+            self.assertIn("not a human adjudication", annotation["rationale"].lower())
+            self.assertEqual(len(annotation["supporting_spans"]), 2)
+            for span in annotation["supporting_spans"]:
+                entry = self.files[span["file_id"]]
+                raw = (self.fixture["root"] / entry["path"]).read_bytes()
+                self.assertEqual(span["content_sha256"], entry["content_sha256"])
+                self.assertEqual(span["start_byte"], 0)
+                self.assertEqual(span["end_byte"], len(raw))
+                raw[span["start_byte"] : span["end_byte"]].decode("utf-8")
+            hard = self.fixture["companion"][example.example_id].hard_negative_class
+            if example.label == Label.SHARED_SOURCE_NEGATIVE:
+                self.assertEqual(hard, HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE)
+            else:
+                self.assertIsNone(hard)
+
+    def test_real_fixture_manifest_hashes_match_exact_artifact_bytes(self) -> None:
+        root = self.fixture["root"]
+        recorded = self.manifest["artifact_sha256"]
+        for name in (
+            "exchange.json",
+            "companion_metadata.json",
+            "adjudications.json",
+            "content_manifest.json",
+            "strata.json",
+        ):
+            raw = (root / name).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), recorded[name], name)
+        self.assertEqual(
+            recorded["checksum_note"],
+            "SHA-256 over the exact bytes of this fixture file. Content is real, "
+            "but labels are provisional automated review by an AI coding agent, not human adjudications.",
+        )
+        pairs = self.manifest["similarity_analysis"]["pairs"]
+        self.assertEqual(len(pairs), 19)
+        self.assertEqual(
+            [row["example_id"] for row in pairs],
+            [example.example_id for example in self.fixture["examples"]],
+        )
+        for row, example in zip(pairs, self.fixture["examples"], strict=True):
+            self.assertEqual(row["label"], example.label.value)
+            self.assertIn("normalized_sequence_ratio", row["metrics"])
+            self.assertNotEqual(row["label"], "copying_positive")
 
 
 if __name__ == "__main__":

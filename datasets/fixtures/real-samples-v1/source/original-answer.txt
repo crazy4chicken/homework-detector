@@ -1,0 +1,181 @@
+试举一个数据结构的例子，叙述其逻辑结构和存储结构两个层次的含义及相互关系
+-----------------------------------------------------------------------------------------------------------
+1.
+以学生信息表为例，假设有三个学生，学号分别为 1001、1002、1003。
+1. 逻辑结构
+逻辑结构是指数据元素之间的逻辑关系，与数据在计算机中的具体存储位置无关。
+在学生信息表中，三个学生按照学号顺序排列，形成一种线性关系：
+1001 → 1002 → 1003
+这体现的是线性结构，表示数据元素之间存在一对一的前后关系。
+2. 存储结构
+存储结构是指数据元素及其逻辑关系在计算机内存中的具体存储方式。
+例如，可以采用两种方式：
+顺序存储：将三个学生的信息依次存放在一段连续的内存空间中。
+链式存储：将三个学生的信息存放在不连续的内存空间中，通过指针连接起来。
+
+3. 两者之间的关系
+逻辑结构是数据元素之间的抽象关系，存储结构是逻辑结构在计算机中的实现方式。
+同一种逻辑结构可以采用不同的存储结构来实现，而不同的存储结构会影响数据操作的效率。
+------------------------------------------------------------------------------------------------------------------------------------
+2.
+以线性表（如按学号排列的学生成绩表）为例。
+1. 逻辑结构
+逻辑结构指数据元素之间的逻辑关系，独立于计算机，与数据在内存中的存储位置无关。表中各成绩按学号先后依次排列，除首元素无前驱、尾元素无后继外，每个元素都有且仅有一个直接前驱和一个直接后继，呈一对一的先后次序，属于线性结构。
+2. 存储结构
+存储结构（物理结构）是逻辑结构在计算机中的具体表示，既要存放元素的值，也要体现元素间的逻辑关系。同一线性表可采用不同方式：
+顺序存储：各元素依次存放在地址连续的存储单元中，靠物理位置相邻体现逻辑关系，如顺序表；
+链式存储：各元素存放在内存任意位置的结点中，靠结点中的指针指向后继，如单链表。
+3. 相互关系
+逻辑结构是对数据关系的抽象描述，存储结构是该抽象关系在计算机中的具体实现。一种逻辑结构可由多种存储结构实现，反之一种存储结构也可表示不同的逻辑结构。逻辑结构决定运算的功能定义，存储结构决定运算的实现方式与效率：顺序存储随机存取快但插入删除需移动元素，链式存储插入删除高效但查找需遍历。
+综上，线性表属于逻辑结构层面的概念，顺序表、链表属于存储结构层面的概念；算法的设计取决于逻辑结构，算法的实现取决于存储结构。
+------------------------------------------------------------------------------------------------------------------------------------
+3.
+以图书信息表为例。
+1. 逻辑结构
+将每本图书的信息看作一个数据元素，并按照图书编号依次排列：
+图书1 → 图书2 → 图书3 → … → 图书n
+这种结构表示数据元素之间具有“一对一”的线性关系，每个元素通常有唯一前驱和唯一后继。这里只描述数据元素之间的抽象关系，不关心它们在计算机中的具体存放方式。
+2. 存储结构
+存储结构是逻辑结构在计算机内存中的实现。例如，图书信息表可以采用：
+顺序存储：把图书信息连续存放在数组中，通过物理位置的相邻关系表示逻辑上的先后顺序。
+链式存储：每个结点保存图书信息，并通过指针指向下一个结点，用指针表示逻辑上的先后关系。
+3. 二者的关系
+逻辑结构回答“数据元素之间是什么关系”，存储结构回答“这种关系在计算机中如何实现”。同一逻辑结构可以对应多种存储结构；存储结构不同，数据的访问、插入和删除效率也会不同。逻辑结构决定操作的抽象形式，存储结构则影响这些操作的具体实现和效率。
+--------------------------------------------------------------------------------------------------------------------------------------------
+给定一个链表，旋转链表，将链表每个结点向右移动k 个位置，其中k 为非负数。
+class Solution {
+public:
+    ListNode* rotateRight(ListNode* head, int k) {
+        if (head == nullptr || head->next == nullptr || k == 0) {
+            return head;
+        }
+        return head;
+    }
+};
+------------------------------------
+1.
+class Solution {
+public:
+    ListNode* rotateRight(ListNode* head, int k) {
+        if (head == nullptr || head->next == nullptr || k == 0) {
+            return head;
+        }
+
+        int n = 1;
+        ListNode* tail = head;
+
+        while (tail->next != nullptr) {
+            tail = tail->next;
+            n++;
+        }
+
+        k = k % n;
+
+        if (k == 0) {
+            return head;
+        }
+
+        tail->next = head;
+
+        int steps = n - k;
+        ListNode* newTail = head;
+
+        for (int i = 1; i < steps; i++) {
+            newTail = newTail->next;
+        }
+
+        ListNode* newHead = newTail->next;
+        newTail->next = nullptr;
+
+        return newHead;
+    }
+};
+----------------------------------------------
+2.
+class Solution {
+public:
+    ListNode* rotateRight(ListNode* head, int k) {
+        if (!head || !head->next || k == 0) return head;
+
+        ListNode dummy(0);
+        dummy.next = head;
+
+        ListNode* last = head;
+        int size = 1;
+        while (last->next) {
+            last = last->next;
+            ++size;
+        }
+
+        int cut = size - k % size;
+        if (cut == size) return head;
+
+        ListNode* prev = &dummy;
+        while (--cut > 0) {
+            prev = prev->next;
+        }
+
+        last->next = head;
+        head = prev->next;
+        prev->next = nullptr;
+        return head;
+    }
+};
+-------------------------------------------------------------------
+3.
+class Solution {
+public:
+    ListNode* rotateRight(ListNode* head, int k) {
+        if (!head || !head->next) return head;
+
+        int cnt = 0;
+        ListNode* cur = head;
+        while (cur) {
+            ++cnt;
+            cur = cur->next;
+        }
+
+        int move = k % cnt;
+        if (move == 0) return head;
+
+        ListNode* split = head;
+        for (int i = 1; i < cnt - move; ++i) {
+            split = split->next;
+        }
+
+        ListNode* front = head;
+        ListNode* back = split->next;
+        split->next = nullptr;
+
+        ListNode* backTail = back;
+        while (backTail->next) {
+            backTail = backTail->next;
+        }
+        backTail->next = front;
+
+        return back;
+    }
+};
+----------------------------------------------------------------------------
+4.
+class Solution {
+public:
+    ListNode* rotateRight(ListNode* head, int k) {
+        if (!head || !head->next) return head;
+
+        ListNode *p = head, *q = head;
+        int n = 1;
+        while (q->next) { q = q->next; ++n; }
+
+        if (!(k %= n)) return head;
+
+        q->next = head;
+        for (int i = 1; i < n - k; ++i) p = p->next;
+
+        ListNode *ans = p->next;
+        p->next = nullptr;
+        return ans;
+    }
+};
+--------------------------------------------------------------------------------
+5.

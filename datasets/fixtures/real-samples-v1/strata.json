@@ -1,0 +1,154 @@
+{
+  "real-ex-001": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-002": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-003": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-004": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "medium",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-005": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "medium",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-006": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "short",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-007": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "medium",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-008": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "short",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-009": {
+    "modality": "text",
+    "language": "zh-CN",
+    "length_regime": "short",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "short_answer"
+  },
+  "real-ex-010": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-011": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-012": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-013": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-014": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-015": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-016": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-017": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-018": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  },
+  "real-ex-019": {
+    "modality": "code",
+    "language": "zh-CN",
+    "length_regime": "long",
+    "cohort_size_regime": "unknown",
+    "group_size_regime": "pair",
+    "assignment_family": "programming"
+  }
+}
