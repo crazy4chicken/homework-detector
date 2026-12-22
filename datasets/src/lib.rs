@@ -32,8 +32,8 @@ pub use package::{
     PACKAGE_SCHEMA_VERSION, PackageAnnotationRecord, PackageCompanionRecord, PackageDigestManifest,
     PackageFileReference, PackageManifest, PackageSubmission, PackageSummary,
     annotations_to_json_string, build_full_package_files, companion_metadata_to_json_string,
-    validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
-    write_package_files,
+    read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
+    validate_content_manifest, write_package_files,
 };
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{

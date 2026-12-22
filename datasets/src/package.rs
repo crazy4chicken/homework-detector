@@ -1172,3 +1172,67 @@ pub fn write_package_files(
     }
     Ok(())
 }
+
+/// Read all regular files below a package root without following symlinks.
+///
+/// Paths are returned as canonical `/`-separated package-relative names.
+/// All seven root artifacts must be present; semantic JSON validation remains
+/// a separate independent reader step.
+pub fn read_package_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|_| DatasetError::InvalidInput("missing_package_root"))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(DatasetError::InvalidInput("package_root_symlink"));
+    }
+    if !root_meta.is_dir() {
+        return Err(DatasetError::InvalidInput("missing_package_root"));
+    }
+    let mut files = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        let entries = fs::read_dir(&directory)
+            .map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+            if metadata.file_type().is_symlink() {
+                return Err(DatasetError::InvalidInput("symlink_escape"));
+            }
+            if metadata.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                return Err(DatasetError::InvalidInput("unsupported_package_entry"));
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| DatasetError::InvalidInput("unsafe_package_path"))?;
+            let mut parts = Vec::new();
+            for component in relative.components() {
+                let std::path::Component::Normal(part) = component else {
+                    return Err(DatasetError::InvalidInput("unsafe_package_path"));
+                };
+                let part = part
+                    .to_str()
+                    .ok_or(DatasetError::InvalidInput("unsafe_package_path"))?;
+                parts.push(part);
+            }
+            let relative = parts.join("/");
+            if !is_safe_package_path(&relative) {
+                return Err(DatasetError::InvalidInput("unsafe_package_path"));
+            }
+            let bytes =
+                fs::read(&path).map_err(|_| DatasetError::InvalidInput("package_read_failed"))?;
+            files.insert(relative, bytes);
+        }
+    }
+    for required in RESERVED_ROOT_ARTIFACTS {
+        if !files.contains_key(required) {
+            return Err(DatasetError::InvalidInput("missing_package_artifact"));
+        }
+    }
+    Ok(files)
+}

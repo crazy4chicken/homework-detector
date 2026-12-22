@@ -7,7 +7,7 @@ use homework_datasets::{
     MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
     PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
-    build_full_package_files, companion_metadata_to_json_string,
+    build_full_package_files, companion_metadata_to_json_string, read_package_files,
     validate_annotations_and_companion, validate_conflict_resolutions, validate_content_manifest,
     write_package_files,
 };
@@ -757,6 +757,33 @@ fn package_writer_writes_fresh_directory_and_round_trips_bytes() {
     assert_eq!(
         write_package_files(root, &files).unwrap_err(),
         DatasetError::InvalidInput("package_root_exists")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn package_reader_reads_written_files_and_requires_all_root_artifacts() {
+    let root = std::path::Path::new("target/test-package-reader");
+    let _ = fs::remove_dir_all(root);
+    let mut files = BTreeMap::new();
+    for name in [
+        "manifest.json",
+        "annotations.json",
+        "companion_metadata.json",
+        "content_manifest.json",
+        "exchange.json",
+        "split_proof.json",
+        "digests.json",
+    ] {
+        files.insert(name.to_owned(), format!("synthetic {name}").into_bytes());
+    }
+    files.insert("content/a.txt".to_owned(), b"abc".to_vec());
+    assert_eq!(write_package_files(root, &files), Ok(()));
+    assert_eq!(read_package_files(root), Ok(files.clone()));
+    fs::remove_file(root.join("digests.json")).unwrap();
+    assert_eq!(
+        read_package_files(root).unwrap_err(),
+        DatasetError::InvalidInput("missing_package_artifact")
     );
     fs::remove_dir_all(root).unwrap();
 }
