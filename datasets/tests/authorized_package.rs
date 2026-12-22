@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use homework_datasets::{
     CalibrationPart, ConflictResolutionRecord, DatasetError, DatasetScope, DatasetSplitExchange,
     ExampleStratum, Label, MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord,
-    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageManifest,
-    PackageSubmission, Side, Split, SplitExample, SupportingSpan,
+    PackageCompanionRecord, PackageDigestManifest, PackageFileReference, PackageKind,
+    PackageManifest, PackageSubmission, Side, Split, SplitExample, SupportingSpan,
     validate_annotations_and_companion, validate_conflict_resolutions,
 };
 
@@ -37,6 +37,7 @@ fn valid_manifest() -> PackageManifest {
         package_id: "package-fixture-1".to_owned(),
         package_version: "1.0.0".to_owned(),
         schema_version: "1".to_owned(),
+        package_kind: PackageKind::Full,
         ontology_version: "homework-ontology/1".to_owned(),
         scope: authorization(),
         submissions: vec![PackageSubmission {
@@ -409,12 +410,31 @@ fn manifest_json_matches_shared_pilot_package_shape() {
     let manifest = valid_manifest();
     let json = manifest.to_json_string();
     assert!(json.starts_with("{\"schema_version\":\"1\","));
+    assert!(json.contains("\"package_version\":\"1.0.0\",\"package_kind\":\"full\","));
     assert!(json.contains("\"package_id\":\"package-fixture-1\""));
     assert!(json.contains("\"cohort_ids\":[\"cohort-a\"]"));
     assert!(json.contains("\"cross_cohort_authorized\":false"));
-    assert!(json.contains("\"submission_id\":\"submission-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"author_key\":\"author-key-1\",\"files\":[{"));
+    assert!(json.contains("\"submission_id\":\"submission-1\",\"author_key\":\"author-key-1\",\"cohort_id\":\"cohort-a\",\"assignment_id\":\"assignment-1\",\"files\":[{"));
     assert!(json.contains("\"file_id\":\"file-1\",\"path\":\"content/sample.txt\""));
     assert_eq!(manifest.to_json_bytes(), json.as_bytes());
+
+    let mut shuffled_submissions = two_submission_manifest();
+    shuffled_submissions.submissions.reverse();
+    assert_eq!(
+        shuffled_submissions.to_json_string(),
+        two_submission_manifest().to_json_string()
+    );
+    let mut shuffled_files = valid_manifest();
+    let mut first_file = file_reference();
+    first_file.file_id = "file-0".to_owned();
+    first_file.path = "content/a.txt".to_owned();
+    shuffled_files.submissions[0].files.push(first_file);
+    let sorted_files = shuffled_files.clone();
+    shuffled_files.submissions[0].files.reverse();
+    assert_eq!(
+        shuffled_files.to_json_string(),
+        sorted_files.to_json_string()
+    );
 }
 
 #[test]

@@ -150,6 +150,7 @@ pub struct PackageManifest {
     pub package_id: String,
     pub package_version: String,
     pub schema_version: String,
+    pub package_kind: crate::PackageKind,
     pub ontology_version: String,
     pub scope: DatasetScope,
     pub submissions: Vec<PackageSubmission>,
@@ -430,9 +431,10 @@ impl PackageDigestManifest {
 impl PackageSubmission {
     /// Deterministic JSON object for one manifest submission.
     pub fn to_json_string(&self) -> String {
-        let files = self
-            .files
-            .iter()
+        let mut files: Vec<&PackageFileReference> = self.files.iter().collect();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let files = files
+            .into_iter()
             .map(PackageFileReference::to_json_string)
             .collect::<Vec<_>>()
             .join(",");
@@ -441,11 +443,11 @@ impl PackageSubmission {
             None => String::new(),
         };
         format!(
-            "{{\"submission_id\":{},\"cohort_id\":{},\"assignment_id\":{}{},\"files\":[{}]}}",
+            "{{\"submission_id\":{}{},\"cohort_id\":{},\"assignment_id\":{},\"files\":[{}]}}",
             json_quote(&self.submission_id),
+            author_key,
             json_quote(&self.cohort_id),
             json_quote(&self.assignment_id),
-            author_key,
             files
         )
     }
@@ -455,23 +457,26 @@ impl PackageManifest {
     /// Deterministic compact JSON accepted by the shared M1 pilot resolver.
     pub fn to_json_string(&self) -> String {
         let scope = &self.scope;
-        let cohort_ids = scope
-            .cohort_ids
-            .iter()
+        let mut cohort_ids: Vec<&String> = scope.cohort_ids.iter().collect();
+        cohort_ids.sort();
+        let cohort_ids = cohort_ids
+            .into_iter()
             .map(|cohort| json_quote(cohort))
             .collect::<Vec<_>>()
             .join(",");
-        let submissions = self
-            .submissions
-            .iter()
+        let mut submissions: Vec<&PackageSubmission> = self.submissions.iter().collect();
+        submissions.sort_by(|left, right| left.submission_id.cmp(&right.submission_id));
+        let submissions = submissions
+            .into_iter()
             .map(PackageSubmission::to_json_string)
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"ontology_version\":{},\"scope\":{{\"scope_id\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{}}},\"submissions\":[{}]}}",
+            "{{\"schema_version\":{},\"package_id\":{},\"package_version\":{},\"package_kind\":{},\"ontology_version\":{},\"scope\":{{\"scope_id\":{},\"assignment_id\":{},\"cohort_ids\":[{}],\"cross_cohort_authorized\":{}}},\"submissions\":[{}]}}",
             json_quote(&self.schema_version),
             json_quote(&self.package_id),
             json_quote(&self.package_version),
+            json_quote(self.package_kind.as_str()),
             json_quote(&self.ontology_version),
             json_quote(&scope.scope_id),
             json_quote(&scope.assignment_id),
