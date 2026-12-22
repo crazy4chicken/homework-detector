@@ -605,6 +605,17 @@ pub fn decode_package_files(
                 "test_proof_key_in_development_subset",
             ));
         }
+        let referenced_annotations: BTreeSet<&str> = companion
+            .values()
+            .map(|record| record.adjudication_id.as_str())
+            .collect();
+        if decoded_annotations
+            .annotations
+            .keys()
+            .any(|id| !referenced_annotations.contains(id.as_str()))
+        {
+            return Err(DatasetError::InvalidInput("unreferenced_subset_annotation"));
+        }
     }
     crate::package::validate_package_records(
         &manifest,

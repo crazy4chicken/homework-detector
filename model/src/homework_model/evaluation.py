@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from ._canonical import sha256_hex, to_jsonable
-from .calibration import Calibrator
+from .calibration import Calibrator, CalibrationReport, verify_frozen_threshold
 from .dataset import (
     CompanionMetadata,
     CompanionMetadataMap,
@@ -195,6 +195,7 @@ class EvaluationContext:
 
     raw_scores: Mapping[str, float] = field(default_factory=dict)
     strata: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    calibration_strata: Mapping[str, Mapping[str, str]] | None = None
     gold_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
     predicted_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
     file_content_resolver: Callable[[FileContentReference], bytes] | None = None
@@ -209,11 +210,16 @@ class EvaluationContext:
     canonical_pair_ids: Mapping[str, str] = field(default_factory=dict)
     target_precision_available_on_calibration: bool | None = None
     frozen_threshold: FrozenThreshold | None = None
+    exhaustive_reference_complete: bool | None = None
+    exhaustive_reference_mapped_complete: bool | None = None
+    exhaustive_reference_labels_determinate: bool | None = None
+    exhaustive_reference_indeterminate_label_pair_count: int | None = None
     pair_joins: Mapping[str, PairJoin] = field(default_factory=dict)
     not_evaluated_ids: frozenset[str] = field(default_factory=frozenset)
     content_snapshot_digest: str = "unavailable"
     replay_provenance: Mapping[str, str] = field(default_factory=dict)
     input_exclusions: Mapping[str, int] = field(default_factory=dict)
+    evidence_exclusions: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,19 +322,6 @@ def _precision_at_capacity(rows: Sequence[_Ranked], capacity: int) -> float | No
         return None
     top = rows[:capacity]
     return sum(row.target for row in top) / len(top)
-
-
-def _recall_at_fixed_precision(rows: Sequence[_Ranked], target_precision: float) -> float | None:
-    positives = sum(row.target for row in rows)
-    if positives == 0:
-        return None
-    hits = 0
-    best: float | None = None
-    for rank, row in enumerate(rows, 1):
-        hits += row.target
-        if hits / rank >= target_precision:
-            best = hits / positives
-    return best
 
 
 def _recall_at_score_threshold(rows: Sequence[_Ranked], threshold: float) -> float | None:
@@ -448,7 +441,6 @@ def _metric_functions(config: EvaluationConfig) -> Mapping[str, Callable[[Sequen
         "pr_auc": _pr_auc,
         "recall_at_k": lambda rows: _recall_at_k(rows, config.review_budget_k),
         "precision_at_capacity": lambda rows: _precision_at_capacity(rows, config.review_capacity),
-        "recall_at_fixed_precision": lambda rows: _recall_at_fixed_precision(rows, config.fixed_precision),
         "precision_at_k_per_assignment": lambda rows: _per_assignment_top_k(
             rows, config.review_budget_k, recall=False
         ),
@@ -576,13 +568,68 @@ def _unavailable_recall(status: str, n: int = 0) -> dict[str, Any]:
 def _coverage_section(
     context: EvaluationContext,
     examples: Sequence[DatasetExample],
+    eligible_examples: Sequence[DatasetExample],
+    evaluated_count: int,
 ) -> dict[str, Any]:
     ledger = {str(key): int(value) for key, value in context.coverage_ledger.items()}
     section: dict[str, Any] = {"mode": context.mode, "ledger": ledger}
     if context.mode not in ("exhaustive", "candidate", "unknown"):
         raise EvaluationError("mode must be exhaustive, candidate, or unknown", code="invalid_evaluation_mode")
-    if context.mode == "candidate":
-        section["status"] = "incomplete_coverage"
+    section["scoring_coverage"] = {
+        "eligible_examples": len(eligible_examples),
+        "evaluated_examples": evaluated_count,
+        "excluded_examples": len(eligible_examples) - evaluated_count,
+        "status": (
+            "ok"
+            if evaluated_count
+            else ("insufficient_data" if not eligible_examples else "incomplete_coverage")
+        ),
+    }
+    all_ids = {example.example_id for example in examples}
+    eligible_ids = {example.example_id for example in eligible_examples}
+
+    def _reference_flag(name: str, fallback: bool | None) -> bool | None:
+        if name in ledger:
+            return bool(ledger[name])
+        return fallback
+
+    reference_complete = _reference_flag(
+        "exhaustive_reference_complete", context.exhaustive_reference_complete
+    )
+    reference_mapped_complete = _reference_flag(
+        "exhaustive_reference_mapped_complete",
+        context.exhaustive_reference_mapped_complete,
+    )
+    labels_determinate = _reference_flag(
+        "exhaustive_reference_labels_determinate",
+        context.exhaustive_reference_labels_determinate,
+    )
+    indeterminate_label_pair_count = ledger.get(
+        "exhaustive_reference_indeterminate_label_pair_count",
+        context.exhaustive_reference_indeterminate_label_pair_count,
+    )
+    has_reference = (
+        context.exhaustive_reference_ids is not None
+        or context.exhaustive_reference_complete is not None
+        or context.exhaustive_reference_mapped_complete is not None
+        or context.exhaustive_reference_labels_determinate is not None
+        or any(
+            key in ledger
+            for key in (
+                "exhaustive_reference_pair_count",
+                "exhaustive_reference_complete",
+                "exhaustive_reference_mapped_complete",
+                "exhaustive_reference_labels_determinate",
+                "exhaustive_reference_indeterminate_label_pair_count",
+            )
+        )
+    )
+    if context.mode == "candidate" or (
+        context.mode == "exhaustive" and has_reference
+    ):
+        section["status"] = (
+            "incomplete_coverage" if context.mode == "candidate" else "exhaustive"
+        )
         evaluated = (
             None
             if context.candidate_evaluated_ids is None
@@ -593,6 +640,7 @@ def _coverage_section(
             if context.exhaustive_reference_ids is None
             else set(context.exhaustive_reference_ids)
         )
+        unmapped_reference = set() if reference is None else reference - all_ids
         full_pair_denominator = ledger.get("exhaustive_reference_pair_count")
         full_pair_numerator = ledger.get("candidate_evaluated_reference_pair_count")
         if full_pair_denominator is None or full_pair_numerator is None:
@@ -604,6 +652,18 @@ def _coverage_section(
                 )
         elif full_pair_denominator == 0:
             section["recall"] = _unavailable_recall("insufficient_data")
+        elif reference is not None and not reference:
+            section["recall"] = _unavailable_recall("insufficient_data")
+        elif context.mode == "exhaustive" and reference_complete is True:
+            section["recall"] = {
+                "value": 1.0,
+                "ci_low": None,
+                "ci_high": None,
+                "n": 0,
+                "status": "not_applicable",
+            }
+        elif reference_complete is not True or unmapped_reference:
+            section["recall"] = _unavailable_recall("unknown", full_pair_denominator)
         else:
             section["recall"] = {
                 "value": full_pair_numerator / full_pair_denominator,
@@ -612,6 +672,17 @@ def _coverage_section(
                 "n": full_pair_denominator,
                 "status": "ok",
             }
+        section["retrieval_coverage"] = {
+            "reference_pairs": full_pair_denominator,
+            "evaluated_reference_pairs": full_pair_numerator,
+            "reference_examples": None if reference is None else len(reference),
+            "retrieved_examples": None if evaluated is None else len(evaluated),
+            "reference_complete": reference_complete,
+            "reference_mapped_complete": reference_mapped_complete,
+            "reference_labels_determinate": labels_determinate,
+            "indeterminate_label_pair_count": indeterminate_label_pair_count,
+            "status": section["recall"]["status"],
+        }
 
         mapped_positive_reference = (
             set()
@@ -620,12 +691,48 @@ def _coverage_section(
                 example.example_id
                 for example in examples
                 if example.example_id in reference
+                and example.example_id in eligible_ids
                 and example.label == Label.COPYING_POSITIVE
             }
         )
+        labels_gate = (
+            reference_mapped_complete is True
+            and labels_determinate is True
+            and not unmapped_reference
+        )
         full_positive_denominator = ledger.get("exhaustive_reference_positive_count")
         full_positive_numerator = ledger.get("candidate_evaluated_reference_positive_count")
-        if full_positive_denominator is not None or full_positive_numerator is not None:
+        if (
+            context.mode == "exhaustive"
+            and reference_complete is True
+            and labels_gate
+        ):
+            pass
+        elif reference is None:
+            section["copying_positive_recall"] = {
+                "value": None,
+                "n": 0,
+                "status": "unknown",
+            }
+            section["missed_positive_count"] = None
+            section["missed_positive_ids"] = None
+        elif not reference:
+            section["copying_positive_recall"] = {
+                "value": None,
+                "n": 0,
+                "status": "insufficient_data",
+            }
+            section["missed_positive_count"] = 0
+            section["missed_positive_ids"] = ()
+        elif not labels_gate:
+            section["copying_positive_recall"] = {
+                "value": None,
+                "n": full_positive_denominator or 0,
+                "status": "unknown",
+            }
+            section["missed_positive_count"] = None
+            section["missed_positive_ids"] = None
+        elif full_positive_denominator is not None or full_positive_numerator is not None:
             if full_positive_denominator is None or full_positive_numerator is None:
                 section["copying_positive_recall"] = {
                     "value": None,
@@ -656,14 +763,6 @@ def _coverage_section(
                     if evaluated is None
                     else tuple(sorted(mapped_positive_reference - evaluated))
                 )
-        elif reference is None:
-            section["copying_positive_recall"] = {
-                "value": None,
-                "n": 0,
-                "status": "unknown",
-            }
-            section["missed_positive_count"] = None
-            section["missed_positive_ids"] = None
         elif not mapped_positive_reference:
             section["copying_positive_recall"] = {
                 "value": None,
@@ -693,9 +792,19 @@ def _coverage_section(
     elif context.mode == "exhaustive":
         section["status"] = "exhaustive"
         section["recall"] = {"value": 1.0, "ci_low": None, "ci_high": None, "n": 0, "status": "not_applicable"}
+        section["retrieval_coverage"] = {
+            "reference_pairs": None,
+            "evaluated_reference_pairs": None,
+            "status": "not_applicable",
+        }
     else:
         section["status"] = "unknown"
         section["recall"] = _unavailable_recall("unknown")
+        section["retrieval_coverage"] = {
+            "reference_pairs": None,
+            "evaluated_reference_pairs": None,
+            "status": "unknown",
+        }
     return section
 
 
@@ -706,13 +815,51 @@ def _evaluate_evidence(
     *,
     file_resolver: Callable[[FileContentReference], bytes] | None = None,
     pair_joins: Mapping[str, PairJoin] | None = None,
+    skipped_gold_examples: int = 0,
+    evidence_exclusions: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
+    base_exclusions = {
+        str(key): int(value) for key, value in (evidence_exclusions or {}).items()
+    }
+    effective_skipped_gold = max(
+        skipped_gold_examples, int(base_exclusions.get("skipped_gold", 0))
+    )
+
+    def _exclusion_counts(missing_prediction_count: int = 0) -> dict[str, int]:
+        merged = dict(base_exclusions)
+        if missing_prediction_count:
+            merged["missing_prediction_output"] = (
+                merged.get("missing_prediction_output", 0) + missing_prediction_count
+            )
+        if effective_skipped_gold:
+            merged["skipped_gold"] = effective_skipped_gold
+        return merged
+
+    def _unavailable(reason: str, missing_prediction_count: int = 0) -> dict[str, Any]:
+        return {
+            "status": "unavailable",
+            "reason": reason,
+            "excluded_missing_prediction_examples": missing_prediction_count,
+            "excluded_skipped_gold_examples": effective_skipped_gold,
+            "exclusion_reason_counts": _exclusion_counts(missing_prediction_count),
+        }
+
     if not gold_spans and not predicted_spans:
-        return {"status": "unavailable", "reason": "no evidence spans supplied"}
-    if not gold_spans or not predicted_spans:
-        return {"status": "unavailable", "reason": "both gold and predicted spans are required"}
+        return _unavailable("no evidence spans supplied")
+    if not gold_spans:
+        return _unavailable("both gold and predicted spans are required")
     if file_resolver is None:
-        return {"status": "unavailable", "reason": "file-aware authorized content resolver is required"}
+        return _unavailable("file-aware authorized content resolver is required")
+    gold_examples = {example_id for example_id, spans in gold_spans.items() if spans}
+    if not gold_examples:
+        return _unavailable("no gold evidence spans supplied")
+    predicted_present = set(predicted_spans)
+    missing_prediction_examples = sorted(gold_examples - predicted_present)
+    evaluated_gold_ids = gold_examples & predicted_present
+    if not evaluated_gold_ids:
+        return _unavailable(
+            "predicted evidence output is missing", len(missing_prediction_examples)
+        )
     by_id = {example.example_id: example for example in examples}
 
     def _flip(side: str) -> str:
@@ -741,7 +888,7 @@ def _evaluate_evidence(
             return left.content_hash.lower() == right.content_hash.lower()
         return True
 
-    referenced_ids = sorted(set(gold_spans) | set(predicted_spans))
+    referenced_ids = sorted(evaluated_gold_ids | predicted_present)
     total_spans = 0
     valid_offset = 0
     hash_checked = 0
@@ -859,7 +1006,7 @@ def _evaluate_evidence(
     mean_iou = math.fsum(matched_pairs) / matched if matched else None
     combined = valid_offset / total_spans if total_spans else 0.0
     hash_ratio = hash_valid / hash_checked if hash_checked else None
-    return {
+    result = {
         "status": "ok" if total_spans and combined == 1.0 and (hash_ratio in (None, 1.0)) else "failed",
         "total_spans": total_spans,
         "offset_validity": combined,
@@ -875,7 +1022,11 @@ def _evaluate_evidence(
             top_evidence_hits / top_evidence_examples if top_evidence_examples else None
         ),
         "top_evidence_examples": top_evidence_examples,
+        "excluded_missing_prediction_examples": len(missing_prediction_examples),
+        "excluded_skipped_gold_examples": effective_skipped_gold,
+        "exclusion_reason_counts": _exclusion_counts(len(missing_prediction_examples)),
     }
+    return result
 
 def _group_section(rows: Sequence[_Ranked], threshold: float | None, min_group_size: int) -> dict[str, Any]:
     groups: dict[str, list[_Ranked]] = {}
@@ -905,6 +1056,37 @@ def _group_section(rows: Sequence[_Ranked], threshold: float | None, min_group_s
     section["large_group_negatives"] = len(large_negatives)
     section["status"] = "ok"
     return section
+
+
+def _verified_calibration_report(calibrator: Calibrator) -> CalibrationReport | None:
+    report = calibrator.report
+    if report is None or calibrator.quality_status != "verified":
+        return None
+    if report.artifact_id != calibrator.artifact_id:
+        return None
+    if report.artifact_sha256.lower() != calibrator.artifact_sha256.lower():
+        return None
+    return report
+
+
+def _resolve_frozen_threshold(
+    calibrator: Calibrator | None,
+    threshold: FrozenThreshold | None,
+) -> tuple[FrozenThreshold | None, str | None]:
+    if threshold is None:
+        return None, "no_verified_frozen_threshold"
+    if calibrator is None:
+        raise EvaluationError(
+            "frozen threshold requires a verified calibration artifact and quality report",
+            code="frozen_threshold_provenance_mismatch",
+        )
+    try:
+        verified = verify_frozen_threshold(calibrator, threshold)
+    except EvaluationError as exc:
+        if exc.code == "calibration_quality_unavailable":
+            return None, exc.code
+        raise
+    return verified, None
 
 
 class ModelEvaluator:
@@ -964,14 +1146,19 @@ class ModelEvaluator:
         if calibrator is None:
             return {"status": "not_configured"}
         artifact = calibrator.artifact
-        report = calibrator.report
+        report = _verified_calibration_report(calibrator)
+        calibration_strata = (
+            self._context.calibration_strata
+            if self._context.calibration_strata is not None
+            else self._context.strata
+        )
         status_counts: dict[str, int] = {"calibrated": 0, "uncalibrated": 0, "fully_explained": 0}
         for example in examples:
             if example.label == Label.UNCERTAIN:
                 continue
             outcome = calibrator.calibrate(
                 scores[example.example_id],
-                stratum=self._context.strata.get(example.example_id),
+                stratum=calibration_strata.get(example.example_id),
                 fully_explained=example.example_id in self._context.fully_explained_ids,
             )
             status_counts[outcome.status] = status_counts.get(outcome.status, 0) + 1
@@ -982,6 +1169,7 @@ class ModelEvaluator:
             "base_rate": artifact.base_rate,
             "artifact_id": artifact.artifact_id,
             "artifact_sha256": calibrator.artifact_sha256,
+            "quality_verified": report is not None,
             "stratum_names": list(artifact.stratum_names),
             "support_records": [record.to_dict() for record in artifact.support_records],
             "applicability_domain": {key: [low, high] for key, low, high in artifact.applicability},
@@ -1060,6 +1248,13 @@ class ModelEvaluator:
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 raise EvaluationError("input exclusion counts must be non-negative integers", code="invalid_exclusions")
             exclusions[reason] = exclusions.get(reason, 0) + count
+        evidence_exclusions: dict[str, int] = {}
+        for reason, count in (self._context.evidence_exclusions or {}).items():
+            if not isinstance(reason, str) or not reason:
+                raise EvaluationError("evidence exclusion reasons must be non-empty strings", code="invalid_exclusions")
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise EvaluationError("evidence exclusion counts must be non-negative integers", code="invalid_exclusions")
+            evidence_exclusions[reason] = evidence_exclusions.get(reason, 0) + count
         eligible_examples: list[DatasetExample] = []
         for example in examples:
             if example.label == Label.UNCERTAIN:
@@ -1100,118 +1295,109 @@ class ModelEvaluator:
 
         metrics = _primary_metrics(rows, config)
         precision_available = self._context.target_precision_available_on_calibration
-        if precision_available is False:
-            previous = metrics["recall_at_fixed_precision"]
-            metrics["recall_at_fixed_precision"] = MetricEstimate(
-                value=None,
-                ci_low=None,
-                ci_high=None,
-                n=previous.n,
-                status="unavailable_on_calibration",
-                bootstrap_draws=0,
-                valid_draws=0,
-            )
-        recall_target = metrics["recall_at_fixed_precision"]
+        frozen_threshold = self._context.frozen_threshold
+        verified_threshold, threshold_reason = _resolve_frozen_threshold(
+            self._calibrator, frozen_threshold
+        )
         fallback_to = [
             "average_precision",
             "precision_at_k_per_assignment",
             "recall_at_k_per_assignment",
         ]
-        if precision_available is False:
-            precision_target = {
-                "target_precision": config.fixed_precision,
-                "recall_at_target_precision": None,
-                "status": "unavailable_on_calibration",
-                "fallback_to": fallback_to,
-                "fallback_output": "ordinal_uncalibrated_only",
-            }
-        elif recall_target.value is not None:
-            precision_target = {
-                "target_precision": config.fixed_precision,
-                "recall_at_target_precision": recall_target.value,
-                "status": "met",
-                "fallback_to": [],
-                "fallback_output": None,
-            }
-        elif precision_available is True:
-            precision_target = {
-                "target_precision": config.fixed_precision,
-                "recall_at_target_precision": None,
-                "status": "target_unmet",
-                "fallback_to": [],
-                "fallback_output": None,
-            }
-        else:
-            precision_target = {
-                "target_precision": config.fixed_precision,
-                "recall_at_target_precision": None,
-                "status": "unavailable",
-                "fallback_to": fallback_to,
-                "fallback_output": None,
-            }
-
-        frozen_threshold = self._context.frozen_threshold
-        if frozen_threshold is not None:
-            calibrator = self._calibrator
-            report = calibrator.report if calibrator is not None else None
-            verified = (
-                calibrator is not None
-                and report is not None
-                and calibrator.artifact_id == frozen_threshold.calibration_artifact_id
-                and calibrator.artifact_sha256 == frozen_threshold.calibration_artifact_sha256
-                and report.artifact_id == frozen_threshold.calibration_artifact_id
-                and report.artifact_sha256 == frozen_threshold.calibration_artifact_sha256
-                and report.quality.status == "ok"
-                and report.support.get("global") is not None
-                and report.support["global"].supported
-            )
-            if not verified:
-                precision_target = {
-                    "target_precision": frozen_threshold.target_precision,
-                    "raw_score_threshold": frozen_threshold.raw_score_threshold,
-                    "calibration_artifact_id": frozen_threshold.calibration_artifact_id,
-                    "calibration_artifact_sha256": frozen_threshold.calibration_artifact_sha256,
-                    "recall_at_target_precision": None,
-                    "precision_at_target_precision": None,
-                    "status": "unavailable",
-                    "fallback_to": fallback_to,
-                    "fallback_output": None,
-                }
-                frozen_threshold = None
-        if frozen_threshold is not None:
+        if verified_threshold is not None and precision_available is not False:
             recall_at_threshold = _estimate(
                 rows,
                 lambda resampled: _recall_at_score_threshold(
-                    resampled, frozen_threshold.raw_score_threshold
+                    resampled, verified_threshold.raw_score_threshold
                 ),
                 config,
             )
             precision_at_threshold = _estimate(
                 rows,
                 lambda resampled: _precision_at_score_threshold(
-                    resampled, frozen_threshold.raw_score_threshold
+                    resampled, verified_threshold.raw_score_threshold
                 ),
                 config,
             )
             metrics["recall_at_target_precision"] = recall_at_threshold
             metrics["precision_at_target_precision"] = precision_at_threshold
+            metrics["recall_at_fixed_precision"] = recall_at_threshold
             if recall_at_threshold.value is None or precision_at_threshold.value is None:
                 frozen_status = "unavailable"
-            elif precision_at_threshold.value >= frozen_threshold.target_precision:
+                frozen_reason = (
+                    "recall_at_threshold_unavailable"
+                    if recall_at_threshold.value is None
+                    else "precision_at_threshold_unavailable"
+                )
+            elif precision_at_threshold.value >= verified_threshold.target_precision:
                 frozen_status = "met"
+                frozen_reason = None
             else:
                 frozen_status = "target_unmet"
+                frozen_reason = None
             precision_target = {
-                "target_precision": frozen_threshold.target_precision,
-                "raw_score_threshold": frozen_threshold.raw_score_threshold,
-                "calibration_artifact_id": frozen_threshold.calibration_artifact_id,
-                "calibration_artifact_sha256": frozen_threshold.calibration_artifact_sha256,
+                "target_precision": verified_threshold.target_precision,
+                "raw_score_threshold": verified_threshold.raw_score_threshold,
+                "calibration_artifact_id": verified_threshold.calibration_artifact_id,
+                "calibration_artifact_sha256": verified_threshold.calibration_artifact_sha256,
                 "recall_at_target_precision": recall_at_threshold.value,
                 "precision_at_target_precision": precision_at_threshold.value,
                 "status": frozen_status,
                 "fallback_to": fallback_to if frozen_status == "unavailable" else [],
                 "fallback_output": None,
             }
+            if frozen_reason is not None:
+                precision_target["reason"] = frozen_reason
+        else:
+            if precision_available is False:
+                unavailable_status = "unavailable_on_calibration"
+                unavailable_reason = "calibration_target_unavailable"
+                fallback_output = "ordinal_uncalibrated_only"
+            elif threshold_reason in (
+                "calibration_quality_unavailable",
+                "calibration_support_unavailable",
+            ):
+                unavailable_status = "unavailable"
+                unavailable_reason = threshold_reason
+                fallback_output = "ordinal_uncalibrated_only"
+            else:
+                unavailable_status = "unavailable"
+                unavailable_reason = threshold_reason or "no_verified_frozen_threshold"
+                fallback_output = None
+            unavailable_estimate = MetricEstimate(
+                value=None,
+                ci_low=None,
+                ci_high=None,
+                n=len(rows),
+                status=unavailable_status,
+                bootstrap_draws=0,
+                valid_draws=0,
+            )
+            metrics["recall_at_fixed_precision"] = unavailable_estimate
+            if frozen_threshold is not None:
+                metrics["recall_at_target_precision"] = unavailable_estimate
+                metrics["precision_at_target_precision"] = unavailable_estimate
+            precision_target = {
+                "target_precision": (
+                    verified_threshold.target_precision
+                    if verified_threshold is not None
+                    else config.fixed_precision
+                ),
+                "recall_at_target_precision": None,
+                "status": unavailable_status,
+                "fallback_to": fallback_to,
+                "fallback_output": fallback_output,
+                "reason": unavailable_reason,
+            }
+            if verified_threshold is not None:
+                precision_target.update(
+                    {
+                        "raw_score_threshold": verified_threshold.raw_score_threshold,
+                        "calibration_artifact_id": verified_threshold.calibration_artifact_id,
+                        "calibration_artifact_sha256": verified_threshold.calibration_artifact_sha256,
+                        "precision_at_target_precision": None,
+                    }
+                )
 
         slice_values: dict[str, set[str]] = {}
         for example in eligible_examples:
@@ -1228,16 +1414,22 @@ class ModelEvaluator:
                     if str(self._context.strata.get(row.example_id, {}).get(name, "")) == value
                 ]
                 subset_metrics = _primary_metrics(subset, config)
-                if frozen_threshold is not None:
-                    recall_value = _recall_at_score_threshold(subset, frozen_threshold.raw_score_threshold)
-                    precision_value = _precision_at_score_threshold(subset, frozen_threshold.raw_score_threshold)
-                    subset_metrics["recall_at_target_precision"] = MetricEstimate(
+                if verified_threshold is not None and precision_available is not False:
+                    recall_value = _recall_at_score_threshold(
+                        subset, verified_threshold.raw_score_threshold
+                    )
+                    precision_value = _precision_at_score_threshold(
+                        subset, verified_threshold.raw_score_threshold
+                    )
+                    recall_estimate = MetricEstimate(
                         value=recall_value,
                         ci_low=None,
                         ci_high=None,
                         n=len(subset),
                         status="ok" if recall_value is not None else "insufficient_data",
                     )
+                    subset_metrics["recall_at_target_precision"] = recall_estimate
+                    subset_metrics["recall_at_fixed_precision"] = recall_estimate
                     subset_metrics["precision_at_target_precision"] = MetricEstimate(
                         value=precision_value,
                         ci_low=None,
@@ -1245,6 +1437,18 @@ class ModelEvaluator:
                         n=len(subset),
                         status="ok" if precision_value is not None else "insufficient_data",
                     )
+                else:
+                    unavailable_slice = MetricEstimate(
+                        value=None,
+                        ci_low=None,
+                        ci_high=None,
+                        n=len(subset),
+                        status=precision_target["status"],
+                    )
+                    subset_metrics["recall_at_fixed_precision"] = unavailable_slice
+                    if frozen_threshold is not None:
+                        subset_metrics["recall_at_target_precision"] = unavailable_slice
+                        subset_metrics["precision_at_target_precision"] = unavailable_slice
                 slices[name][value] = subset_metrics
 
         threshold = _capacity_threshold(rows, config.review_capacity)
@@ -1288,6 +1492,23 @@ class ModelEvaluator:
         if self._calibrator is not None:
             provenance["calibrator_artifact_id"] = self._calibrator.artifact_id
             provenance["calibrator_artifact_sha256"] = self._calibrator.artifact_sha256
+            provenance["calibration_quality_status"] = str(self._calibrator.quality_status)
+            if _verified_calibration_report(self._calibrator) is not None:
+                provenance["calibration_report_sha256"] = str(self._calibrator.report_sha256)
+        threshold_provenance = verified_threshold
+        if threshold_provenance is not None:
+            provenance["frozen_threshold_raw_score_threshold"] = str(
+                threshold_provenance.raw_score_threshold
+            )
+            provenance["frozen_threshold_target_precision"] = str(
+                threshold_provenance.target_precision
+            )
+            provenance["frozen_threshold_artifact_id"] = threshold_provenance.calibration_artifact_id
+            provenance["frozen_threshold_artifact_sha256"] = (
+                threshold_provenance.calibration_artifact_sha256
+            )
+            for key, value in threshold_provenance.provenance.items():
+                provenance[f"frozen_threshold_{key}"] = str(value)
         provenance["bootstrap_seed"] = str(config.bootstrap_seed)
         provenance["bootstrap_resamples"] = str(config.bootstrap_resamples)
         provenance["confidence_level"] = str(config.confidence_level)
@@ -1303,6 +1524,11 @@ class ModelEvaluator:
                 example for example in coverage_examples if example.example_id in retrieved_ids
             ]
         evidence_ids = {example.example_id for example in retrieved_examples}
+        skipped_gold_examples = sum(
+            1
+            for example_id, spans in self._context.gold_spans.items()
+            if spans and example_id not in evidence_ids
+        )
         evidence_gold = {key: value for key, value in self._context.gold_spans.items() if key in evidence_ids}
         evidence_predicted = {key: value for key, value in self._context.predicted_spans.items() if key in evidence_ids}
         compute_cost = {
@@ -1336,9 +1562,13 @@ class ModelEvaluator:
                 evidence_predicted,
                 file_resolver=self._context.file_content_resolver,
                 pair_joins=self._context.pair_joins,
+                skipped_gold_examples=skipped_gold_examples,
+                evidence_exclusions=evidence_exclusions,
             ),
             groups=_group_section(rows, threshold, config.min_group_size),
-            coverage=_coverage_section(self._context, coverage_examples),
+            coverage=_coverage_section(
+                self._context, examples, coverage_examples, len(rows)
+            ),
             synthetic_accounting=synthetic_accounting,
             ablations=ablations,
             ablation_matrix_missing=missing,

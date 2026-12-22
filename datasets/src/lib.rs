@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-mod adapter;
 mod bundle;
 mod canonical;
 mod fixture;
@@ -16,6 +15,7 @@ mod ingestor;
 mod json;
 mod near_duplicate;
 mod package;
+mod projection;
 mod reader;
 mod report;
 mod resolver;
@@ -24,13 +24,9 @@ pub(crate) mod sha256;
 mod splitter;
 mod validation;
 
-pub use adapter::{
-    project_package_to_bundle, project_package_to_bundle_and_resolver,
-    verify_projected_bundle_against_package,
-};
 pub use bundle::{
     ContentManifest, ContentManifestEntry, EvaluationBundle, ExampleStratum, HeldOutUnitKind,
-    SplitProof,
+    PACKAGE_PROJECTION_VERSION, PackageProjection, PackageProofBinding, SplitProof,
 };
 pub use canonical::EvaluationArtifactDigests;
 pub use fixture::{DevelopmentFixture, FixtureManifest, GenerationProvenance};
@@ -48,6 +44,10 @@ pub use package::{
     validate_content_manifest, validate_package_records, verify_package_digests,
     write_package_files,
 };
+pub use projection::{
+    PackageProjectionMode, ProjectedPackage, project_decoded_package,
+    project_development_package_files, project_package_files,
+};
 pub use reader::{
     DecodedAnnotations, DecodedPackage, build_development_subset_files, decode_annotations_json,
     decode_companion_metadata_json, decode_content_manifest_json, decode_exchange_json,
@@ -59,8 +59,8 @@ pub use report::{
 };
 pub use resolver::{
     AccessDecision, AuthorizedContentResolver, ByteRange, ContentAccessLogEntry, ContentRequest,
-    InMemoryAuthorizedContentResolver, ResolvedContent, StoredContentFile, StoredExampleContent,
-    is_safe_package_path,
+    InMemoryAuthorizedContentResolver, PackageAuthorizedContentResolver, ResolvedContent,
+    StoredContentFile, StoredExampleContent, is_safe_package_path,
 };
 mod unicode_tables;
 pub use run::{EvaluationRunPlan, EvaluationRunRecord, EvaluationRunStatus};
@@ -70,51 +70,6 @@ pub use splitter::{
 
 pub const NEAR_DUPLICATE_VERSION: &str = "homework-datasets/near-duplicate/v1";
 pub const GROUPED_SPLIT_POLICY_VERSION: &str = "grouped-split/1";
-pub const PACKAGE_PROJECTION_VERSION: &str = "homework-datasets/package-projection/v1";
-pub(crate) const PACKAGE_PROJECTION_DOMAIN: &str = "homework-datasets/package-projection-id/v1\n";
-
-/// Caller mode for a package-to-bundle projection and its content resolver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackageProjectionMode {
-    /// B-controlled evaluation over a validated full package, including its
-    /// held-out `test` split.
-    FullEvaluation,
-    /// Development-only access over a validated `development_subset` package;
-    /// `test` rows and test content access are refused.
-    DevelopmentOnly,
-}
-
-impl PackageProjectionMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FullEvaluation => "full_evaluation",
-            Self::DevelopmentOnly => "development_only",
-        }
-    }
-}
-
-/// Provenance binding between a verified original package and the separate
-/// projection identity of an adapter-produced `EvaluationBundle`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageProjectionBinding {
-    pub projection_version: String,
-    pub projection_mode: PackageProjectionMode,
-    pub package_id: String,
-    pub package_version: String,
-    pub package_sha256: String,
-    /// SHA-256 of the exact original `split_proof.json` bytes.
-    pub split_proof_sha256: String,
-    pub package_kind: PackageKind,
-    pub source_package_sha256: Option<String>,
-    pub source_split_proof_sha256: Option<String>,
-    pub exchange_sha256: String,
-    pub metadata_sha256: String,
-    pub adjudication_sha256: String,
-    pub content_manifest_sha256: String,
-    /// Domain-separated linked projection identity over the projected bundle
-    /// fields and the original package/proof binding.
-    pub projection_sha256: String,
-}
 
 /// Package scope kind recorded in the split proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

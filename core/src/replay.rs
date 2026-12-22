@@ -180,8 +180,7 @@ fn comparison_mode_label(mode: ComparisonMode) -> &'static str {
 }
 
 /// Deterministic canonical grouping of submissions that share one non-empty
-/// pseudonymous author key. Private author keys never enter the context; only
-/// the effective multi-submission member sets are retained.
+/// author key. Only the effective multi-submission member sets are retained.
 fn canonical_author_groups<'a>(
     entries: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
 ) -> Vec<AuthorGroup> {
@@ -212,9 +211,6 @@ fn canonical_author_groups<'a>(
 }
 
 /// Effective author grouping of one analysis context.
-///
-/// Only the member submission identifiers are exposed; the private author key
-/// that produced the grouping is never retained in this output type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorGroup {
     pub submission_ids: Vec<Id>,
@@ -1460,7 +1456,7 @@ pub enum ReplayMismatchClass {
     InvalidNumericValue,
 }
 
-/// Redacted mismatch diagnostic; IDs and a static detail never include content.
+/// Mismatch diagnostic with a typed class, IDs, and a static detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayMismatch {
     pub class: ReplayMismatchClass,

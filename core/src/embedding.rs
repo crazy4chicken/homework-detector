@@ -11,9 +11,8 @@
 //! result with loaded artifact provenance without calling Python). Returned
 //! chunk IDs, order, vector dimension, and finite `f32` values are verified on
 //! every batch. Python model errors preserve their stable `code` and category
-//! with redacted messages; non-model exceptions become
-//! `unexpected_python_exception` / `model_internal` with a fixed redacted
-//! message.
+//! with static messages; non-model exceptions become
+//! `unexpected_python_exception` / `model_internal` with a fixed diagnostic.
 //!
 //! The currently available synthetic linear scorer is loaded and usable only
 //! for adapter interface and numerical parity checks through the inherent
@@ -257,7 +256,7 @@ impl EmbeddedModel {
     /// encoder. Zero chunks returns an empty ordered result with loaded
     /// artifact provenance. Chunk IDs, order, dimension, and finite `f32`
     /// components are verified across every batch; any mismatch fails the
-    /// whole call with a typed redacted error.
+    /// whole call with a typed error.
     pub fn encode_chunks(&self, chunks: &[Chunk]) -> Result<EncodingResult, ModelError> {
         validate_chunk_sequence(chunks)?;
         if chunks.is_empty() {

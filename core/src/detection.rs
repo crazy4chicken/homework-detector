@@ -40,7 +40,7 @@ pub struct GroupSummary {
     pub threshold_policy_version: String,
 }
 
-/// Audited action classes; records must not include raw submission content.
+/// Audited action classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditAction {
     RunCreated,
@@ -77,11 +77,11 @@ pub struct RunArtifact {
     pub audit_log: Vec<AuditRecord>,
 }
 
-/// Run-level failure with a redacted diagnostic.
+/// Run-level failure with a diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectionError {
     pub code: String,
-    /// Redacted diagnostic; must not contain submission content.
+    /// Diagnostic; must not expose secrets or credentials.
     pub message: String,
 }
 

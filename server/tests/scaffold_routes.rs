@@ -508,10 +508,6 @@ fn server_cli_rejects_invalid_flags_and_non_loopback_addresses() {
             "--web-dir 路径不能为空",
         ),
         (
-            vec!["--bind", "127.0.0.1:0", "--db-key-file", "key"],
-            "未知参数",
-        ),
-        (
             vec!["--bind", "127.0.0.1:0", "--unknown"],
             "未知参数",
         ),

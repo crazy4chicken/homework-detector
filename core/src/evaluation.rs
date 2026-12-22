@@ -14,6 +14,7 @@ use homework_datasets::{
     DatasetScope, EvaluationBundle, ExampleMetadata, ExampleStratum, Label as DatasetLabel,
     Side as ExchangeSide, Split, SplitExample, SplitProof,
 };
+pub use homework_datasets::{PACKAGE_PROJECTION_VERSION, PackageProjection, PackageProofBinding};
 use sha2::{Digest, Sha256 as Hasher};
 
 use crate::ComparisonMode;
@@ -199,6 +200,9 @@ pub struct EvaluationInput<'a> {
     pub pipeline_version: &'a str,
     pub handoff_version: &'a str,
     pub split_proof: &'a SplitProof,
+    /// Verified linked projection provenance from a package adapter; `None` for
+    /// legacy natively sealed bundles.
+    pub package_projection: Option<&'a PackageProjection>,
     pub examples: Vec<EvaluationExample<'a>>,
     pub metadata: BTreeMap<&'a str, &'a ExampleMetadata>,
     pub strata: BTreeMap<&'a str, &'a ExampleStratum>,
@@ -223,12 +227,29 @@ pub struct EvaluationInput<'a> {
     /// Full reference pair count whose canonical pair status is post-budget
     /// `evaluated` or `partial`.
     pub candidate_evaluated_reference_pair_count: Option<usize>,
-    /// Full reference pair count that is copying-positive under the selected
-    /// split's exchange labels.
+    /// Count of reference pairs with a determinate copying-positive exchange
+    /// label. This is a complete positive denominator only when
+    /// `exhaustive_reference_labels_determinate` is `Some(true)`.
     pub exhaustive_reference_positive_count: Option<usize>,
-    /// Copying-positive full reference pair count whose canonical pair status is
-    /// post-budget `evaluated` or `partial`.
+    /// Determinate copying-positive reference pair count whose canonical pair
+    /// status is post-budget `evaluated` or `partial`. A complete numerator
+    /// only when `exhaustive_reference_labels_determinate` is `Some(true)`.
     pub candidate_evaluated_reference_positive_count: Option<usize>,
+    /// Whether the reference pair set equals every eligible pair of the
+    /// prepared run. `None` when no reference is present; `Some(false)` for an
+    /// eligible subset; `Some(true)` only for complete eligible membership.
+    pub exhaustive_reference_complete: Option<bool>,
+    /// Whether every reference pair identifier maps to at least one exchange
+    /// example in the selected split. `None` when no reference is present.
+    pub exhaustive_reference_mapped_complete: Option<bool>,
+    /// Whether every reference pair has a single determinate (non-`uncertain`)
+    /// exchange label with no label conflict. `Some(false)` when any reference
+    /// pair is unmapped, `uncertain`, or maps to conflicting labels; `None`
+    /// when no reference is present.
+    pub exhaustive_reference_labels_determinate: Option<bool>,
+    /// Count of mapped reference pairs whose exchange labels are `uncertain`
+    /// or conflicting. `None` when no reference is present.
+    pub exhaustive_reference_indeterminate_label_pair_count: Option<usize>,
     /// Exact caller-supplied reference membership bound by the pipeline;
     /// `None` means no explicit reference was supplied (candidate unknown or
     /// exhaustive implicit complete enumeration).
@@ -243,30 +264,151 @@ type FileCheckKey<'a> = (&'a str, ExchangeSide, &'a str, &'a str);
 /// Key for one resolved, manifest-verified span file reference.
 pub(crate) type VerifiedContentKey = (String, ExchangeSide, String, String);
 
-/// Preflight split isolation for a prepared run population and a sealed
-/// evaluation bundle. Call this before `run_pipeline` in an integrated runner;
-/// the projection also calls it before reading evidence or outcomes.
+/// Preflight for the development evaluation adapter. Call this before
+/// `run_pipeline` and before any content resolution; the projection also calls
+/// it before reading evidence or outcomes. It never resolves content.
 ///
-/// Rejects an empty selected split (`evaluation_split_empty`), invalid bundle
-/// sealing/schema (`evaluation_bundle_invalid`), and any prepared population
-/// submission that the bundle exchange knows is assigned to a split other than
-/// `split` (`evaluation_off_split_submission`). Unknown submissions that have
-/// no bundle exchange row are not classified by the bundle and are allowed.
-pub fn verify_evaluation_split_isolation(
+/// This adapter is limited to verified `train` and `calibration` split inputs.
+/// It rejects a `test` split and any `test` exchange row
+/// (`evaluation_test_split_rejected`), invalid bundle sealing, proof, or linked
+/// projection provenance (`evaluation_bundle_invalid`), scope mismatches
+/// (`evaluation_scope_mismatch`), an empty selected split
+/// (`evaluation_split_empty`), prepared population submissions that are
+/// unassigned in the bundle (`evaluation_unassigned_submission`) or assigned to
+/// another split (`evaluation_off_split_submission`), invalid scoped joins
+/// (`evaluation_join_invalid`), missing example metadata
+/// (`evaluation_metadata_invalid`), content manifest or gold span file
+/// bindings (`evaluation_content_manifest_mismatch`,
+/// `evaluation_span_file_mismatch`), snapshot digest drift
+/// (`evaluation_snapshot_mismatch`), and invalid supplied recall references
+/// (`evaluation_reference_mismatch`).
+pub fn verify_evaluation_preflight(
+    prepared: &PreparedRun,
+    bundle: &EvaluationBundle,
+    split: Split,
+    recall_reference: Option<&ExhaustiveRecallReference>,
+) -> Result<(), DetectionError> {
+    let input_snapshot_sha256 = verify_prepared_snapshot(prepared)?;
+    preflight_evaluation(
+        prepared,
+        bundle,
+        split,
+        recall_reference,
+        input_snapshot_sha256,
+    )
+}
+
+fn preflight_evaluation(
+    prepared: &PreparedRun,
+    bundle: &EvaluationBundle,
+    split: Split,
+    recall_reference: Option<&ExhaustiveRecallReference>,
+    input_snapshot_sha256: &str,
+) -> Result<(), DetectionError> {
+    verify_bundle_provenance(bundle)?;
+    if split == Split::Test
+        || bundle
+            .exchange
+            .examples
+            .iter()
+            .any(|row| row.split == Split::Test)
+    {
+        return Err(evaluation_error(
+            "evaluation_test_split_rejected",
+            "development evaluation adapter accepts only train and calibration splits and rejects test data",
+        ));
+    }
+    verify_bundle_run_scope(prepared, bundle)?;
+
+    let selected_rows: Vec<&SplitExample> = bundle
+        .exchange
+        .examples
+        .iter()
+        .filter(|row| row.split == split)
+        .collect();
+    if selected_rows.is_empty() {
+        return Err(evaluation_error(
+            "evaluation_split_empty",
+            "evaluation split has no exchange examples in the bundle",
+        ));
+    }
+
+    verify_submission_assignment(prepared, bundle, split)?;
+    let join = build_selected_join(prepared, bundle, &selected_rows, input_snapshot_sha256)?;
+    verify_selected_bindings(prepared, bundle, &selected_rows, &join)?;
+    validate_caller_reference(prepared, recall_reference, input_snapshot_sha256)?;
+    Ok(())
+}
+
+fn verify_prepared_snapshot(run: &PreparedRun) -> Result<&str, DetectionError> {
+    let verified_snapshot = run.verify_input_snapshot_sha256().map_err(|_| {
+        evaluation_error(
+            "evaluation_snapshot_mismatch",
+            "prepared run snapshot digest does not verify",
+        )
+    })?;
+    let input_snapshot_sha256 = run.versions().input_snapshot_sha256.as_str();
+    if verified_snapshot.as_str() != input_snapshot_sha256 {
+        return Err(evaluation_error(
+            "evaluation_snapshot_mismatch",
+            "verified snapshot digest does not match the prepared run version manifest",
+        ));
+    }
+    Ok(input_snapshot_sha256)
+}
+
+fn verify_bundle_provenance(bundle: &EvaluationBundle) -> Result<(), DetectionError> {
+    bundle
+        .verify_linked_projection()
+        .map_err(evaluation_bundle_error)?;
+    Ok(())
+}
+
+fn verify_bundle_run_scope(
+    run: &PreparedRun,
+    bundle: &EvaluationBundle,
+) -> Result<(), DetectionError> {
+    if bundle.scope.assignment_id.as_str() != run.scope().assignment_id.as_str() {
+        return Err(evaluation_error(
+            "evaluation_scope_mismatch",
+            "bundle assignment does not match the prepared run scope",
+        ));
+    }
+    let mut bundle_cohorts: Vec<&str> =
+        bundle.scope.cohort_ids.iter().map(String::as_str).collect();
+    bundle_cohorts.sort_unstable();
+    bundle_cohorts.dedup();
+    let mut run_cohorts: Vec<&str> = run
+        .scope()
+        .included_cohort_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    run_cohorts.sort_unstable();
+    run_cohorts.dedup();
+    if bundle_cohorts != run_cohorts {
+        return Err(evaluation_error(
+            "evaluation_scope_mismatch",
+            "bundle cohort set does not match the prepared run scope",
+        ));
+    }
+    let run_cross_cohort_authorized = run.scope().cross_cohort_authorization_id.is_some();
+    if bundle.scope.cross_cohort_authorized != run_cross_cohort_authorized {
+        return Err(evaluation_error(
+            "evaluation_scope_mismatch",
+            "bundle cross-cohort authorization does not match the prepared run scope",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_submission_assignment(
     prepared: &PreparedRun,
     bundle: &EvaluationBundle,
     split: Split,
 ) -> Result<(), DetectionError> {
-    bundle
-        .verify_split_proof_hashes()
-        .map_err(evaluation_bundle_error)?;
-
     let mut submission_split: BTreeMap<&str, Split> = BTreeMap::new();
-    let mut has_selected_split = false;
     for row in &bundle.exchange.examples {
-        if row.split == split {
-            has_selected_split = true;
-        }
         for submission_id in [row.left_id.as_str(), row.right_id.as_str()] {
             match submission_split.get(submission_id) {
                 Some(existing) if *existing != row.split => {
@@ -281,23 +423,274 @@ pub fn verify_evaluation_split_isolation(
             }
         }
     }
-    if !has_selected_split {
-        return Err(evaluation_error(
-            "evaluation_split_empty",
-            "evaluation split has no exchange examples in the bundle",
-        ));
-    }
+    let bundle_cohorts: BTreeSet<&str> =
+        bundle.scope.cohort_ids.iter().map(String::as_str).collect();
     for submission in prepared.submissions() {
-        if let Some(assigned) = submission_split.get(submission.submission_id()) {
-            if *assigned != split {
+        let Some(assigned) = submission_split.get(submission.submission_id()) else {
+            return Err(evaluation_error(
+                "evaluation_unassigned_submission",
+                "prepared run contains a submission unassigned in the evaluation bundle exchange",
+            ));
+        };
+        if *assigned != split {
+            return Err(evaluation_error(
+                "evaluation_off_split_submission",
+                "prepared run population contains a submission assigned to a different evaluation split",
+            ));
+        }
+        if !bundle_cohorts.contains(submission.cohort_id()) {
+            return Err(evaluation_error(
+                "evaluation_scope_mismatch",
+                "prepared run contains a submission whose cohort is outside the evaluation bundle scope",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_selected_join<'a>(
+    prepared: &PreparedRun,
+    bundle: &EvaluationBundle,
+    selected_rows: &[&'a SplitExample],
+    input_snapshot_sha256: &str,
+) -> Result<DatasetPairJoin, DetectionError> {
+    let exchange_rows: Vec<DatasetExchangeRow> = selected_rows
+        .iter()
+        .map(|row| DatasetExchangeRow {
+            example_id: row.example_id.clone(),
+            left_id: row.left_id.clone(),
+            right_id: row.right_id.clone(),
+            label: core_label(row.label),
+            split: core_split(row.split),
+            source_group_id: row.source_group_id.clone(),
+        })
+        .collect();
+    let join = DatasetPairJoin::from_prepared(prepared, &exchange_rows).map_err(|_| {
+        evaluation_error(
+            "evaluation_join_invalid",
+            "dataset exchange rows do not form a valid scoped join to the prepared run",
+        )
+    })?;
+    join.verify_prepared_scope(prepared).map_err(|_| {
+        evaluation_error(
+            "evaluation_join_invalid",
+            "dataset join scope does not verify against the prepared run",
+        )
+    })?;
+    join.verify_scope(
+        input_snapshot_sha256,
+        bundle.scope.assignment_id.as_str(),
+        &bundle.scope.cohort_ids,
+    )
+    .map_err(|_| {
+        evaluation_error(
+            "evaluation_scope_mismatch",
+            "dataset join scope does not match the bundle scope",
+        )
+    })?;
+    Ok(join)
+}
+
+fn selected_manifest_by_example_side<'a>(
+    bundle: &'a EvaluationBundle,
+    selected_rows: &[&'a SplitExample],
+) -> Result<
+    BTreeMap<(&'a str, ExchangeSide), BTreeMap<&'a str, &'a ContentManifestEntry>>,
+    DetectionError,
+> {
+    let selected_ids: BTreeSet<&str> = selected_rows
+        .iter()
+        .map(|row| row.example_id.as_str())
+        .collect();
+    let mut manifest_by_example_side = BTreeMap::new();
+    for entry in &bundle.content_manifest.entries {
+        let example_id = entry.example_id.as_str();
+        if !selected_ids.contains(example_id) {
+            continue;
+        }
+        let side_entries = manifest_by_example_side
+            .entry((example_id, entry.side))
+            .or_insert_with(BTreeMap::new);
+        if side_entries.insert(entry.file_id.as_str(), entry).is_some() {
+            return Err(evaluation_error(
+                "evaluation_content_manifest_mismatch",
+                "duplicate bundle content manifest reference",
+            ));
+        }
+    }
+    Ok(manifest_by_example_side)
+}
+
+fn verify_selected_bindings<'a>(
+    prepared: &PreparedRun,
+    bundle: &'a EvaluationBundle,
+    selected_rows: &[&'a SplitExample],
+    join: &DatasetPairJoin,
+) -> Result<(), DetectionError> {
+    let manifest_by_example_side = selected_manifest_by_example_side(bundle, selected_rows)?;
+    let submission_by_id: BTreeMap<&str, &SnapshotSubmission> = prepared
+        .submissions()
+        .iter()
+        .map(|submission| (submission.submission_id(), submission))
+        .collect();
+    for row in selected_rows {
+        let example_id = row.example_id.as_str();
+        let metadata = bundle.metadata.get(example_id).ok_or_else(|| {
+            evaluation_error(
+                "evaluation_metadata_invalid",
+                "selected exchange example is missing companion metadata",
+            )
+        })?;
+        bundle.strata.get(example_id).ok_or_else(|| {
+            evaluation_error(
+                "evaluation_metadata_invalid",
+                "selected exchange example is missing strata tags",
+            )
+        })?;
+        let adjudication = bundle
+            .adjudications
+            .get(metadata.adjudication_id.as_str())
+            .ok_or_else(|| {
+                evaluation_error(
+                    "evaluation_metadata_invalid",
+                    "selected exchange example is missing its adjudication",
+                )
+            })?;
+        join.entry(example_id).map_err(|_| {
+            evaluation_error(
+                "evaluation_join_invalid",
+                "selected exchange example is missing from the scoped join",
+            )
+        })?;
+        for side in [ExchangeSide::Left, ExchangeSide::Right] {
+            let submission_id = match side {
+                ExchangeSide::Left => row.left_id.as_str(),
+                ExchangeSide::Right => row.right_id.as_str(),
+            };
+            let entries = manifest_by_example_side
+                .get(&(example_id, side))
+                .ok_or_else(|| {
+                    evaluation_error(
+                        "evaluation_content_manifest_mismatch",
+                        "bundle content manifest is missing an exchange example side",
+                    )
+                })?;
+            let submission = submission_by_id
+                .get(submission_id)
+                .copied()
+                .ok_or_else(|| {
+                    evaluation_error(
+                        "evaluation_scope_mismatch",
+                        "exchange submission is outside the prepared run scope",
+                    )
+                })?;
+            let mut snapshot_file_ids: BTreeSet<&str> = BTreeSet::new();
+            for file in submission.files() {
+                snapshot_file_ids.insert(file.file_id());
+                let entry = entries.get(file.file_id()).copied().ok_or_else(|| {
+                    evaluation_error(
+                        "evaluation_content_manifest_mismatch",
+                        "bundle content manifest is missing a prepared snapshot file",
+                    )
+                })?;
+                if entry.content_sha256.as_str() != file.content_sha256()
+                    || entry.byte_length != file.decoded_byte_length() as u64
+                {
+                    return Err(evaluation_error(
+                        "evaluation_content_manifest_mismatch",
+                        "bundle content manifest file identity does not match the prepared snapshot",
+                    ));
+                }
+                if entry.cohort_id.as_str() != submission.cohort_id() {
+                    return Err(evaluation_error(
+                        "evaluation_scope_mismatch",
+                        "bundle content manifest cohort does not match trusted submission membership",
+                    ));
+                }
+            }
+            for (file_id, _) in entries {
+                if !snapshot_file_ids.contains(*file_id) {
+                    return Err(evaluation_error(
+                        "evaluation_content_manifest_mismatch",
+                        "bundle content manifest references a file absent from the prepared snapshot",
+                    ));
+                }
+            }
+        }
+        for span in &adjudication.supporting_spans {
+            let exchange_submission_id = match span.side {
+                ExchangeSide::Left => row.left_id.as_str(),
+                ExchangeSide::Right => row.right_id.as_str(),
+            };
+            let resolved = join
+                .resolve_exchange_span(
+                    example_id,
+                    core_side_label(span.side),
+                    span.file_id.as_str(),
+                    span.content_sha256.as_str(),
+                )
+                .map_err(|_| {
+                    evaluation_error(
+                        "evaluation_span_file_mismatch",
+                        "gold evidence span does not resolve to the joined snapshot file and hash",
+                    )
+                })?;
+            if resolved.submission_id.as_str() != exchange_submission_id {
                 return Err(evaluation_error(
-                    "evaluation_off_split_submission",
-                    "prepared run population contains a submission assigned to a different evaluation split",
+                    "evaluation_span_file_mismatch",
+                    "gold evidence span submission does not match its exchange side",
+                ));
+            }
+            let manifest_entry = manifest_by_example_side
+                .get(&(example_id, span.side))
+                .and_then(|entries| entries.get(span.file_id.as_str()))
+                .copied()
+                .ok_or_else(|| {
+                    evaluation_error(
+                        "evaluation_span_file_mismatch",
+                        "gold evidence span file is not part of the example side content manifest",
+                    )
+                })?;
+            if manifest_entry.content_sha256.as_str() != span.content_sha256.as_str() {
+                return Err(evaluation_error(
+                    "evaluation_span_file_mismatch",
+                    "gold evidence span content hash does not match the content manifest",
+                ));
+            }
+            if manifest_entry.byte_length != resolved.file_byte_length {
+                return Err(evaluation_error(
+                    "evaluation_content_manifest_mismatch",
+                    "gold evidence span file length does not match the content manifest",
                 ));
             }
         }
     }
     Ok(())
+}
+
+fn validate_caller_reference(
+    prepared: &PreparedRun,
+    recall_reference: Option<&ExhaustiveRecallReference>,
+    input_snapshot_sha256: &str,
+) -> Result<Option<RecallReferenceBinding>, DetectionError> {
+    let Some(reference) = recall_reference else {
+        return Ok(None);
+    };
+    if reference.reference.trim().is_empty()
+        || reference.input_snapshot_sha256.as_str() != input_snapshot_sha256
+        || &reference.scope != prepared.scope()
+    {
+        return Err(evaluation_error(
+            "evaluation_reference_mismatch",
+            "recall reference does not match the verified snapshot, run scope, or non-empty label",
+        ));
+    }
+    bind_recall_reference(prepared, Some(reference)).map_err(|_| {
+        evaluation_error(
+            "evaluation_reference_mismatch",
+            "recall reference pair identifiers must be unique eligible pairs",
+        )
+    })
 }
 
 impl<'a> EvaluationInput<'a> {
@@ -353,21 +746,8 @@ impl<'a> EvaluationInput<'a> {
         recall_reference: Option<&ExhaustiveRecallReference>,
         mut capture: Option<&mut BTreeMap<VerifiedContentKey, Vec<u8>>>,
     ) -> Result<Self, DetectionError> {
-        let verified_snapshot = run.verify_input_snapshot_sha256().map_err(|_| {
-            evaluation_error(
-                "evaluation_snapshot_mismatch",
-                "prepared run snapshot digest does not verify",
-            )
-        })?;
-        let input_snapshot_sha256 = run.versions().input_snapshot_sha256.as_str();
-        if verified_snapshot.as_str() != input_snapshot_sha256 {
-            return Err(evaluation_error(
-                "evaluation_snapshot_mismatch",
-                "verified snapshot digest does not match the prepared run version manifest",
-            ));
-        }
-
-        verify_evaluation_split_isolation(run, bundle, split)?;
+        let input_snapshot_sha256 = verify_prepared_snapshot(run)?;
+        preflight_evaluation(run, bundle, split, recall_reference, input_snapshot_sha256)?;
 
         let manifest: &'a RunManifest = &output.handoff.manifest;
         if &manifest.versions != run.versions() {
@@ -451,38 +831,6 @@ impl<'a> EvaluationInput<'a> {
                     "replay provenance does not verify against the prepared run and load artifacts",
                 )
             })?;
-
-        if bundle.scope.assignment_id.as_str() != run.scope().assignment_id.as_str() {
-            return Err(evaluation_error(
-                "evaluation_scope_mismatch",
-                "bundle assignment does not match the prepared run scope",
-            ));
-        }
-        let mut bundle_cohorts: Vec<&str> =
-            bundle.scope.cohort_ids.iter().map(String::as_str).collect();
-        bundle_cohorts.sort_unstable();
-        bundle_cohorts.dedup();
-        let mut run_cohorts: Vec<&str> = run
-            .scope()
-            .included_cohort_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        run_cohorts.sort_unstable();
-        run_cohorts.dedup();
-        if bundle_cohorts != run_cohorts {
-            return Err(evaluation_error(
-                "evaluation_scope_mismatch",
-                "bundle cohort set does not match the prepared run scope",
-            ));
-        }
-        let run_cross_cohort_authorized = run.scope().cross_cohort_authorization_id.is_some();
-        if bundle.scope.cross_cohort_authorized != run_cross_cohort_authorized {
-            return Err(evaluation_error(
-                "evaluation_scope_mismatch",
-                "bundle cross-cohort authorization does not match the prepared run scope",
-            ));
-        }
 
         if &output.handoff.coverage.scope != run.scope() {
             return Err(evaluation_error(
@@ -665,69 +1013,14 @@ impl<'a> EvaluationInput<'a> {
             ));
         }
 
-        let mut exchange_rows = Vec::with_capacity(selected_rows.len());
-        for row in &selected_rows {
-            exchange_rows.push(DatasetExchangeRow {
-                example_id: row.example_id.clone(),
-                left_id: row.left_id.clone(),
-                right_id: row.right_id.clone(),
-                label: core_label(row.label),
-                split: core_split(row.split),
-                source_group_id: row.source_group_id.clone(),
-            });
-        }
-        let join = DatasetPairJoin::from_prepared(run, &exchange_rows).map_err(|_| {
-            evaluation_error(
-                "evaluation_join_invalid",
-                "dataset exchange rows do not form a valid scoped join to the prepared run",
-            )
-        })?;
-        join.verify_prepared_scope(run).map_err(|_| {
-            evaluation_error(
-                "evaluation_join_invalid",
-                "dataset join scope does not verify against the prepared run",
-            )
-        })?;
-        join.verify_scope(
-            input_snapshot_sha256,
-            bundle.scope.assignment_id.as_str(),
-            &bundle.scope.cohort_ids,
-        )
-        .map_err(|_| {
-            evaluation_error(
-                "evaluation_scope_mismatch",
-                "dataset join scope does not match the bundle scope",
-            )
-        })?;
+        let join = build_selected_join(run, bundle, &selected_rows, input_snapshot_sha256)?;
 
         let mut submission_by_id: BTreeMap<&'a str, &'a SnapshotSubmission> = BTreeMap::new();
         for submission in run.submissions() {
             submission_by_id.insert(submission.submission_id(), submission);
         }
 
-        let mut selected_ids: BTreeSet<&'a str> = BTreeSet::new();
-        for row in selected_rows.iter().copied() {
-            selected_ids.insert(row.example_id.as_str());
-        }
-        let mut manifest_by_example_side: BTreeMap<
-            (&'a str, ExchangeSide),
-            BTreeMap<&'a str, &'a ContentManifestEntry>,
-        > = BTreeMap::new();
-        for entry in &bundle.content_manifest.entries {
-            let example_id = entry.example_id.as_str();
-            if !selected_ids.contains(example_id) {
-                continue;
-            }
-            let side_entries = manifest_by_example_side
-                .entry((example_id, entry.side))
-                .or_default();
-            if side_entries.insert(entry.file_id.as_str(), entry).is_some() {
-                return Err(evaluation_error(
-                    "evaluation_content_manifest_mismatch",
-                    "duplicate bundle content manifest reference",
-                ));
-            }
-        }
+        let manifest_by_example_side = selected_manifest_by_example_side(bundle, &selected_rows)?;
 
         let mut examples = Vec::with_capacity(selected_rows.len());
         let mut metadata_map = BTreeMap::new();
@@ -743,7 +1036,7 @@ impl<'a> EvaluationInput<'a> {
         let mut candidate_evaluated_ids = BTreeSet::new();
         let mut fully_explained_ids = BTreeSet::new();
         let mut pair_id_to_examples: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
-        let mut positive_reference_pair_ids: BTreeSet<&'a str> = BTreeSet::new();
+        let mut pair_labels: BTreeMap<&'a str, BTreeSet<DatasetLabel>> = BTreeMap::new();
 
         for row in selected_rows.iter().copied() {
             let example_id = row.example_id.as_str();
@@ -830,9 +1123,10 @@ impl<'a> EvaluationInput<'a> {
                 .entry(pair.pair_id.as_str())
                 .or_default()
                 .push(example_id);
-            if row.label == DatasetLabel::CopyingPositive {
-                positive_reference_pair_ids.insert(pair.pair_id.as_str());
-            }
+            pair_labels
+                .entry(pair.pair_id.as_str())
+                .or_default()
+                .insert(row.label);
 
             let mut identities = Vec::new();
             for side in [ExchangeSide::Left, ExchangeSide::Right] {
@@ -1088,6 +1382,151 @@ impl<'a> EvaluationInput<'a> {
             );
         }
 
+        let caller_reference_binding =
+            validate_caller_reference(run, recall_reference, input_snapshot_sha256)?;
+        let bound_reference: Option<&'a RecallReferenceBinding> =
+            output.handoff.recall_reference_binding.as_ref();
+        if caller_reference_binding.as_ref() != bound_reference {
+            return Err(evaluation_error(
+                "evaluation_reference_mismatch",
+                "caller recall reference does not match the exact reference bound by the pipeline",
+            ));
+        }
+        if let Some(binding) = bound_reference {
+            if !binding.verify_sha256()
+                || binding.input_snapshot_sha256.as_str() != input_snapshot_sha256
+                || &binding.scope != run.scope()
+                || binding.reference.trim().is_empty()
+            {
+                return Err(evaluation_error(
+                    "evaluation_reference_mismatch",
+                    "bound recall reference does not match its digest, the verified snapshot, run scope, or label",
+                ));
+            }
+            if binding
+                .pair_ids
+                .windows(2)
+                .any(|window| window[0] >= window[1])
+                || binding.pair_ids.iter().any(|pair_id| pair_id.is_empty())
+            {
+                return Err(evaluation_error(
+                    "evaluation_reference_mismatch",
+                    "bound recall reference pair identifiers must be canonical, non-empty, and unique",
+                ));
+            }
+            let mut remaining: BTreeSet<&str> =
+                binding.pair_ids.iter().map(String::as_str).collect();
+            for eligible in crate::coverage::eligible_pair_ids(run) {
+                remaining.remove(eligible.as_str());
+            }
+            if !remaining.is_empty() {
+                return Err(evaluation_error(
+                    "evaluation_reference_mismatch",
+                    "bound recall reference contains pair identifiers outside the prepared run",
+                ));
+            }
+        }
+        let reference_pair_ids: Option<&'a [String]> = if let Some(binding) = bound_reference {
+            Some(binding.pair_ids.as_slice())
+        } else {
+            output
+                .handoff
+                .exhaustive_reference_pair_ids
+                .as_ref()
+                .map(|ids| ids.as_slice())
+        };
+        let reference_binding: Option<&'a RecallReferenceBinding> = bound_reference;
+
+        let all_eligible_pair_ids: BTreeSet<String> =
+            crate::coverage::eligible_pair_ids(run).collect();
+
+        let (
+            exhaustive_reference_ids,
+            exhaustive_reference_pair_count,
+            exhaustive_reference_mapped_pair_count,
+            exhaustive_reference_unmapped_pair_count,
+            candidate_evaluated_reference_pair_count,
+            exhaustive_reference_positive_count,
+            candidate_evaluated_reference_positive_count,
+            exhaustive_reference_complete,
+            exhaustive_reference_mapped_complete,
+            exhaustive_reference_labels_determinate,
+            exhaustive_reference_indeterminate_label_pair_count,
+        ) = match reference_pair_ids {
+            None => (
+                None, None, None, None, None, None, None, None, None, None, None,
+            ),
+            Some(pair_ids) => {
+                let reference_set: BTreeSet<&str> = pair_ids.iter().map(String::as_str).collect();
+                let complete = reference_set.len() == pair_ids.len()
+                    && reference_set.len() == all_eligible_pair_ids.len()
+                    && reference_set
+                        .iter()
+                        .all(|pair_id| all_eligible_pair_ids.contains(*pair_id));
+                let mut mapped_examples = BTreeSet::new();
+                let mut mapped_pairs = 0usize;
+                let mut unmapped_pairs = 0usize;
+                let mut candidate_evaluated_pairs = 0usize;
+                let mut positive_pairs = 0usize;
+                let mut candidate_evaluated_positive_pairs = 0usize;
+                let mut indeterminate_label_pairs = 0usize;
+                for pair_id in pair_ids {
+                    let pair = pairs_by_id.get(pair_id.as_str()).copied().ok_or_else(|| {
+                        evaluation_error(
+                            "evaluation_handoff_inconsistent",
+                            "reference pair identifier is missing from the pipeline output pairs",
+                        )
+                    })?;
+                    let candidate_evaluated = pair.status != PairStatus::NotEvaluated;
+                    match pair_id_to_examples.get(pair_id.as_str()) {
+                        Some(examples) => {
+                            mapped_pairs += 1;
+                            mapped_examples.extend(examples.iter().copied());
+                            let single_label =
+                                pair_labels.get(pair_id.as_str()).and_then(|labels| {
+                                    if labels.len() == 1 {
+                                        labels.iter().next().copied()
+                                    } else {
+                                        None
+                                    }
+                                });
+                            let determinate = matches!(
+                                single_label,
+                                Some(label) if label != DatasetLabel::Uncertain
+                            );
+                            if !determinate {
+                                indeterminate_label_pairs += 1;
+                            } else if single_label == Some(DatasetLabel::CopyingPositive) {
+                                positive_pairs += 1;
+                                if candidate_evaluated {
+                                    candidate_evaluated_positive_pairs += 1;
+                                }
+                            }
+                        }
+                        None => {
+                            unmapped_pairs += 1;
+                        }
+                    }
+                    if candidate_evaluated {
+                        candidate_evaluated_pairs += 1;
+                    }
+                }
+                (
+                    Some(mapped_examples),
+                    Some(pair_ids.len()),
+                    Some(mapped_pairs),
+                    Some(unmapped_pairs),
+                    Some(candidate_evaluated_pairs),
+                    Some(positive_pairs),
+                    Some(candidate_evaluated_positive_pairs),
+                    Some(complete),
+                    Some(unmapped_pairs == 0),
+                    Some(unmapped_pairs == 0 && indeterminate_label_pairs == 0),
+                    Some(indeterminate_label_pairs),
+                )
+            }
+        };
+
         let mut file_checks: BTreeMap<FileCheckKey<'a>, (u64, Vec<(u64, u64)>)> = BTreeMap::new();
         for spans in gold_spans.values().chain(predicted_spans.values()) {
             for span in spans {
@@ -1195,137 +1634,6 @@ impl<'a> EvaluationInput<'a> {
             }
         }
 
-        let caller_reference_binding: Option<RecallReferenceBinding> =
-            if let Some(reference) = recall_reference {
-                if reference.input_snapshot_sha256.as_str() != input_snapshot_sha256
-                    || &reference.scope != run.scope()
-                {
-                    return Err(evaluation_error(
-                        "evaluation_reference_mismatch",
-                        "recall reference does not match the verified snapshot and run scope",
-                    ));
-                }
-                bind_recall_reference(run, Some(reference)).map_err(|_| {
-                    evaluation_error(
-                        "evaluation_reference_mismatch",
-                        "recall reference pair identifiers must be unique eligible pairs",
-                    )
-                })?
-            } else {
-                None
-            };
-        let bound_reference: Option<&'a RecallReferenceBinding> =
-            output.handoff.recall_reference_binding.as_ref();
-        if let Some(caller_binding) = caller_reference_binding.as_ref() {
-            if bound_reference != Some(caller_binding) {
-                return Err(evaluation_error(
-                    "evaluation_reference_mismatch",
-                    "caller recall reference does not match the exact reference bound by the pipeline",
-                ));
-            }
-        }
-        if let Some(binding) = bound_reference {
-            if !binding.verify_sha256()
-                || binding.input_snapshot_sha256.as_str() != input_snapshot_sha256
-                || &binding.scope != run.scope()
-                || binding.reference.trim().is_empty()
-            {
-                return Err(evaluation_error(
-                    "evaluation_reference_mismatch",
-                    "bound recall reference does not match its digest, the verified snapshot, run scope, or label",
-                ));
-            }
-            if binding
-                .pair_ids
-                .windows(2)
-                .any(|window| window[0] >= window[1])
-                || binding.pair_ids.iter().any(|pair_id| pair_id.is_empty())
-            {
-                return Err(evaluation_error(
-                    "evaluation_reference_mismatch",
-                    "bound recall reference pair identifiers must be canonical, non-empty, and unique",
-                ));
-            }
-            let mut remaining: BTreeSet<&str> =
-                binding.pair_ids.iter().map(String::as_str).collect();
-            for eligible in crate::coverage::eligible_pair_ids(run) {
-                remaining.remove(eligible.as_str());
-            }
-            if !remaining.is_empty() {
-                return Err(evaluation_error(
-                    "evaluation_reference_mismatch",
-                    "bound recall reference contains pair identifiers outside the prepared run",
-                ));
-            }
-        }
-        let reference_pair_ids: Option<&'a [String]> = if let Some(binding) = bound_reference {
-            Some(binding.pair_ids.as_slice())
-        } else {
-            output
-                .handoff
-                .exhaustive_reference_pair_ids
-                .as_ref()
-                .map(|ids| ids.as_slice())
-        };
-        let reference_binding: Option<&'a RecallReferenceBinding> = bound_reference;
-
-        let (
-            exhaustive_reference_ids,
-            exhaustive_reference_pair_count,
-            exhaustive_reference_mapped_pair_count,
-            exhaustive_reference_unmapped_pair_count,
-            candidate_evaluated_reference_pair_count,
-            exhaustive_reference_positive_count,
-            candidate_evaluated_reference_positive_count,
-        ) = match reference_pair_ids {
-            None => (None, None, None, None, None, None, None),
-            Some(pair_ids) => {
-                let mut mapped_examples = BTreeSet::new();
-                let mut mapped_pairs = 0usize;
-                let mut unmapped_pairs = 0usize;
-                let mut candidate_evaluated_pairs = 0usize;
-                let mut positive_pairs = 0usize;
-                let mut candidate_evaluated_positive_pairs = 0usize;
-                for pair_id in pair_ids {
-                    let pair = pairs_by_id.get(pair_id.as_str()).copied().ok_or_else(|| {
-                        evaluation_error(
-                            "evaluation_handoff_inconsistent",
-                            "reference pair identifier is missing from the pipeline output pairs",
-                        )
-                    })?;
-                    let positive = positive_reference_pair_ids.contains(pair_id.as_str());
-                    let candidate_evaluated = pair.status != PairStatus::NotEvaluated;
-                    match pair_id_to_examples.get(pair_id.as_str()) {
-                        Some(examples) => {
-                            mapped_pairs += 1;
-                            mapped_examples.extend(examples.iter().copied());
-                        }
-                        None => {
-                            unmapped_pairs += 1;
-                        }
-                    }
-                    if positive {
-                        positive_pairs += 1;
-                    }
-                    if candidate_evaluated {
-                        candidate_evaluated_pairs += 1;
-                        if positive {
-                            candidate_evaluated_positive_pairs += 1;
-                        }
-                    }
-                }
-                (
-                    Some(mapped_examples),
-                    Some(pair_ids.len()),
-                    Some(mapped_pairs),
-                    Some(unmapped_pairs),
-                    Some(candidate_evaluated_pairs),
-                    Some(positive_pairs),
-                    Some(candidate_evaluated_positive_pairs),
-                )
-            }
-        };
-
         let coverage = EvaluationCoverage {
             scope: &output.handoff.coverage.scope,
             mode: output.handoff.coverage.mode,
@@ -1357,6 +1665,7 @@ impl<'a> EvaluationInput<'a> {
             pipeline_version: manifest.versions.pipeline_version.as_str(),
             handoff_version: manifest.versions.handoff_version.as_str(),
             split_proof: &bundle.split_proof,
+            package_projection: bundle.package_projection.as_ref(),
             examples,
             metadata: metadata_map,
             strata: strata_map,
@@ -1376,6 +1685,10 @@ impl<'a> EvaluationInput<'a> {
             candidate_evaluated_reference_pair_count,
             exhaustive_reference_positive_count,
             candidate_evaluated_reference_positive_count,
+            exhaustive_reference_complete,
+            exhaustive_reference_mapped_complete,
+            exhaustive_reference_labels_determinate,
+            exhaustive_reference_indeterminate_label_pair_count,
             recall_reference_binding: reference_binding,
             fully_explained_ids,
             coverage,

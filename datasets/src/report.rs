@@ -33,7 +33,6 @@ const HARD_NEGATIVE_CLASS_NAMES: [&str; 6] = [
 ];
 
 /// Small dependency-free JSON-like value for aggregate evaluator report maps.
-/// Raw submission content must never be placed in these values.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReportValue {
     Null,
@@ -249,11 +248,9 @@ impl EvaluationReport {
         Ok(())
     }
 
-    /// Verify that this report's bundle identity/version/digest match a
-    /// currently sealed, internally valid evaluation bundle.
-    pub fn validate_for_bundle(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
-        self.validate()?;
-        bundle.verify_split_proof_hashes()?;
+    /// Verify that this report's bundle identity/version/digest match an
+    /// already validated evaluation bundle.
+    fn validate_bundle_identity(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
         if self.split != "test" {
             return Err(DatasetError::InvalidInput("report_split_must_be_test"));
         }
@@ -266,14 +263,12 @@ impl EvaluationReport {
         Ok(())
     }
 
-    /// Verify that this report references and matches the frozen run record
-    /// that produced it.
-    pub fn validate_for_run_record(
+    /// Verify that this report references and matches an already validated
+    /// frozen run record.
+    fn validate_run_record_identity(
         &self,
         record: &EvaluationRunRecord,
     ) -> Result<(), DatasetError> {
-        self.validate()?;
-        record.validate()?;
         let plan = &record.plan;
         if self.bundle_id != plan.bundle_id
             || self.bundle_version != plan.bundle_version
@@ -295,6 +290,25 @@ impl EvaluationReport {
             ));
         }
         Ok(())
+    }
+
+    /// Verify that this report's bundle identity/version/digest match a
+    /// currently sealed, internally valid evaluation bundle.
+    pub fn validate_for_bundle(&self, bundle: &EvaluationBundle) -> Result<(), DatasetError> {
+        self.validate()?;
+        bundle.verify_split_proof_hashes()?;
+        self.validate_bundle_identity(bundle)
+    }
+
+    /// Verify that this report references and matches the frozen run record
+    /// that produced it.
+    pub fn validate_for_run_record(
+        &self,
+        record: &EvaluationRunRecord,
+    ) -> Result<(), DatasetError> {
+        self.validate()?;
+        record.validate()?;
+        self.validate_run_record_identity(record)
     }
 }
 
@@ -391,8 +405,10 @@ pub fn validate_report_bundle_and_run(
     bundle: &EvaluationBundle,
     record: &EvaluationRunRecord,
 ) -> Result<(), DatasetError> {
-    report.validate_for_bundle(bundle)?;
-    report.validate_for_run_record(record)?;
-    record.plan.validate_for_bundle(bundle)?;
+    report.validate()?;
+    bundle.verify_split_proof_hashes()?;
+    report.validate_bundle_identity(bundle)?;
+    record.validate()?;
+    report.validate_run_record_identity(record)?;
     Ok(())
 }

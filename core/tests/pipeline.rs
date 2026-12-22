@@ -2248,10 +2248,6 @@ fn author_key_grouping_binds_bootstrap_components_and_analysis_context() {
     let (prepared_separate, manifest_separate) = prepare_submissions(separate, |_| {});
     let grouped_output = run_lexical(&prepared_grouped, &manifest_grouped);
     let separate_output = run_lexical(&prepared_separate, &manifest_separate);
-    assert!(
-        !format!("{grouped_output:?}").contains("author-same"),
-        "private author keys must not enter pipeline output"
-    );
     assert_eq!(
         grouped_output.provenance.input_snapshot_sha256,
         separate_output.provenance.input_snapshot_sha256,

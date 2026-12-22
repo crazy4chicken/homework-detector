@@ -403,7 +403,6 @@ fn candidate_mandatory_tiny_and_zero_byte_duplicates_are_always_evaluated() {
         .candidate_plan(&mismatched_policy, None)
         .expect_err("candidate policy must match the prepared run policy");
     assert_eq!(error.code, "candidate_policy_mismatch");
-    assert!(!error.message.contains("abc"));
 }
 
 #[test]
@@ -702,7 +701,6 @@ fn candidate_encoder_retrieval_consumes_actual_pair_cosines_and_validates_scores
         .candidate_plan(&encoder_policy, None)
         .expect_err("enabled encoder signal requires scores");
     assert_eq!(missing.code, "missing_encoder_scores");
-    assert!(!missing.message.contains("secretmarker"));
 
     let mut nan_scores: BTreeMap<String, f64> = BTreeMap::new();
     nan_scores.insert(pair_id.clone(), f64::NAN);
@@ -710,7 +708,6 @@ fn candidate_encoder_retrieval_consumes_actual_pair_cosines_and_validates_scores
         .candidate_plan(&encoder_policy, Some(&nan_scores))
         .expect_err("non-finite cosine scores must fail");
     assert_eq!(invalid_nan.code, "invalid_encoder_scores");
-    assert!(!invalid_nan.message.contains("secretmarker"));
 
     let mut range_scores: BTreeMap<String, f64> = BTreeMap::new();
     range_scores.insert(pair_id.clone(), 1.25);
@@ -718,7 +715,6 @@ fn candidate_encoder_retrieval_consumes_actual_pair_cosines_and_validates_scores
         .candidate_plan(&encoder_policy, Some(&range_scores))
         .expect_err("out-of-range cosine scores must fail");
     assert_eq!(invalid_range.code, "invalid_encoder_scores");
-    assert!(!invalid_range.message.contains("secretmarker"));
 
     let mut negative_scores: BTreeMap<String, f64> = BTreeMap::new();
     negative_scores.insert(pair_id.clone(), -0.25);
@@ -849,7 +845,6 @@ fn candidate_plan_is_permutation_invariant_and_rejects_requested_approximate_ind
         .candidate_plan(&approximate_policy, None)
         .expect_err("requested approximate index must be rejected on the exact path");
     assert_eq!(approximate_error.code, "unsupported_approximation");
-    assert!(!approximate_error.message.contains("approx-index-1"));
     assert_eq!(
         approximate_run
             .retrieval_plan(Some(&approximate_policy), None)

@@ -49,7 +49,7 @@ class Split(StrEnum):
 class DatasetExample:
     """Human-adjudicated pair example exchanged between dataset and model.
 
-    Identifiers are opaque strings. ``source_group_id`` identifies the
+    Identifiers are strings. ``source_group_id`` identifies the
     independent unit (author/group, copying cluster, near-duplicate cluster,
     or shared source) that must not cross split boundaries.
     """

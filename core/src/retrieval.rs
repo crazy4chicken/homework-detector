@@ -209,7 +209,7 @@ impl PreparedRun {
     ///
     /// The supplied policy must equal the policy recorded by the prepared run
     /// (see [`PreparedRun::candidate_policy`]); a mismatch fails with a static
-    /// redacted error. When `encoder_retrieval` is enabled,
+    /// error. When `encoder_retrieval` is enabled,
     /// `encoder_cosine_by_pair_id` must be present; each supplied score must be
     /// finite and within `[-1, 1]`. Supplied scores at or below zero do not
     /// nominate pairs. When the signal is not enabled, the argument is ignored.

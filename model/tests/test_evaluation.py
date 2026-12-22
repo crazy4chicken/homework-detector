@@ -9,6 +9,7 @@ import unittest
 from homework_model import (
     ABLATION_FAMILIES,
     REQUIRED_ABLATION_FAMILIES,
+    Calibrator,
     CompanionMetadata,
     DatasetExample,
     EvaluationConfig,
@@ -23,6 +24,7 @@ from homework_model import (
     LinearScorer,
     ModelEvaluator,
     Split,
+    fit_calibrator,
 )
 from homework_model.debug import default_artifact_dir
 
@@ -68,6 +70,94 @@ def config() -> EvaluationConfig:
     )
 
 
+def build_verified_calibrator(*, supported: bool = True, target_precision: float = 0.9):
+    examples = []
+    scores = {}
+    parts = {}
+    components = {}
+    for partition in ("fit", "check"):
+        for group_index in range(5):
+            component = f"{partition}-g{group_index}"
+            for item in range(4):
+                for label, offset in (
+                    (Label.COPYING_POSITIVE, 0.72 + 0.04 * item + 0.01 * group_index),
+                    (Label.UNRELATED_NEGATIVE, 0.08 + 0.03 * item + 0.01 * group_index),
+                ):
+                    example_id = f"{partition}-g{group_index}-{label.value}-{item}"
+                    examples.append(
+                        DatasetExample(
+                            example_id,
+                            f"{example_id}-l",
+                            f"{example_id}-r",
+                            label,
+                            Split.CALIBRATION,
+                            component,
+                        )
+                    )
+                    scores[example_id] = offset
+                    parts[example_id] = partition
+                    components[example_id] = component
+    calibrator, report = fit_calibrator(
+        examples,
+        scores,
+        calibration_parts=parts,
+        component_ids=components,
+        min_groups=5 if supported else 6,
+        scorer_artifact_id="test-scorer@1",
+        scorer_artifact_sha256="a" * 64,
+        scorer_schema="homework-model.scoring-artifact/1",
+        scorer_features=("test_feature",),
+        target_precision=target_precision,
+    )
+    return calibrator, report
+
+
+def build_frozen_threshold(
+    calibrator: Calibrator,
+    *,
+    raw_score_threshold: float | None = None,
+    target_precision: float | None = None,
+    calibration_artifact_id: str | None = None,
+    calibration_artifact_sha256: str | None = None,
+    provenance: dict | None = None,
+    provenance_overrides: dict[str, str] | None = None,
+) -> FrozenThreshold:
+    report = calibrator.report
+    threshold = report.threshold if report is not None else None
+    available = threshold is not None and threshold.status == "available"
+    if raw_score_threshold is None:
+        raw_score_threshold = (
+            threshold.raw_score_threshold if available and threshold.raw_score_threshold is not None else 0.75
+        )
+    if target_precision is None:
+        target_precision = threshold.target_precision if threshold is not None else 0.5
+    scorer = report.scorer if report is not None else None
+    default_provenance = {
+        "quality_report_sha256": calibrator.report_sha256 or "",
+        "calibration_part": "check",
+        "split": "calibration",
+        "scorer_artifact_id": scorer.artifact_id if scorer is not None else "test-scorer@1",
+        "scorer_artifact_sha256": scorer.artifact_sha256 if scorer is not None else "a" * 64,
+        "scorer_schema": scorer.schema if scorer is not None else "homework-model.scoring-artifact/1",
+        "achieved_check_precision": (
+            format(threshold.achieved_check_precision, ".17g")
+            if available and threshold.achieved_check_precision is not None
+            else "0"
+        ),
+    }
+    if provenance is None:
+        provenance = default_provenance
+        if provenance_overrides is not None:
+            provenance.update(provenance_overrides)
+    return FrozenThreshold(
+        raw_score_threshold=raw_score_threshold,
+        target_precision=target_precision,
+        calibration_artifact_id=calibration_artifact_id or calibrator.artifact_id,
+        calibration_artifact_sha256=calibration_artifact_sha256 or calibrator.artifact_sha256,
+        provenance=provenance,
+    )
+
+
 class MetricTests(unittest.TestCase):
     def setUp(self) -> None:
         self.examples = build_examples()
@@ -80,15 +170,21 @@ class MetricTests(unittest.TestCase):
         self.assertAlmostEqual(report.metrics["average_precision"].value, (1.0 + 2.0 / 3.0) / 2.0)
         self.assertAlmostEqual(report.metrics["recall_at_k"].value, 0.5)
         self.assertAlmostEqual(report.metrics["precision_at_capacity"].value, 0.5)
-        self.assertAlmostEqual(report.metrics["recall_at_fixed_precision"].value, 0.5)
+        self.assertIsNone(report.metrics["recall_at_fixed_precision"].value)
+        self.assertEqual(report.metrics["recall_at_fixed_precision"].status, "unavailable")
         self.assertAlmostEqual(report.metrics["pr_auc"].value, 0.5 + 0.5 * (0.5 + 2.0 / 3.0) / 2.0)
         self.assertEqual(report.metrics["average_precision"].n, 4)
-        self.assertEqual(report.precision_target["status"], "met")
-        self.assertEqual(report.precision_target["fallback_to"], [])
+        self.assertEqual(report.precision_target["status"], "unavailable")
+        self.assertIn("average_precision", report.precision_target["fallback_to"])
+        self.assertIsNone(report.precision_target["recall_at_target_precision"])
 
     def test_every_primary_metric_has_ci_slice_and_coverage_context(self) -> None:
         report = self.evaluator.evaluate(self.examples, self.metadata)
         for name, estimate in report.metrics.items():
+            if name in ("recall_at_fixed_precision", "recall_at_target_precision", "precision_at_target_precision"):
+                self.assertEqual(estimate.status, "unavailable", name)
+                self.assertIsNone(estimate.value, name)
+                continue
             # Only 2 independent groups are present (<5), so intervals must be unavailable.
             self.assertEqual(estimate.status, "ci_unavailable", name)
             self.assertIsNone(estimate.ci_low, name)
@@ -96,6 +192,9 @@ class MetricTests(unittest.TestCase):
             self.assertEqual(estimate.bootstrap_draws, 80, name)
             self.assertEqual(estimate.valid_draws, 0, name)
         self.assertEqual(report.slices["modality"]["text"]["average_precision"].value, 1.0)
+        self.assertEqual(
+            report.slices["modality"]["text"]["recall_at_fixed_precision"].status, "unavailable"
+        )
         self.assertEqual(set(report.slices["modality"]), {"text", "code"})
         self.assertEqual(report.coverage["mode"], "exhaustive")
         self.assertEqual(report.dataset["n_uncertain_excluded"], 1)
@@ -211,10 +310,13 @@ class CoverageAndAblationTests(unittest.TestCase):
                 "eligible": 5,
                 "evaluated": 3,
                 "exhaustive_reference_pair_count": 5,
+                "exhaustive_reference_mapped_pair_count": 5,
+                "exhaustive_reference_unmapped_pair_count": 0,
                 "candidate_evaluated_reference_pair_count": 3,
             },
-            exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2", "x"}),
+            exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2", "u1"}),
             candidate_evaluated_ids=frozenset({"p1", "n1", "p2"}),
+            exhaustive_reference_complete=True,
         )
         report = ModelEvaluator(context=context, config=config()).evaluate(self.examples, self.metadata)
         self.assertAlmostEqual(report.coverage["recall"]["value"], 3.0 / 5.0)
@@ -228,10 +330,15 @@ class CoverageAndAblationTests(unittest.TestCase):
             mode="candidate",
             exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2"}),
             candidate_evaluated_ids=frozenset({"p1", "n1"}),
+            exhaustive_reference_complete=True,
+            exhaustive_reference_mapped_complete=True,
+            exhaustive_reference_labels_determinate=True,
             coverage_ledger={
                 "eligible": 4,
                 "candidate": 2,
                 "exhaustive_reference_pair_count": 4,
+                "exhaustive_reference_mapped_pair_count": 4,
+                "exhaustive_reference_unmapped_pair_count": 0,
                 "candidate_evaluated_reference_pair_count": 2,
             },
         )
@@ -254,8 +361,9 @@ class CoverageAndAblationTests(unittest.TestCase):
         )
         self.assertIsNone(subset.coverage["recall"]["value"])
         self.assertEqual(subset.coverage["recall"]["status"], "unknown")
-        self.assertAlmostEqual(subset.coverage["copying_positive_recall"]["value"], 0.5)
-        self.assertEqual(subset.coverage["missed_positive_ids"], ("p2",))
+        self.assertIsNone(subset.coverage["copying_positive_recall"]["value"])
+        self.assertEqual(subset.coverage["copying_positive_recall"]["status"], "unknown")
+        self.assertIsNone(subset.coverage["missed_positive_ids"])
 
         partial_context = EvaluationContext(
             raw_scores=SCORES,
@@ -272,7 +380,7 @@ class CoverageAndAblationTests(unittest.TestCase):
         self.assertEqual(partial.coverage["recall"]["status"], "unknown")
         self.assertEqual(partial.coverage["recall"]["n"], 6)
 
-        full_context = EvaluationContext(
+        incomplete_context = EvaluationContext(
             raw_scores=SCORES,
             strata=STRATA,
             mode="candidate",
@@ -283,12 +391,38 @@ class CoverageAndAblationTests(unittest.TestCase):
                 "candidate_evaluated_reference_pair_count": 1,
             },
         )
-        full = ModelEvaluator(context=full_context, config=config()).evaluate(
+        incomplete = ModelEvaluator(context=incomplete_context, config=config()).evaluate(
             self.examples, self.metadata
         )
-        self.assertAlmostEqual(full.coverage["recall"]["value"], 1.0 / 6.0)
-        self.assertEqual(full.coverage["recall"]["n"], 6)
-        self.assertEqual(full.coverage["recall"]["status"], "ok")
+        self.assertIsNone(incomplete.coverage["recall"]["value"])
+        self.assertEqual(incomplete.coverage["recall"]["status"], "unknown")
+        self.assertEqual(incomplete.coverage["recall"]["n"], 6)
+        self.assertEqual(incomplete.coverage["copying_positive_recall"]["status"], "unknown")
+
+        complete_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "p2"}),
+            candidate_evaluated_ids=frozenset({"p1"}),
+            exhaustive_reference_complete=True,
+            exhaustive_reference_mapped_complete=True,
+            exhaustive_reference_labels_determinate=True,
+            coverage_ledger={
+                "exhaustive_reference_pair_count": 2,
+                "exhaustive_reference_mapped_pair_count": 2,
+                "exhaustive_reference_unmapped_pair_count": 0,
+                "candidate_evaluated_reference_pair_count": 1,
+            },
+        )
+        complete = ModelEvaluator(context=complete_context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertAlmostEqual(complete.coverage["recall"]["value"], 1.0 / 2.0)
+        self.assertEqual(complete.coverage["recall"]["n"], 2)
+        self.assertEqual(complete.coverage["recall"]["status"], "ok")
+        self.assertAlmostEqual(complete.coverage["copying_positive_recall"]["value"], 0.5)
+        self.assertEqual(complete.coverage["missed_positive_ids"], ("p2",))
 
     def test_explicit_not_evaluated_is_honored_before_scoring_and_keeps_retrieval_coverage(self) -> None:
         class ForbiddenScorer:
@@ -316,8 +450,13 @@ class CoverageAndAblationTests(unittest.TestCase):
             not_evaluated_ids=frozenset({"p2"}),
             exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2"}),
             candidate_evaluated_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            exhaustive_reference_complete=True,
+            exhaustive_reference_mapped_complete=True,
+            exhaustive_reference_labels_determinate=True,
             coverage_ledger={
                 "exhaustive_reference_pair_count": 4,
+                "exhaustive_reference_mapped_pair_count": 4,
+                "exhaustive_reference_unmapped_pair_count": 0,
                 "candidate_evaluated_reference_pair_count": 4,
             },
         )
@@ -359,8 +498,13 @@ class CoverageAndAblationTests(unittest.TestCase):
             not_evaluated_ids=frozenset({"p1", "p2"}),
             candidate_evaluated_ids=frozenset({"p1"}),
             exhaustive_reference_ids=frozenset({"p1", "p2"}),
+            exhaustive_reference_complete=True,
+            exhaustive_reference_mapped_complete=True,
+            exhaustive_reference_labels_determinate=True,
             coverage_ledger={
                 "exhaustive_reference_pair_count": 2,
+                "exhaustive_reference_mapped_pair_count": 2,
+                "exhaustive_reference_unmapped_pair_count": 0,
                 "candidate_evaluated_reference_pair_count": 1,
             },
             gold_spans=gold,
@@ -429,6 +573,130 @@ class CoverageAndAblationTests(unittest.TestCase):
         self.assertEqual(unknown.coverage["copying_positive_recall"]["status"], "unknown")
         self.assertIsNone(unknown.coverage["missed_positive_count"])
         self.assertIsNone(unknown.coverage["missed_positive_ids"])
+
+    def test_unmapped_exhaustive_reference_stays_unknown_and_preserves_ledger(self) -> None:
+        ledger = {
+            "eligible_pairs": 7,
+            "evaluated_pairs": 4,
+            "partial_pairs": 2,
+            "not_evaluated_pairs": 3,
+        }
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "ghost"}),
+            candidate_evaluated_ids=frozenset({"p1"}),
+            exhaustive_reference_complete=True,
+            exhaustive_reference_mapped_complete=False,
+            exhaustive_reference_labels_determinate=False,
+            coverage_ledger=ledger,
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        cover = report.coverage
+        self.assertEqual(cover["ledger"], ledger)
+        self.assertEqual(cover["recall"]["status"], "unknown")
+        self.assertEqual(cover["copying_positive_recall"]["status"], "unknown")
+        self.assertIsNone(cover["copying_positive_recall"]["value"])
+        self.assertIsNone(cover["missed_positive_count"])
+        self.assertIsNone(cover["missed_positive_ids"])
+        self.assertEqual(cover["scoring_coverage"]["eligible_examples"], 4)
+        self.assertEqual(cover["scoring_coverage"]["evaluated_examples"], 4)
+        self.assertEqual(cover["retrieval_coverage"]["reference_examples"], 2)
+        self.assertEqual(cover["retrieval_coverage"]["retrieved_examples"], 1)
+
+    def test_exhaustive_incomplete_reference_refuses_recall_claim(self) -> None:
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="exhaustive",
+            exhaustive_reference_ids=frozenset({"p1"}),
+            candidate_evaluated_ids=frozenset({"p1"}),
+            exhaustive_reference_complete=False,
+            exhaustive_reference_mapped_complete=False,
+            exhaustive_reference_labels_determinate=False,
+            coverage_ledger={
+                "exhaustive_reference_pair_count": 6,
+                "candidate_evaluated_reference_pair_count": 1,
+                "exhaustive_reference_positive_count": 1,
+                "candidate_evaluated_reference_positive_count": 1,
+            },
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        cover = report.coverage
+        self.assertEqual(cover["status"], "exhaustive")
+        self.assertIsNone(cover["recall"]["value"])
+        self.assertEqual(cover["recall"]["status"], "unknown")
+        self.assertEqual(cover["recall"]["n"], 6)
+        self.assertIsNone(cover["copying_positive_recall"]["value"])
+        self.assertEqual(cover["copying_positive_recall"]["status"], "unknown")
+        self.assertIsNone(cover["missed_positive_count"])
+        self.assertIsNone(cover["missed_positive_ids"])
+
+    def test_incomplete_reference_and_indeterminate_labels_do_not_claim_recall(self) -> None:
+        ledger = {
+            "eligible_pairs": 4,
+            "candidate_pairs": 4,
+            "exhaustive_reference_pair_count": 4,
+            "candidate_evaluated_reference_pair_count": 4,
+            "exhaustive_reference_mapped_pair_count": 4,
+            "exhaustive_reference_unmapped_pair_count": 0,
+            "exhaustive_reference_positive_count": 2,
+            "candidate_evaluated_reference_positive_count": 2,
+            "exhaustive_reference_indeterminate_label_pair_count": 1,
+        }
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            candidate_evaluated_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            exhaustive_reference_complete=True,
+            exhaustive_reference_mapped_complete=True,
+            exhaustive_reference_labels_determinate=False,
+            exhaustive_reference_indeterminate_label_pair_count=1,
+            coverage_ledger=ledger,
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        cover = report.coverage
+        self.assertEqual(cover["ledger"], ledger)
+        self.assertEqual(cover["recall"]["status"], "ok")
+        self.assertEqual(cover["copying_positive_recall"]["status"], "unknown")
+        self.assertEqual(cover["copying_positive_recall"]["n"], 2)
+        self.assertIsNone(cover["missed_positive_count"])
+        self.assertIsNone(cover["missed_positive_ids"])
+        self.assertEqual(cover["retrieval_coverage"]["indeterminate_label_pair_count"], 1)
+        self.assertFalse(cover["retrieval_coverage"]["reference_labels_determinate"])
+
+        incomplete_context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            mode="candidate",
+            exhaustive_reference_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            candidate_evaluated_ids=frozenset({"p1", "n1", "p2", "n2"}),
+            exhaustive_reference_complete=False,
+            exhaustive_reference_mapped_complete=True,
+            exhaustive_reference_labels_determinate=True,
+            coverage_ledger=ledger,
+        )
+        incomplete = ModelEvaluator(context=incomplete_context, config=config()).evaluate(
+            self.examples, self.metadata
+        )
+        self.assertEqual(incomplete.coverage["ledger"], ledger)
+        self.assertEqual(incomplete.coverage["recall"]["status"], "unknown")
+        self.assertIsNone(incomplete.coverage["recall"]["value"])
+        self.assertEqual(incomplete.coverage["recall"]["n"], 4)
+        self.assertEqual(incomplete.coverage["copying_positive_recall"]["status"], "ok")
+        self.assertAlmostEqual(
+            incomplete.coverage["copying_positive_recall"]["value"], 1.0
+        )
+        self.assertEqual(incomplete.coverage["missed_positive_ids"], ())
 
     def test_ablation_registry_has_twelve_required_families(self) -> None:
         self.assertEqual(len(REQUIRED_ABLATION_FAMILIES), 12)
@@ -843,6 +1111,154 @@ class EvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(evidence["mean_iou"], 0.8)
         self.assertEqual(evidence["top_evidence_contains_copied_passage_rate"], 0.5)
 
+    def test_explicit_empty_predictions_yield_zero_recall_while_missing_output_is_unavailable(self) -> None:
+        data = b"alpha beta gamma"
+        digest = hashlib.sha256(data).hexdigest()
+        gold = {"p1": (EvidenceSpan("left", 0, 10, digest, "file-left"),)}
+        resolver = lambda _reference: data
+
+        explicit = ModelEvaluator(
+            context=EvaluationContext(
+                raw_scores=SCORES,
+                strata=STRATA,
+                gold_spans=gold,
+                predicted_spans={"p1": ()},
+                file_content_resolver=resolver,
+            ),
+            config=config(),
+        ).evaluate(self.examples, self.metadata)
+        evidence = explicit.evidence
+        self.assertEqual(evidence["status"], "ok")
+        self.assertEqual(evidence["gold_spans"], 1)
+        self.assertEqual(evidence["predicted_spans"], 0)
+        self.assertEqual(evidence["matched_spans"], 0)
+        self.assertEqual(evidence["span_recall"], 0.0)
+        self.assertIsNone(evidence["span_precision"])
+        self.assertIsNone(evidence["mean_iou"])
+        self.assertEqual(evidence["top_evidence_contains_copied_passage_rate"], 0.0)
+        self.assertEqual(evidence["offset_hash_validity"], 1.0)
+        self.assertEqual(evidence["excluded_missing_prediction_examples"], 0)
+
+        missing = ModelEvaluator(
+            context=EvaluationContext(
+                raw_scores=SCORES,
+                strata=STRATA,
+                gold_spans=gold,
+                predicted_spans={},
+                file_content_resolver=resolver,
+            ),
+            config=config(),
+        ).evaluate(self.examples, self.metadata)
+        self.assertEqual(missing.evidence["status"], "unavailable")
+        self.assertEqual(missing.evidence["reason"], "predicted evidence output is missing")
+        self.assertEqual(missing.evidence["excluded_missing_prediction_examples"], 1)
+        self.assertEqual(
+            missing.evidence["exclusion_reason_counts"],
+            {"missing_prediction_output": 1},
+        )
+
+    def test_mixed_explicit_empty_and_missing_predictions_exclude_only_missing_records(self) -> None:
+        examples = [self.examples[0], self.examples[2]]
+        contents = {"p1": b"alpha beta gamma", "p2": b"another sample"}
+        gold = {
+            example_id: (
+                EvidenceSpan(
+                    "left",
+                    0,
+                    len(data),
+                    hashlib.sha256(data).hexdigest(),
+                    f"{example_id}-file",
+                ),
+            )
+            for example_id, data in contents.items()
+        }
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            gold_spans=gold,
+            predicted_spans={"p1": ()},
+            file_content_resolver=lambda reference: contents[reference.example_id],
+        )
+        report = ModelEvaluator(context=context, config=config()).evaluate(
+            examples, self.metadata
+        )
+        evidence = report.evidence
+        self.assertEqual(evidence["status"], "ok")
+        self.assertEqual(evidence["gold_spans"], 1)
+        self.assertEqual(evidence["predicted_spans"], 0)
+        self.assertEqual(evidence["span_recall"], 0.0)
+        self.assertEqual(evidence["excluded_missing_prediction_examples"], 1)
+        self.assertEqual(
+            evidence["exclusion_reason_counts"], {"missing_prediction_output": 1}
+        )
+
+    def test_skipped_gold_and_evidence_exclusion_counts_are_preserved(self) -> None:
+        examples = [self.examples[0], self.examples[2]]
+        contents = {"p1": b"alpha beta gamma", "p2": b"another sample"}
+        gold = {
+            example_id: (
+                EvidenceSpan(
+                    "left",
+                    0,
+                    len(data),
+                    hashlib.sha256(data).hexdigest(),
+                    f"{example_id}-file",
+                ),
+            )
+            for example_id, data in contents.items()
+        }
+        resolver = lambda reference: contents[reference.example_id]
+        explicit = ModelEvaluator(
+            context=EvaluationContext(
+                raw_scores=SCORES,
+                strata=STRATA,
+                mode="candidate",
+                candidate_evaluated_ids=frozenset({"p1"}),
+                gold_spans=gold,
+                predicted_spans={"p1": ()},
+                file_content_resolver=resolver,
+                evidence_exclusions={"not_evaluated_evidence": 2},
+            ),
+            config=config(),
+        ).evaluate(examples, self.metadata)
+        evidence = explicit.evidence
+        self.assertEqual(evidence["status"], "ok")
+        self.assertEqual(evidence["gold_spans"], 1)
+        self.assertEqual(evidence["predicted_spans"], 0)
+        self.assertEqual(evidence["span_recall"], 0.0)
+        self.assertEqual(evidence["excluded_missing_prediction_examples"], 0)
+        self.assertEqual(evidence["excluded_skipped_gold_examples"], 1)
+        self.assertEqual(
+            evidence["exclusion_reason_counts"],
+            {"not_evaluated_evidence": 2, "skipped_gold": 1},
+        )
+
+        missing = ModelEvaluator(
+            context=EvaluationContext(
+                raw_scores=SCORES,
+                strata=STRATA,
+                mode="candidate",
+                candidate_evaluated_ids=frozenset({"p1"}),
+                gold_spans=gold,
+                predicted_spans={},
+                file_content_resolver=resolver,
+                evidence_exclusions={"not_evaluated_evidence": 2},
+            ),
+            config=config(),
+        ).evaluate(examples, self.metadata)
+        self.assertEqual(missing.evidence["status"], "unavailable")
+        self.assertEqual(missing.evidence["reason"], "predicted evidence output is missing")
+        self.assertEqual(missing.evidence["excluded_missing_prediction_examples"], 1)
+        self.assertEqual(missing.evidence["excluded_skipped_gold_examples"], 1)
+        self.assertEqual(
+            missing.evidence["exclusion_reason_counts"],
+            {
+                "not_evaluated_evidence": 2,
+                "missing_prediction_output": 1,
+                "skipped_gold": 1,
+            },
+        )
+
     def test_swapped_orientation_remaps_evidence_sides(self) -> None:
         data = b"alpha beta gamma"
         digest = hashlib.sha256(data).hexdigest()
@@ -922,23 +1338,11 @@ class AmendedContractTests(unittest.TestCase):
         self.assertEqual(default.confidence_level, 0.95)
 
     def test_frozen_threshold_controls_recall_and_precision_at_target(self) -> None:
-        from test_calibration import large_calibration_data
-        from homework_model import fit_calibrator
-
-        calibration_examples, calibration_scores, parts, strata, components = large_calibration_data()
-        calibrator, _ = fit_calibrator(
-            calibration_examples,
-            calibration_scores,
-            strata=strata,
-            calibration_parts=parts,
-            component_ids=components,
-        )
-        threshold = FrozenThreshold(
-            raw_score_threshold=0.75,
-            target_precision=0.5,
-            calibration_artifact_id=calibrator.artifact_id,
-            calibration_artifact_sha256=calibrator.artifact_sha256,
-        )
+        calibrator, calibration_report = build_verified_calibrator(target_precision=0.9)
+        self.assertEqual(calibration_report.threshold.status, "available")
+        threshold = build_frozen_threshold(calibrator)
+        cutoff = threshold.raw_score_threshold
+        target = threshold.target_precision
         context = EvaluationContext(
             raw_scores=SCORES,
             strata=STRATA,
@@ -947,33 +1351,213 @@ class AmendedContractTests(unittest.TestCase):
         report = ModelEvaluator(calibrator=calibrator, context=context, config=config()).evaluate(
             build_examples(), build_metadata()
         )
-        self.assertEqual(report.precision_target["status"], "met")
-        self.assertEqual(report.precision_target["raw_score_threshold"], 0.75)
+        eligible_ids = ("p1", "n1", "p2", "n2")
+        positives = {"p1", "p2"}
+        flagged = {key for key in eligible_ids if SCORES[key] >= cutoff}
+        expected_recall = len(flagged & positives) / len(positives)
+        expected_precision = (
+            len(flagged & positives) / len(flagged) if flagged else None
+        )
+        expected_status = (
+            "met"
+            if expected_precision is not None and expected_precision >= target
+            else ("unavailable" if expected_precision is None else "target_unmet")
+        )
+        self.assertEqual(report.precision_target["status"], expected_status)
+        self.assertEqual(report.precision_target["raw_score_threshold"], cutoff)
         self.assertEqual(report.precision_target["calibration_artifact_id"], calibrator.artifact_id)
-        self.assertAlmostEqual(report.metrics["recall_at_target_precision"].value, 0.5)
-        self.assertAlmostEqual(report.metrics["precision_at_target_precision"].value, 0.5)
+        self.assertEqual(
+            report.precision_target["calibration_artifact_sha256"], calibrator.artifact_sha256
+        )
+        self.assertAlmostEqual(report.metrics["recall_at_target_precision"].value, expected_recall)
+        if expected_precision is not None:
+            self.assertAlmostEqual(
+                report.metrics["precision_at_target_precision"].value, expected_precision
+            )
+        self.assertAlmostEqual(report.metrics["recall_at_fixed_precision"].value, expected_recall)
+        self.assertTrue(report.calibration["quality_verified"])
+        for modality, ids, positive_ids in (
+            ("text", ("p1", "n1"), {"p1"}),
+            ("code", ("p2", "n2"), {"p2"}),
+        ):
+            slice_flagged = {key for key in ids if SCORES[key] >= cutoff}
+            expected_slice_recall = len(slice_flagged & positive_ids) / len(positive_ids)
+            expected_slice_precision = (
+                len(slice_flagged & positive_ids) / len(slice_flagged)
+                if slice_flagged
+                else None
+            )
+            self.assertAlmostEqual(
+                report.slices["modality"][modality]["recall_at_target_precision"].value,
+                expected_slice_recall,
+            )
+            if expected_slice_precision is None:
+                self.assertIsNone(
+                    report.slices["modality"][modality]["precision_at_target_precision"].value
+                )
+            else:
+                self.assertAlmostEqual(
+                    report.slices["modality"][modality]["precision_at_target_precision"].value,
+                    expected_slice_precision,
+                )
 
-        unmet_context = EvaluationContext(
+        met_scores = {
+            **SCORES,
+            "p1": cutoff + 1.0,
+            "p2": cutoff + 0.5,
+            "n1": cutoff - 1.0,
+            "n2": cutoff - 2.0,
+            "u1": 0.0,
+        }
+        met = ModelEvaluator(
+            calibrator=calibrator,
+            context=EvaluationContext(
+                raw_scores=met_scores, strata=STRATA, frozen_threshold=threshold
+            ),
+            config=config(),
+        ).evaluate(build_examples(), build_metadata())
+        self.assertEqual(met.precision_target["status"], "met")
+        self.assertAlmostEqual(met.metrics["precision_at_target_precision"].value, 1.0)
+        self.assertAlmostEqual(met.metrics["recall_at_target_precision"].value, 1.0)
+        self.assertEqual(met.precision_target["fallback_to"], [])
+
+        unmet_scores = {
+            **SCORES,
+            "p1": cutoff - 1.0,
+            "p2": cutoff - 0.5,
+            "n1": cutoff + 1.0,
+            "n2": cutoff - 0.5,
+            "u1": 0.0,
+        }
+        unmet = ModelEvaluator(
+            calibrator=calibrator,
+            context=EvaluationContext(
+                raw_scores=unmet_scores, strata=STRATA, frozen_threshold=threshold
+            ),
+            config=config(),
+        ).evaluate(build_examples(), build_metadata())
+        self.assertEqual(unmet.precision_target["status"], "target_unmet")
+        self.assertAlmostEqual(unmet.metrics["precision_at_target_precision"].value, 0.0)
+        self.assertAlmostEqual(unmet.metrics["recall_at_target_precision"].value, 0.0)
+        self.assertEqual(unmet.precision_target["fallback_to"], [])
+
+    def test_frozen_threshold_provenance_mismatch_is_rejected(self) -> None:
+        calibrator, _ = build_verified_calibrator()
+        base = build_frozen_threshold(calibrator)
+        invalid_thresholds = [
+            build_frozen_threshold(
+                calibrator,
+                provenance_overrides={"quality_report_sha256": "0" * 64},
+            ),
+            build_frozen_threshold(
+                calibrator, provenance_overrides={"calibration_part": "fit"}
+            ),
+            build_frozen_threshold(
+                calibrator, provenance_overrides={"split": "test"}
+            ),
+            build_frozen_threshold(
+                calibrator, provenance_overrides={"achieved_check_precision": "0"}
+            ),
+            build_frozen_threshold(
+                calibrator, provenance_overrides={"scorer_artifact_id": "other@1"}
+            ),
+            build_frozen_threshold(
+                calibrator, provenance_overrides={"scorer_artifact_sha256": "b" * 64}
+            ),
+            build_frozen_threshold(
+                calibrator, provenance_overrides={"scorer_schema": "other-schema"}
+            ),
+            build_frozen_threshold(
+                calibrator, raw_score_threshold=base.raw_score_threshold + 0.01
+            ),
+            build_frozen_threshold(
+                calibrator, target_precision=base.target_precision / 2.0
+            ),
+            build_frozen_threshold(calibrator, calibration_artifact_id="other-calibrator@1"),
+            build_frozen_threshold(calibrator, calibration_artifact_sha256="f" * 64),
+        ]
+        for threshold in invalid_thresholds:
+            with self.subTest(provenance=dict(threshold.provenance)):
+                context = EvaluationContext(
+                    raw_scores=SCORES, strata=STRATA, frozen_threshold=threshold
+                )
+                with self.assertRaises(EvaluationError) as error:
+                    ModelEvaluator(
+                        calibrator=calibrator, context=context, config=config()
+                    ).evaluate(build_examples(), build_metadata())
+                self.assertEqual(error.exception.code, "frozen_threshold_provenance_mismatch")
+
+        no_calibrator_context = EvaluationContext(
             raw_scores=SCORES,
             strata=STRATA,
-            frozen_threshold=FrozenThreshold(
-                raw_score_threshold=0.75,
-                target_precision=0.9,
-                calibration_artifact_id=calibrator.artifact_id,
-                calibration_artifact_sha256=calibrator.artifact_sha256,
-            ),
+            frozen_threshold=base,
         )
-        unmet = ModelEvaluator(calibrator=calibrator, context=unmet_context, config=config()).evaluate(
-            build_examples(), build_metadata()
-        )
-        self.assertEqual(unmet.precision_target["status"], "target_unmet")
-        self.assertAlmostEqual(unmet.metrics["precision_at_target_precision"].value, 0.5)
+        with self.assertRaises(EvaluationError) as error:
+            ModelEvaluator(context=no_calibrator_context, config=config()).evaluate(
+                build_examples(), build_metadata()
+            )
+        self.assertEqual(error.exception.code, "frozen_threshold_provenance_mismatch")
 
-        unverified = ModelEvaluator(context=context, config=config()).evaluate(
-            build_examples(), build_metadata()
+    def test_frozen_threshold_without_supported_verified_quality_is_unavailable(self) -> None:
+        calibrator, _ = build_verified_calibrator(supported=False)
+        threshold = build_frozen_threshold(calibrator)
+        report = ModelEvaluator(
+            calibrator=calibrator,
+            context=EvaluationContext(
+                raw_scores=SCORES, strata=STRATA, frozen_threshold=threshold
+            ),
+            config=config(),
+        ).evaluate(build_examples(), build_metadata())
+        self.assertEqual(report.precision_target["status"], "unavailable")
+        self.assertEqual(
+            report.precision_target["reason"], "calibration_quality_unavailable"
         )
-        self.assertEqual(unverified.precision_target["status"], "unavailable")
-        self.assertIsNone(unverified.metrics.get("recall_at_target_precision"))
+        self.assertEqual(
+            report.precision_target["fallback_output"], "ordinal_uncalibrated_only"
+        )
+        self.assertIn("average_precision", report.precision_target["fallback_to"])
+        self.assertIsNone(report.metrics["recall_at_target_precision"].value)
+        self.assertEqual(
+            report.metrics["recall_at_target_precision"].status, "unavailable"
+        )
+        self.assertIsNone(report.metrics["precision_at_target_precision"].value)
+        self.assertIsNone(report.metrics["recall_at_fixed_precision"].value)
+        self.assertNotIn("raw_score_threshold", report.precision_target)
+        self.assertNotIn("calibration_artifact_id", report.precision_target)
+        self.assertFalse(report.calibration["quality_verified"])
+
+    def test_unverified_calibration_report_does_not_claim_quality_or_threshold(self) -> None:
+        calibrator, report = build_verified_calibrator()
+        unverified = Calibrator(calibrator.artifact, calibrator.artifact_sha256, report=report)
+        threshold = build_frozen_threshold(calibrator)
+        context = EvaluationContext(
+            raw_scores=SCORES,
+            strata=STRATA,
+            frozen_threshold=threshold,
+        )
+        result = ModelEvaluator(
+            calibrator=unverified, context=context, config=config()
+        ).evaluate(build_examples(), build_metadata())
+        self.assertFalse(result.calibration["quality_verified"])
+        self.assertNotIn("quality", result.calibration)
+        self.assertEqual(result.precision_target["status"], "unavailable")
+        self.assertEqual(result.precision_target["reason"], "calibration_quality_unavailable")
+
+        with self.assertRaises(EvaluationError) as error:
+            ModelEvaluator(context=context, config=config()).evaluate(
+                build_examples(), build_metadata()
+            )
+        self.assertEqual(error.exception.code, "frozen_threshold_provenance_mismatch")
+
+        without_threshold = ModelEvaluator(
+            context=EvaluationContext(raw_scores=SCORES, strata=STRATA),
+            config=config(),
+        ).evaluate(build_examples(), build_metadata())
+        self.assertEqual(without_threshold.precision_target["status"], "unavailable")
+        self.assertEqual(
+            without_threshold.precision_target["reason"], "no_verified_frozen_threshold"
+        )
+        self.assertIsNone(without_threshold.metrics.get("recall_at_target_precision"))
 
     def test_precision_target_unavailable_on_calibration_uses_fallback(self) -> None:
         examples = build_examples()
@@ -990,7 +1574,7 @@ class AmendedContractTests(unittest.TestCase):
         self.assertIsNone(report.metrics["recall_at_fixed_precision"].value)
         self.assertEqual(report.metrics["recall_at_fixed_precision"].status, "unavailable_on_calibration")
 
-    def test_precision_target_unmet_when_calibration_available_but_eval_misses(self) -> None:
+    def test_calibration_available_without_verified_threshold_is_unavailable_not_met(self) -> None:
         examples = [
             DatasetExample("p", "p-l", "p-r", Label.COPYING_POSITIVE, Split.TEST, "g1"),
             DatasetExample("n", "n-l", "n-r", Label.UNRELATED_NEGATIVE, Split.TEST, "g2"),
@@ -1007,9 +1591,11 @@ class AmendedContractTests(unittest.TestCase):
             context=context,
             config=EvaluationConfig(bootstrap_resamples=0, fixed_precision=0.90),
         ).evaluate(examples, metadata)
-        self.assertEqual(report.precision_target["status"], "target_unmet")
+        self.assertEqual(report.precision_target["status"], "unavailable")
+        self.assertEqual(report.precision_target["reason"], "no_verified_frozen_threshold")
+        self.assertIn("average_precision", report.precision_target["fallback_to"])
         self.assertIsNone(report.metrics["recall_at_fixed_precision"].value)
-        self.assertEqual(report.precision_target["fallback_to"], [])
+        self.assertEqual(report.metrics["recall_at_fixed_precision"].status, "unavailable")
 
     def test_five_groups_yield_deterministic_bootstrap_ci(self) -> None:
         examples, metadata, scores, assignments = self._examples_groups()

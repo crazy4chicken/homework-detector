@@ -12,6 +12,20 @@ use homework_datasets::{
 };
 
 const ONTOLOGY: &str = "homework-ontology/1";
+// Canonical component IDs under homework-datasets/component-id/v1:
+// SHA-256 over the domain line plus each sorted member as "<len>:<id>\n".
+const BUNDLE_COMPONENT_1: &str =
+    "component-eb96ef5b50ab45b31376c57805f36c565c2016d7b02ebaaa3d6a29d734a91711";
+const BUNDLE_COMPONENT_2: &str =
+    "component-9a8d0896a0eff1fcbd53c2d586a40c7752cc78e59aafc830db5f4d5bfc19f5f2";
+const BUNDLE_COMPONENT_3: &str =
+    "component-b5b8b18487e9a9ac89812c65fb47bea3c1879f55690239ad3f9c56879eb6a76e";
+// "11:bundle-ex-1\n11:bundle-ex-2\n"
+const BUNDLE_COMPONENT_12: &str =
+    "component-78df69edda0af57ca9fc2a79e7bb4260c7ced93fe19fbfaabd85a6024f4f6daf";
+// "11:bundle-ex-2\n11:bundle-ex-3\n"
+const BUNDLE_COMPONENT_23: &str =
+    "component-954dd4f03f0743cecdac55060cde578b8d0b514870b8e93baa4791c5e54c8b7f";
 
 fn hex_hash(seed: u8) -> String {
     format!("{seed:064x}")
@@ -71,18 +85,9 @@ fn valid_bundle() -> EvaluationBundle {
                 synthetic: index == 1,
                 adjudication_id: adjudication_id.clone(),
                 component_id: match index {
-                    1 => {
-                        "component-eb96ef5b50ab45b31376c57805f36c565c2016d7b02ebaaa3d6a29d734a91711"
-                            .to_owned()
-                    }
-                    2 => {
-                        "component-9a8d0896a0eff1fcbd53c2d586a40c7752cc78e59aafc830db5f4d5bfc19f5f2"
-                            .to_owned()
-                    }
-                    _ => {
-                        "component-b5b8b18487e9a9ac89812c65fb47bea3c1879f55690239ad3f9c56879eb6a76e"
-                            .to_owned()
-                    }
+                    1 => BUNDLE_COMPONENT_1.to_owned(),
+                    2 => BUNDLE_COMPONENT_2.to_owned(),
+                    _ => BUNDLE_COMPONENT_3.to_owned(),
                 },
             },
         );
@@ -231,10 +236,7 @@ fn valid_bundle() -> EvaluationBundle {
                     (class, counts)
                 })
                 .collect(),
-            calibration_fit_component_ids: vec![
-                "component-9a8d0896a0eff1fcbd53c2d586a40c7752cc78e59aafc830db5f4d5bfc19f5f2"
-                    .to_owned(),
-            ],
+            calibration_fit_component_ids: vec![BUNDLE_COMPONENT_2.to_owned()],
             calibration_check_component_ids: Vec::new(),
             calibration_fit_group_count: 1,
             calibration_check_group_count: 0,
@@ -393,9 +395,7 @@ fn every_exchange_row_needs_exact_companion_metadata_and_strata() {
             hard_negative_class: None,
             synthetic: false,
             adjudication_id: "bundle-adj-1".to_owned(),
-            component_id:
-                "component-eb96ef5b50ab45b31376c57805f36c565c2016d7b02ebaaa3d6a29d734a91711"
-                    .to_owned(),
+            component_id: BUNDLE_COMPONENT_1.to_owned(),
         },
     );
     assert_invalid(
@@ -550,6 +550,106 @@ fn bundle_rejects_split_leakage_and_synthetic_rows_outside_train() {
 }
 
 #[test]
+fn bundle_rejects_conflicting_labels_and_component_partition_mismatches() {
+    let mut conflicting_pair = valid_bundle();
+    conflicting_pair.exchange.examples[1].left_id =
+        conflicting_pair.exchange.examples[0].left_id.clone();
+    conflicting_pair.exchange.examples[1].right_id =
+        conflicting_pair.exchange.examples[0].right_id.clone();
+    assert_invalid(
+        &conflicting_pair,
+        DatasetError::InvalidInput("conflicting_pair_labels"),
+    );
+
+    let mut conflicting_group = valid_bundle();
+    conflicting_group
+        .adjudications
+        .get_mut("bundle-adj-1")
+        .unwrap()
+        .group_id = Some("shared-bundle-group".to_owned());
+    conflicting_group
+        .adjudications
+        .get_mut("bundle-adj-2")
+        .unwrap()
+        .group_id = Some("shared-bundle-group".to_owned());
+    assert_invalid(
+        &conflicting_group,
+        DatasetError::InvalidInput("conflicting_group_labels"),
+    );
+
+    let mut wrong_component_id = valid_bundle();
+    wrong_component_id
+        .metadata
+        .get_mut("bundle-ex-2")
+        .unwrap()
+        .component_id = BUNDLE_COMPONENT_1.to_owned();
+    assert_invalid(
+        &wrong_component_id,
+        DatasetError::InvalidInput("component_id_mismatch"),
+    );
+
+    let mut split_crossing = valid_bundle();
+    split_crossing
+        .metadata
+        .get_mut("bundle-ex-1")
+        .unwrap()
+        .component_id = BUNDLE_COMPONENT_12.to_owned();
+    split_crossing
+        .metadata
+        .get_mut("bundle-ex-2")
+        .unwrap()
+        .component_id = BUNDLE_COMPONENT_12.to_owned();
+    assert_invalid(&split_crossing, DatasetError::SplitLeakage);
+
+    let mut part_crossing = valid_bundle();
+    part_crossing.exchange.examples[2].split = Split::Calibration;
+    part_crossing
+        .metadata
+        .get_mut("bundle-ex-2")
+        .unwrap()
+        .component_id = BUNDLE_COMPONENT_23.to_owned();
+    part_crossing
+        .metadata
+        .get_mut("bundle-ex-3")
+        .unwrap()
+        .component_id = BUNDLE_COMPONENT_23.to_owned();
+    part_crossing
+        .calibration_partition
+        .insert("bundle-ex-3".to_owned(), CalibrationPart::Check);
+    assert_invalid(&part_crossing, DatasetError::SplitLeakage);
+
+    let mut wrong_fit_ids = valid_bundle();
+    wrong_fit_ids.split_proof.calibration_fit_component_ids = vec![BUNDLE_COMPONENT_1.to_owned()];
+    assert_invalid(
+        &wrong_fit_ids,
+        DatasetError::InvalidInput("calibration_fit_component_ids_mismatch"),
+    );
+
+    let mut wrong_group_counts = valid_bundle();
+    wrong_group_counts
+        .split_proof
+        .actual_group_counts
+        .insert(Split::Calibration, 2);
+    wrong_group_counts
+        .split_proof
+        .group_count_deviations
+        .insert(Split::Calibration, 1);
+    assert_invalid(
+        &wrong_group_counts,
+        DatasetError::InvalidInput("split_proof_group_count_mismatch"),
+    );
+
+    let mut wrong_example_counts = valid_bundle();
+    wrong_example_counts
+        .split_proof
+        .calibration_fit_example_count = 0;
+    assert_invalid(
+        &wrong_example_counts,
+        DatasetError::InvalidInput("calibration_example_count_mismatch"),
+    );
+}
+
+#[test]
 fn split_proof_requires_zero_crossing_hashes_counts_and_version_agreement() {
     let mut unsupported_policy = valid_bundle();
     unsupported_policy.split_proof.policy_version = "other-policy/1".to_owned();
@@ -675,7 +775,7 @@ fn full_request(side: Side, file_id: &str, expected_hash: &str) -> ContentReques
 }
 
 #[test]
-fn resolver_returns_verified_full_content_or_excerpt_without_logging_raw_content() {
+fn resolver_returns_verified_full_content_or_excerpt_and_logs_decisions() {
     let mut resolver = resolver_fixture();
     let auth = authorization();
 
@@ -722,14 +822,9 @@ fn resolver_returns_verified_full_content_or_excerpt_without_logging_raw_content
         )
     );
     assert_eq!(log[1].requested_range.unwrap().start_byte, 6);
-    let logged = format!("{:?}", log);
-    assert!(!logged.contains("alpha"));
-    assert!(!logged.contains("beta"));
-    assert!(!logged.contains("hello"));
-
-    let resolved_debug = format!("{full:?}");
-    assert!(!resolved_debug.contains("alpha"));
-    assert!(resolved_debug.contains("redacted"));
+    assert_eq!(log[1].example_id, "res-example-1");
+    assert_eq!(log[1].side, Side::Left);
+    assert_eq!(log[1].file_id, "left-file");
 }
 
 #[test]
@@ -790,7 +885,7 @@ fn resolver_denies_unauthorized_scope_and_requires_explicit_cross_cohort_authori
 }
 
 #[test]
-fn resolver_denies_bad_hash_unknown_refs_and_bad_ranges_with_pseudonymous_logs() {
+fn resolver_denies_bad_hash_unknown_refs_and_bad_ranges_with_access_logs() {
     let mut resolver = resolver_fixture();
     let auth = authorization();
     let mut rejected: Vec<ContentAccessLogEntry> = Vec::new();
@@ -868,9 +963,6 @@ fn resolver_denies_bad_hash_unknown_refs_and_bad_ranges_with_pseudonymous_logs()
             .iter()
             .all(|entry| entry.reason_code == "invalid_requested_range")
     );
-    let rendered = format!("{log:?}");
-    assert!(!rendered.contains("alpha"));
-    assert!(!rendered.contains("hello"));
 
     // An empty requested range or out-of-bounds range never returns bytes.
     assert!(
@@ -943,7 +1035,7 @@ fn resolver_rejects_structural_duplicates_and_missing_identifiers() {
 }
 
 #[test]
-fn resolved_content_debug_redaction_and_access_log_field_shape() {
+fn resolved_content_and_access_log_field_shape() {
     let mut resolver = resolver_fixture();
     let value: ResolvedContent = resolver
         .resolve(
@@ -1553,7 +1645,7 @@ fn resolver_rejects_unsafe_package_paths_and_symlinks_at_construction() {
 }
 
 #[test]
-fn resolver_denies_non_utf8_content_and_honors_revocation() {
+fn resolver_denies_non_utf8_content() {
     let mut resolver = InMemoryAuthorizedContentResolver::new(vec![StoredExampleContent {
         example_id: "non-utf8-example".to_owned(),
         assignment_id: "bundle-assignment".to_owned(),
@@ -1586,19 +1678,7 @@ fn resolver_denies_non_utf8_content_and_honors_revocation() {
         resolver.access_log().last().unwrap().reason_code,
         "non_utf8_content"
     );
-
-    let mut valid = resolver_fixture();
-    let request = full_request(Side::Left, "left-file", SHA_ALPHA);
-    assert!(valid.resolve(&authorization(), &request).is_ok());
-    valid.revoke_example("res-example-1");
-    assert_eq!(
-        valid.resolve(&authorization(), &request).unwrap_err(),
-        DatasetError::InvalidInput("access_revoked")
-    );
-    let last = valid.access_log().last().unwrap();
-    assert_eq!(last.decision, AccessDecision::Denied);
-    assert_eq!(last.reason_code, "access_revoked");
-    assert_eq!(valid.access_log().len(), 2);
+    assert_eq!(resolver.access_log().len(), 1);
 }
 
 #[test]

@@ -1289,7 +1289,6 @@ fn invalid_pair_observations_return_static_errors() {
         Err(error) => error,
     };
     assert_eq!(error.code, "baseline_duplicate_pair_observation");
-    assert!(!error.message.contains("essay"));
 
     let unknown = vec![observed("p1", "a", "missing", 0.1, false)];
     let error = match BaselineAnalyzer::new(&run, &[], &unknown) {

@@ -1,4 +1,4 @@
-"""Typed, content-redacted errors for the model boundary (REQ-060)."""
+"""Typed errors for the model boundary (REQ-060)."""
 
 from __future__ import annotations
 
@@ -16,10 +16,9 @@ __all__ = [
 
 
 class ModelError(Exception):
-    """Base error carrying a stable code and a content-redacted message.
+    """Base error carrying a stable code and message.
 
-    Messages must never contain submission content, identifiers that reveal
-    content, or credentials. Only codes and structural field names are safe.
+    Messages must never contain credentials or secrets.
     """
 
     code = "model_error"

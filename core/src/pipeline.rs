@@ -3,7 +3,7 @@
 //! calibration/threshold policy, coverage, replay provenance, and native typed
 //! handoff.
 //!
-//! The pipeline is deterministic, offline, and content-safe. It never treats an
+//! The pipeline is deterministic and offline. It never treats an
 //! unavailable scoring signal as zero: missing required features stay absent
 //! and prevent any model score or model risk claim. With no model boundary the
 //! run is pure lexical and emits raw similarity, baselines, groups, and
@@ -1304,7 +1304,7 @@ impl<'a> AuthorizedContentResolver<'a> {
 
     /// Resolve an authorized file or raw byte range for one canonical pair
     /// side. Rejects unknown pair identifiers, out-of-scope submissions, file
-    /// hash mismatches, and invalid ranges with static redacted errors.
+    /// hash mismatches, and invalid ranges with static errors.
     pub fn resolve_pair_file(
         &self,
         pair_id: &str,

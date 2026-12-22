@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .dataset import CompanionMetadata, DatasetExample, HardNegativeClass, Label, Split
-from .errors import PackageError, ValidationError
+from .errors import ArtifactError, PackageError, ValidationError
 from .features import extract_pair_features
 from .pilot_package import PilotPackageResolver
 from .scoring import LinearScorer
@@ -29,6 +29,14 @@ _STRATUM_KEYS = (
     "group_size_regime",
     "assignment_family",
 )
+_CALIBRATION_STRATUM_KEYS = {
+    "modality": "modality",
+    "language": "language",
+    "length_regime": "length",
+    "cohort_size_regime": "cohort_size",
+    "group_size_regime": "group_size",
+    "assignment_family": "assignment_family",
+}
 _EXCHANGE_FIELDS = ("example_id", "left_id", "right_id", "label", "split", "source_group_id")
 
 
@@ -152,7 +160,7 @@ def load_development_subset(package_dir: str | Path) -> DevelopmentSubsetPackage
             if value is not None and (not isinstance(value, str) or not value):
                 raise PackageError("invalid stratum value", code="invalid_strata")
             if value is not None:
-                present[key] = value
+                present[_CALIBRATION_STRATUM_KEYS[key]] = value
         if present:
             strata[example.example_id] = present
         part = entry["calibration_part"]
@@ -162,6 +170,66 @@ def load_development_subset(package_dir: str | Path) -> DevelopmentSubsetPackage
             calibration_parts[example.example_id] = part
         elif part is not None:
             raise PackageError("train row must have null calibration_part", code="invalid_calibration_partition")
+
+    fit_component_ids: set[str] = set()
+    check_component_ids: set[str] = set()
+    fit_example_count = 0
+    check_example_count = 0
+    for example in examples:
+        if example.split != Split.CALIBRATION:
+            continue
+        component_id = metadata[example.example_id].component_id
+        if calibration_parts[example.example_id] == "fit":
+            fit_component_ids.add(component_id)
+            fit_example_count += 1
+        else:
+            check_component_ids.add(component_id)
+            check_example_count += 1
+    if fit_component_ids & check_component_ids:
+        raise PackageError(
+            "calibration fit and check components cross", code="calibration_partition_crossing"
+        )
+    proof_fit_ids = split_proof.get("calibration_fit_component_ids")
+    proof_check_ids = split_proof.get("calibration_check_component_ids")
+    if not isinstance(proof_fit_ids, list) or not isinstance(proof_check_ids, list):
+        raise PackageError(
+            "split proof calibration component IDs are missing",
+            code="calibration_partition_mismatch",
+        )
+    for values in (proof_fit_ids, proof_check_ids):
+        if any(not isinstance(value, str) or not value for value in values):
+            raise PackageError(
+                "split proof calibration component IDs are malformed",
+                code="malformed_package",
+            )
+        if len(set(values)) != len(values):
+            raise PackageError(
+                "split proof calibration component IDs contain duplicates",
+                code="malformed_package",
+            )
+    if set(proof_fit_ids) & set(proof_check_ids):
+        raise PackageError(
+            "split proof calibration components cross", code="calibration_partition_crossing"
+        )
+    if set(proof_fit_ids) != fit_component_ids or set(proof_check_ids) != check_component_ids:
+        raise PackageError(
+            "split proof calibration components do not match rows",
+            code="calibration_partition_mismatch",
+        )
+    proof_counts = {
+        "calibration_fit_group_count": len(fit_component_ids),
+        "calibration_check_group_count": len(check_component_ids),
+        "calibration_fit_example_count": fit_example_count,
+        "calibration_check_example_count": check_example_count,
+    }
+    for field, expected in proof_counts.items():
+        if field in split_proof:
+            value = split_proof[field]
+            if isinstance(value, bool) or not isinstance(value, int) or value != expected:
+                raise PackageError(
+                    "split proof calibration counts do not match rows",
+                    code="calibration_partition_mismatch",
+                )
 
     entries = content_manifest.get("entries")
     if not isinstance(entries, list):
@@ -220,13 +288,17 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
     with ``write_artifacts``; no test split, labels, or gold spans are read.
     """
     from . import debug as _debug
-    from .calibration import fit_calibrator
+    from ._canonical import sha256_hex
+    from .calibration import (
+        CALIBRATION_REPORT_SCHEMA,
+        calibration_report_bytes,
+        fit_calibrator,
+    )
     from .training import LinearTrainer
 
     package = load_development_subset(package_dir)
     encoder_artifact = _debug._encoder_artifact()
     encoder_bytes = _debug.canonical_json(encoder_artifact.to_dict())
-    from ._canonical import sha256_hex
 
     encoder = _debug.HashingEncoder(encoder_artifact, sha256_hex(encoder_bytes))
     feature_map: dict[str, dict[str, float]] = {}
@@ -242,6 +314,13 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         config=training_config or _debug.TRAINING_CONFIG,
     )
     scorer = trainer.train(train_examples)
+    scorer_bytes = _debug.canonical_json(scorer.artifact.to_dict())
+    scorer_file_sha256 = sha256_hex(scorer_bytes)
+    if scorer_file_sha256 != scorer.artifact_sha256:
+        raise ArtifactError(
+            "scorer artifact bytes do not match the scorer hash",
+            code="artifact_hash_mismatch",
+        )
     calibration_examples = [example for example in package.examples if example.split == Split.CALIBRATION]
     calibration_scores = {example.example_id: scorer.score(feature_map[example.example_id]) for example in calibration_examples}
     calibrator, report = fit_calibrator(
@@ -252,7 +331,29 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         component_ids={example.example_id: package.companion_metadata[example.example_id].component_id or "" for example in calibration_examples},
         artifact_id=_debug.CALIBRATOR_ARTIFACT_ID,
         version="1.1.0",
+        scorer_artifact_id=scorer.artifact_id,
+        scorer_artifact_sha256=scorer_file_sha256,
+        scorer_schema=scorer.artifact.schema,
+        scorer_features=scorer.feature_names,
     )
+    calibrator_bytes = _debug.canonical_json(calibrator.artifact.to_dict())
+    calibrator_file_sha256 = sha256_hex(calibrator_bytes)
+    if (
+        calibrator_file_sha256 != calibrator.artifact_sha256
+        or report.artifact_id != calibrator.artifact_id
+        or report.artifact_sha256 != calibrator_file_sha256
+        or report.scorer is None
+        or report.scorer.artifact_id != scorer.artifact_id
+        or report.scorer.artifact_sha256 != scorer_file_sha256
+        or report.scorer.schema != scorer.artifact.schema
+        or report.scorer.features != scorer.feature_names
+    ):
+        raise ArtifactError(
+            "calibration report is not bound to the original artifact and scorer bytes",
+            code="calibration_report_artifact_mismatch",
+        )
+    report_bytes = calibration_report_bytes(report)
+    report_sha256 = sha256_hex(report_bytes)
     lock_hash = _debug.normalized_text_sha256((_debug._package_root() / "uv.lock").read_bytes())
     protocol_hash = _debug.normalized_text_sha256((_debug._package_root() / "evaluation-protocol.md").read_bytes())
     default_config = _debug.EvaluationConfig()
@@ -265,7 +366,14 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         "artifacts": {
             "encoder": {"file": "encoder.json", "artifact_id": encoder.artifact_id, "sha256": encoder.artifact_sha256},
             "scorer": {"file": "scorer.json", "artifact_id": scorer.artifact_id, "sha256": scorer.artifact_sha256},
-            "calibrator": {"file": "calibrator.json", "artifact_id": calibrator.artifact_id, "sha256": calibrator.artifact_sha256},
+            "calibrator": {"file": "calibrator.json", "artifact_id": calibrator.artifact_id, "sha256": calibrator_file_sha256},
+            "calibration_report": {
+                "file": "calibration_report.json",
+                "schema": CALIBRATION_REPORT_SCHEMA,
+                "sha256": report_sha256,
+                "artifact_id": report.artifact_id,
+                "artifact_sha256": report.artifact_sha256,
+            },
         },
         "seeds": {"training": 0, "evaluation_bootstrap": default_config.bootstrap_seed},
         "tolerance": dict(_debug.TOLERANCE),
@@ -297,8 +405,9 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         manifest=manifest,
         file_bytes={
             "encoder.json": encoder_bytes,
-            "scorer.json": _debug.canonical_json(scorer.artifact.to_dict()),
-            "calibrator.json": _debug.canonical_json(calibrator.artifact.to_dict()),
+            "scorer.json": scorer_bytes,
+            "calibrator.json": calibrator_bytes,
+            "calibration_report.json": report_bytes,
             "manifest.json": _debug.canonical_json(manifest),
         },
         examples=list(package.examples),

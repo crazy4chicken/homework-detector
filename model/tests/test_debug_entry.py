@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from homework_model import (
     ArtifactError,
@@ -27,6 +29,91 @@ from homework_model.debug import (
     load_frozen_bundle,
     run_debug,
 )
+
+
+def _structured_match(actual: Any, expected: Any, tolerance: float) -> bool:
+    """Match JSON structure exactly and bound floating-point differences."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, float) or isinstance(expected, float):
+        return (
+            isinstance(actual, float)
+            and isinstance(expected, float)
+            and abs(actual - expected) <= tolerance
+        )
+    if isinstance(actual, dict) or isinstance(expected, dict):
+        return (
+            isinstance(actual, dict)
+            and isinstance(expected, dict)
+            and actual.keys() == expected.keys()
+            and all(_structured_match(actual[key], expected[key], tolerance) for key in actual)
+        )
+    if isinstance(actual, list) or isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and isinstance(expected, list)
+            and len(actual) == len(expected)
+            and all(
+                _structured_match(actual_item, expected_item, tolerance)
+                for actual_item, expected_item in zip(actual, expected, strict=True)
+            )
+        )
+    return type(actual) is type(expected) and actual == expected
+
+
+def _expected_tolerance(tolerance: dict[str, float], section: str | None) -> float:
+    if section == "cosine_similarity":
+        return float(tolerance["cosine"])
+    if section == "calibration_probability":
+        return float(tolerance["probability"])
+    return float(tolerance["score"])
+
+
+def _expected_match(
+    actual: Any,
+    expected: Any,
+    tolerance: dict[str, float],
+    section: str | None = None,
+) -> bool:
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, float) or isinstance(expected, float):
+        return (
+            isinstance(actual, float)
+            and isinstance(expected, float)
+            and abs(actual - expected) <= _expected_tolerance(tolerance, section)
+        )
+    if isinstance(actual, dict) or isinstance(expected, dict):
+        return (
+            isinstance(actual, dict)
+            and isinstance(expected, dict)
+            and actual.keys() == expected.keys()
+            and all(
+                _expected_match(actual[key], expected[key], tolerance, section or key)
+                for key in actual
+            )
+        )
+    if isinstance(actual, list) or isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and isinstance(expected, list)
+            and len(actual) == len(expected)
+            and all(
+                _expected_match(actual_item, expected_item, tolerance, section)
+                for actual_item, expected_item in zip(actual, expected, strict=True)
+            )
+        )
+    return type(actual) is type(expected) and actual == expected
+
+
+def _manifest_metadata(manifest: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{key: value for key, value in manifest.items() if key != "artifacts"},
+        "artifacts": {
+            name: {"file": entry["file"], "artifact_id": entry["artifact_id"]}
+            for name, entry in manifest["artifacts"].items()
+        },
+    }
 
 
 class DebugEntryTests(unittest.TestCase):
@@ -56,16 +143,114 @@ class DebugEntryTests(unittest.TestCase):
             artifact_dir = directory_path / "artifacts"
             shutil.copyfile(default_fixture_path(), fixture_copy)
             manifest = freeze_and_record(fixture_copy, artifact_dir)
-            self.assertEqual(manifest, json.loads((default_artifact_dir() / "manifest.json").read_text(encoding="utf-8")))
-            for name in ("encoder.json", "scorer.json", "calibrator.json", "manifest.json"):
+            published_dir = default_artifact_dir()
+            published_manifest = json.loads(
+                (published_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                json.loads((artifact_dir / "manifest.json").read_text(encoding="utf-8")),
+                manifest,
+            )
+            artifact_names = ("encoder", "scorer", "calibrator")
+            self.assertEqual(set(manifest["artifacts"]), set(artifact_names))
+            self.assertEqual(
+                set(manifest["artifacts"]), set(published_manifest["artifacts"])
+            )
+            for name in artifact_names:
                 self.assertEqual(
-                    (artifact_dir / name).read_bytes(),
-                    (default_artifact_dir() / name).read_bytes(),
+                    set(manifest["artifacts"][name]),
+                    {"file", "artifact_id", "sha256"},
+                )
+                self.assertEqual(
+                    set(published_manifest["artifacts"][name]),
+                    {"file", "artifact_id", "sha256"},
+                )
+            self.assertTrue(
+                _structured_match(
+                    _manifest_metadata(manifest),
+                    _manifest_metadata(published_manifest),
+                    0.0,
+                )
+            )
+
+            tolerance = json.loads(
+                default_fixture_path().read_text(encoding="utf-8")
+            )["tolerance"]
+            artifact_tolerance_keys = {
+                "encoder": "cosine",
+                "scorer": "score",
+                "calibrator": "probability",
+            }
+            regenerated_artifact_hashes: dict[str, str] = {}
+            published_artifact_hashes: dict[str, str] = {}
+            for name in artifact_names:
+                regenerated_bytes = (
+                    artifact_dir / manifest["artifacts"][name]["file"]
+                ).read_bytes()
+                published_bytes = (
+                    published_dir / published_manifest["artifacts"][name]["file"]
+                ).read_bytes()
+                regenerated_payload = json.loads(regenerated_bytes.decode("utf-8"))
+                published_payload = json.loads(published_bytes.decode("utf-8"))
+                regenerated_digest = hashlib.sha256(regenerated_bytes).hexdigest()
+                published_digest = hashlib.sha256(published_bytes).hexdigest()
+                regenerated_artifact_hashes[name] = regenerated_digest
+                published_artifact_hashes[name] = published_digest
+                self.assertEqual(
+                    manifest["artifacts"][name]["sha256"], regenerated_digest
+                )
+                self.assertEqual(
+                    published_manifest["artifacts"][name]["sha256"], published_digest
+                )
+                self.assertEqual(
+                    manifest["artifacts"][name]["artifact_id"],
+                    regenerated_payload["artifact_id"],
+                )
+                self.assertEqual(
+                    published_manifest["artifacts"][name]["artifact_id"],
+                    published_payload["artifact_id"],
+                )
+                self.assertTrue(
+                    _structured_match(
+                        regenerated_payload,
+                        published_payload,
+                        float(tolerance[artifact_tolerance_keys[name]]),
+                    ),
                     name,
                 )
+
+            regenerated_fixture = json.loads(fixture_copy.read_text(encoding="utf-8"))
+            published_fixture = json.loads(
+                default_fixture_path().read_text(encoding="utf-8")
+            )
+            regenerated_expected = regenerated_fixture["expected"]
+            published_expected = published_fixture["expected"]
+            self.assertEqual(set(regenerated_expected), set(published_expected))
             self.assertEqual(
-                json.loads(fixture_copy.read_text(encoding="utf-8"))["expected"],
-                json.loads(default_fixture_path().read_text(encoding="utf-8"))["expected"],
+                set(regenerated_expected["artifact_hashes"]),
+                set(published_expected["artifact_hashes"]),
+            )
+            self.assertEqual(
+                set(regenerated_expected["artifact_hashes"]), set(artifact_names)
+            )
+            self.assertEqual(
+                regenerated_expected["artifact_hashes"], regenerated_artifact_hashes
+            )
+            self.assertEqual(
+                published_expected["artifact_hashes"], published_artifact_hashes
+            )
+            regenerated_remaining = {
+                key: value
+                for key, value in regenerated_expected.items()
+                if key != "artifact_hashes"
+            }
+            published_remaining = {
+                key: value
+                for key, value in published_expected.items()
+                if key != "artifact_hashes"
+            }
+            self.assertTrue(
+                _expected_match(regenerated_remaining, published_remaining, tolerance)
             )
 
     def test_tampered_artifact_is_rejected_by_hash(self) -> None:

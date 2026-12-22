@@ -92,7 +92,7 @@ fn create_run() -> Operation {
         .operation_id(Some("createRun"))
         .summary(Some("创建异步比对运行"))
         .description(Some(
-            "接收运行清单与提交内容以进行异步处理。校验在评分前完成；请求级失败会被直接拒绝，单文件缺陷则记录在已脱敏的排除清单中。",
+            "接收运行清单与提交内容以进行异步处理。校验在评分前完成；请求级失败会被直接拒绝，单文件缺陷则记录在排除清单中。",
         ))
         .security(bearer_requirement())
         .request_body(Some(
@@ -144,7 +144,7 @@ fn get_run() -> Operation {
         .operation_id(Some("getRun"))
         .summary(Some("获取异步运行详情"))
         .description(Some(
-            "返回运行生命周期状态、已脱敏的清单摘要、覆盖情况、排除清单与版本清单。",
+            "返回运行生命周期状态、清单摘要、覆盖情况、排除清单与版本清单。",
         ))
         .security(bearer_requirement())
         .parameters(Some([run_id_path_param()]))
