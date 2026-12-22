@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from homework_model import DatasetExample, Label, Split, load_encoder
+from homework_model import DatasetExample, Label, LinearScorer, Split, load_encoder
 from homework_model.ablations import content_only_ablation_scores
 from homework_model.debug import default_artifact_dir
 
@@ -48,6 +48,24 @@ class AblationScorerTests(unittest.TestCase):
         self.assertLess(maps["lexical_fuzzy_baseline:default"]["diff"], 1.0)
         self.assertAlmostEqual(maps["whole_document_pooling:default"]["same"], 1.0, places=6)
         self.assertAlmostEqual(maps["chunked_shared_encoder:default"]["same"], 1.0, places=6)
+
+    def test_cohort_normalization_requires_scorer_and_peer_references(self) -> None:
+        scorer = LinearScorer.load(default_artifact_dir() / "scorer.json")
+        maps = content_only_ablation_scores(
+            self.examples, lambda key: self.contents[key], self.encoder, scorer=scorer
+        )
+        self.assertIn("cohort_normalization:off", maps)
+        self.assertNotIn("cohort_normalization:on", maps)
+        references = {example.example_id: [0.1 * i for i in range(10, 20)] for example in self.examples}
+        with_on = content_only_ablation_scores(
+            self.examples,
+            lambda key: self.contents[key],
+            self.encoder,
+            scorer=scorer,
+            cohort_references=references,
+        )
+        self.assertIn("cohort_normalization:on", with_on)
+        self.assertEqual(with_on["cohort_normalization:on"].keys(), maps["cohort_normalization:off"].keys())
 
 
 if __name__ == "__main__":

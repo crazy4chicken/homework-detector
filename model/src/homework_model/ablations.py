@@ -17,7 +17,8 @@ from ._canonical import sha256_hex
 from .boundary import Chunk, MediaType
 from .dataset import DatasetExample
 from .encoders import HashingEncoder, cosine_similarity
-from .features import normalize_for_features
+from .features import extract_pair_features, normalize_for_features
+from .scoring import LinearScorer
 
 __all__ = ["content_only_ablation_scores"]
 
@@ -109,6 +110,9 @@ def content_only_ablation_scores(
     examples: Sequence[DatasetExample],
     resolver: Resolver,
     encoder: HashingEncoder,
+    *,
+    scorer: LinearScorer | None = None,
+    cohort_references: Mapping[str, Sequence[float]] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Return score maps for content-only registered ablation configs.
 
@@ -147,7 +151,7 @@ def content_only_ablation_scores(
         small[eid] = _chunk_similarity(encoder, left, right, size=128, overlap=32)
         large_overlap[eid] = _chunk_similarity(encoder, left, right, size=256, overlap=128)
         coverage[eid] = _bilateral_coverage(left, right)
-    return {
+    result = {
         "exact_hash_baseline:default": exact,
         "lexical_fuzzy_baseline:default": lexical,
         "whole_document_pooling:default": whole,
@@ -159,3 +163,28 @@ def content_only_ablation_scores(
         "aggregation:top_1": dict(chunked),
         "aggregation:coverage_top_k": coverage,
     }
+    if scorer is not None:
+        cohort_off: dict[str, float] = {}
+        cohort_on: dict[str, float] | None = {}
+        for example, left_bytes, right_bytes in by_example:
+            left = left_bytes.decode("utf-8")
+            right = right_bytes.decode("utf-8")
+            eid = example.example_id
+            features = extract_pair_features(encoder, left, right)
+            features["robust_cohort_anomaly"] = 0.0
+            features["missingness_flag"] = 0.0
+            cohort_off[eid] = scorer.score(features)
+            if cohort_on is not None and cohort_references is not None and eid in cohort_references:
+                on_features = extract_pair_features(
+                    encoder, left, right, cohort_reference=cohort_references[eid]
+                )
+                if on_features["missingness_flag"] == 1.0:
+                    cohort_on = None
+                else:
+                    cohort_on[eid] = scorer.score(on_features)
+            else:
+                cohort_on = None
+        result["cohort_normalization:off"] = cohort_off
+        if cohort_on:
+            result["cohort_normalization:on"] = cohort_on
+    return result
