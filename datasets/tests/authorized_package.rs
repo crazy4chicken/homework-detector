@@ -284,6 +284,7 @@ fn valid_companion() -> BTreeMap<String, PackageCompanionRecord> {
             hard_negative_class: None,
             synthetic: false,
             adjudication_id: "adj-1".to_owned(),
+            component_id: "component-fixture-1".to_owned(),
             stratum: ExampleStratum::default(),
             calibration_part: Some(CalibrationPart::Fit),
         },

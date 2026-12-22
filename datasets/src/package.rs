@@ -469,6 +469,7 @@ pub struct PackageCompanionRecord {
     pub hard_negative_class: Option<HardNegativeClass>,
     pub synthetic: bool,
     pub adjudication_id: String,
+    pub component_id: String,
     pub stratum: ExampleStratum,
     pub calibration_part: Option<CalibrationPart>,
 }
@@ -569,11 +570,18 @@ pub fn validate_annotations_and_companion(
     {
         return Err(DatasetError::InvalidInput("companion_key_mismatch"));
     }
+    let mut component_splits: BTreeMap<&str, crate::Split> = BTreeMap::new();
     for row in &exchange.examples {
         let record = companion
             .get(&row.example_id)
             .ok_or(DatasetError::InvalidInput("missing_companion_metadata"))?;
         require_present(&record.adjudication_id, "missing_adjudication_id")?;
+        require_present(&record.component_id, "missing_component_id")?;
+        if let Some(existing) = component_splits.insert(record.component_id.as_str(), row.split)
+            && existing != row.split
+        {
+            return Err(DatasetError::SplitLeakage);
+        }
         if row.split == crate::Split::Calibration {
             if record.calibration_part.is_none() {
                 return Err(DatasetError::InvalidInput("missing_calibration_part"));
