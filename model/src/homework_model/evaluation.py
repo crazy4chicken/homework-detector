@@ -197,7 +197,6 @@ class EvaluationContext:
     strata: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     gold_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
     predicted_spans: Mapping[str, tuple[EvidenceSpan, ...]] = field(default_factory=dict)
-    content_resolver: Callable[[str], bytes] | None = None
     file_content_resolver: Callable[[FileContentReference], bytes] | None = None
     mode: str = "exhaustive"
     coverage_ledger: Mapping[str, int] = field(default_factory=dict)
@@ -704,7 +703,6 @@ def _evaluate_evidence(
     examples: Sequence[DatasetExample],
     gold_spans: Mapping[str, Sequence[EvidenceSpan]],
     predicted_spans: Mapping[str, Sequence[EvidenceSpan]],
-    resolver: Callable[[str], bytes] | None,
     *,
     file_resolver: Callable[[FileContentReference], bytes] | None = None,
     pair_joins: Mapping[str, PairJoin] | None = None,
@@ -1309,7 +1307,6 @@ class ModelEvaluator:
                 retrieved_examples,
                 evidence_gold,
                 evidence_predicted,
-                self._context.content_resolver,
                 file_resolver=self._context.file_content_resolver,
                 pair_joins=self._context.pair_joins,
             ),
