@@ -38,9 +38,10 @@ pub use package::{
     validate_content_manifest, verify_package_digests, write_package_files,
 };
 pub use reader::{
-    DecodedAnnotations, DecodedPackage, decode_annotations_json, decode_companion_metadata_json,
-    decode_content_manifest_json, decode_exchange_json, decode_full_package_files,
-    decode_package_manifest, decode_split_proof_json,
+    DecodedAnnotations, DecodedPackage, build_development_subset_files, decode_annotations_json,
+    decode_companion_metadata_json, decode_content_manifest_json, decode_exchange_json,
+    decode_full_package_files, decode_package_files, decode_package_manifest,
+    decode_split_proof_json,
 };
 pub use report::{EvaluationReport, EvaluationReportStatus, ReportValue};
 pub use resolver::{

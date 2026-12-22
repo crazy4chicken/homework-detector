@@ -1,8 +1,9 @@
 //! Independent JSON decoding of canonical package artifacts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::json::{JsonValue, parse_json_bytes};
+use crate::sha256::sha256_hex;
 use crate::{
     CalibrationPart, ConflictResolutionRecord, ContentManifest, ContentManifestEntry, DatasetError,
     DatasetScope, DatasetSplitExchange, ExampleStratum, ForcedConstraints, GenerationProvenance,
@@ -553,7 +554,7 @@ pub struct DecodedPackage {
 }
 
 /// Decode every artifact from raw package files and verify all invariants.
-pub fn decode_full_package_files(
+pub fn decode_package_files(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<DecodedPackage, DatasetError> {
     let digests = verify_package_digests(files)?;
@@ -564,9 +565,6 @@ pub fn decode_full_package_files(
             .ok_or(DatasetError::InvalidInput("missing_package_artifact"))
     };
     let manifest = decode_package_manifest(get("manifest.json")?)?;
-    if manifest.package_kind != PackageKind::Full {
-        return Err(DatasetError::InvalidInput("expected_full_package"));
-    }
     if manifest.package_id != digests.package_id
         || manifest.package_version != digests.package_version
     {
@@ -582,6 +580,33 @@ pub fn decode_full_package_files(
     let content_manifest = decode_content_manifest_json(get("content_manifest.json")?)?;
     let exchange = decode_exchange_json(get("exchange.json")?)?;
     let split_proof = decode_split_proof_json(get("split_proof.json")?)?;
+    if manifest.package_kind != split_proof.package_kind {
+        return Err(DatasetError::InvalidInput("package_kind_mismatch"));
+    }
+    if manifest.package_kind == PackageKind::DevelopmentSubset {
+        if exchange.examples.iter().any(|row| row.split == Split::Test) {
+            return Err(DatasetError::InvalidInput(
+                "test_rows_in_development_subset",
+            ));
+        }
+        let forbidden_test_key = split_proof.counts_by_split.contains_key(&Split::Test)
+            || split_proof.target_group_counts.contains_key(&Split::Test)
+            || split_proof.actual_group_counts.contains_key(&Split::Test)
+            || split_proof.target_example_counts.contains_key(&Split::Test)
+            || split_proof
+                .group_count_deviations
+                .contains_key(&Split::Test)
+            || split_proof.unit_assignments.contains_key(&Split::Test)
+            || split_proof
+                .hard_negative_class_counts
+                .values()
+                .any(|counts| counts.contains_key(&Split::Test));
+        if forbidden_test_key {
+            return Err(DatasetError::InvalidInput(
+                "test_proof_key_in_development_subset",
+            ));
+        }
+    }
     validate_annotations_and_companion(
         &manifest,
         &exchange,
@@ -632,4 +657,176 @@ pub fn decode_full_package_files(
         split_proof,
         digests,
     })
+}
+
+/// Decode and validate a full package.
+pub fn decode_full_package_files(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<DecodedPackage, DatasetError> {
+    let package = decode_package_files(files)?;
+    if package.manifest.package_kind != PackageKind::Full {
+        return Err(DatasetError::InvalidInput("expected_full_package"));
+    }
+    Ok(package)
+}
+
+/// Build a development-subset package from a decoded full package. The new
+/// package id/version are supplied by the caller; all test rows, gold spans,
+/// content references and proof test-unit keys are removed and re-sealed.
+pub fn build_development_subset_files(
+    full_files: &BTreeMap<String, Vec<u8>>,
+    package_id: &str,
+    package_version: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, DatasetError> {
+    let full = decode_full_package_files(full_files)?;
+    let included_ids: BTreeSet<&str> = full
+        .exchange
+        .examples
+        .iter()
+        .filter(|row| row.split != Split::Test)
+        .map(|row| row.example_id.as_str())
+        .collect();
+    let exchange = DatasetSplitExchange {
+        examples: full
+            .exchange
+            .examples
+            .iter()
+            .filter(|row| included_ids.contains(row.example_id.as_str()))
+            .cloned()
+            .collect(),
+    };
+    let companion: BTreeMap<String, PackageCompanionRecord> = full
+        .companion
+        .iter()
+        .filter(|(example_id, _)| included_ids.contains(example_id.as_str()))
+        .map(|(id, record)| (id.clone(), record.clone()))
+        .collect();
+    let annotation_ids: BTreeSet<&str> = companion
+        .values()
+        .map(|record| record.adjudication_id.as_str())
+        .collect();
+    let annotations: BTreeMap<String, PackageAnnotationRecord> = full
+        .annotations
+        .iter()
+        .filter(|(id, _)| annotation_ids.contains(id.as_str()))
+        .map(|(id, record)| (id.clone(), record.clone()))
+        .collect();
+    let resolutions: Vec<ConflictResolutionRecord> = full
+        .conflict_resolutions
+        .iter()
+        .filter(|resolution| annotations.contains_key(&resolution.resolved_adjudication_id))
+        .cloned()
+        .collect();
+    let content_manifest = ContentManifest {
+        entries: full
+            .content_manifest
+            .entries
+            .iter()
+            .filter(|entry| included_ids.contains(entry.example_id.as_str()))
+            .cloned()
+            .collect(),
+    };
+    let needed_file_ids: BTreeSet<&str> = content_manifest
+        .entries
+        .iter()
+        .map(|entry| entry.file_id.as_str())
+        .collect();
+    let submissions: Vec<PackageSubmission> = full
+        .manifest
+        .submissions
+        .iter()
+        .filter_map(|submission| {
+            let files: Vec<PackageFileReference> = submission
+                .files
+                .iter()
+                .filter(|file| needed_file_ids.contains(file.file_id.as_str()))
+                .cloned()
+                .collect();
+            if files.is_empty() {
+                None
+            } else {
+                Some(PackageSubmission {
+                    submission_id: submission.submission_id.clone(),
+                    author_key: submission.author_key.clone(),
+                    cohort_id: submission.cohort_id.clone(),
+                    assignment_id: submission.assignment_id.clone(),
+                    files,
+                })
+            }
+        })
+        .collect();
+    let manifest = PackageManifest {
+        package_id: package_id.to_owned(),
+        package_version: package_version.to_owned(),
+        schema_version: full.manifest.schema_version.clone(),
+        package_kind: PackageKind::DevelopmentSubset,
+        ontology_version: full.manifest.ontology_version.clone(),
+        scope: full.manifest.scope.clone(),
+        submissions,
+    };
+    let mut proof = full.split_proof.clone();
+    proof.package_kind = PackageKind::DevelopmentSubset;
+    proof.source_package_sha256 = Some(full.digests.package_sha256.clone());
+    proof.source_split_proof_sha256 =
+        Some(sha256_hex(full.split_proof.to_json_string().as_bytes()));
+    proof.immutable_version = format!("split-proof/{package_version}");
+    proof.counts_by_split.remove(&Split::Test);
+    proof.target_group_counts.remove(&Split::Test);
+    proof.actual_group_counts.remove(&Split::Test);
+    proof.target_example_counts.remove(&Split::Test);
+    proof.group_count_deviations.remove(&Split::Test);
+    proof.unit_assignments.remove(&Split::Test);
+    for counts in proof.hard_negative_class_counts.values_mut() {
+        counts.remove(&Split::Test);
+    }
+    let annotations_json =
+        annotations_to_json_string(&manifest.ontology_version, &annotations, &resolutions);
+    let companion_json = companion_metadata_to_json_string(&companion);
+    let content_json = content_manifest.to_json_string();
+    let exchange_json = exchange.to_json_string();
+    proof.exchange_sha256 = sha256_hex(exchange_json.as_bytes());
+    proof.metadata_sha256 = sha256_hex(companion_json.as_bytes());
+    proof.adjudication_sha256 = sha256_hex(annotations_json.as_bytes());
+    proof.content_manifest_sha256 = sha256_hex(content_json.as_bytes());
+    proof.validate()?;
+
+    let needed_paths: BTreeSet<&str> = manifest
+        .submissions
+        .iter()
+        .flat_map(|submission| submission.files.iter().map(|file| file.path.as_str()))
+        .collect();
+    let mut files: BTreeMap<String, Vec<u8>> = full_files
+        .iter()
+        .filter(|(path, _)| {
+            !crate::package::RESERVED_ROOT_ARTIFACTS.contains(&path.as_str())
+                && needed_paths.contains(path.as_str())
+        })
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect();
+    files.insert("manifest.json".to_owned(), manifest.to_json_bytes());
+    files.insert("annotations.json".to_owned(), annotations_json.into_bytes());
+    files.insert(
+        "companion_metadata.json".to_owned(),
+        companion_json.into_bytes(),
+    );
+    files.insert(
+        "content_manifest.json".to_owned(),
+        content_json.into_bytes(),
+    );
+    files.insert("exchange.json".to_owned(), exchange_json.into_bytes());
+    files.insert(
+        "split_proof.json".to_owned(),
+        proof.to_json_string().into_bytes(),
+    );
+    let digest = PackageDigestManifest::from_artifact_bytes(
+        &manifest.package_id,
+        &manifest.package_version,
+        &files,
+    )?;
+    files.insert(
+        "digests.json".to_owned(),
+        digest.to_json_string().into_bytes(),
+    );
+    decode_package_files(&files)?;
+    Ok(files)
 }

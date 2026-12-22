@@ -7,11 +7,12 @@ use homework_datasets::{
     MAX_DECODED_BYTES_PER_FILE, PackageAnnotationRecord, PackageCompanionRecord,
     PackageDigestManifest, PackageFileReference, PackageKind, PackageManifest, PackageSubmission,
     Side, Split, SplitExample, SplitProof, SupportingSpan, annotations_to_json_string,
-    build_full_package_files, companion_metadata_to_json_string, decode_annotations_json,
-    decode_companion_metadata_json, decode_content_manifest_json, decode_exchange_json,
-    decode_full_package_files, decode_package_manifest, decode_split_proof_json,
-    read_package_files, validate_annotations_and_companion, validate_conflict_resolutions,
-    validate_content_manifest, verify_package_digests, write_package_files,
+    build_development_subset_files, build_full_package_files, companion_metadata_to_json_string,
+    decode_annotations_json, decode_companion_metadata_json, decode_content_manifest_json,
+    decode_exchange_json, decode_full_package_files, decode_package_files, decode_package_manifest,
+    decode_split_proof_json, read_package_files, validate_annotations_and_companion,
+    validate_conflict_resolutions, validate_content_manifest, verify_package_digests,
+    write_package_files,
 };
 
 const SHA_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -725,6 +726,31 @@ fn full_package_builder_emits_exact_artifacts_and_recomputes_digests() {
     assert_eq!(decoded_package.exchange, calibration_exchange());
     assert_eq!(decoded_package.split_proof, decoded_proof);
     assert_eq!(decoded_package.digests, verified);
+    let subset = build_development_subset_files(&files, "package-fixture-subset", "1.0.1")
+        .expect("full package should yield a development subset");
+    let decoded_subset = decode_package_files(&subset).unwrap();
+    assert_eq!(
+        decoded_subset.manifest.package_kind,
+        PackageKind::DevelopmentSubset
+    );
+    assert_eq!(decoded_subset.manifest.package_id, "package-fixture-subset");
+    assert_eq!(
+        decoded_subset.split_proof.source_package_sha256,
+        Some(verified.package_sha256.clone())
+    );
+    assert!(
+        decoded_subset
+            .split_proof
+            .source_split_proof_sha256
+            .is_some()
+    );
+    assert!(
+        decoded_subset
+            .exchange
+            .examples
+            .iter()
+            .all(|row| row.split != Split::Test)
+    );
     let mut tampered = files.clone();
     tampered.get_mut("content/sample.txt").unwrap().push(b'x');
     assert_eq!(

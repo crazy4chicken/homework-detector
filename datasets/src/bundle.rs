@@ -168,6 +168,11 @@ impl SplitProof {
                         "missing_hard_negative_class_counts",
                     ))?;
             for split in [Split::Train, Split::Calibration, Split::Test] {
+                if self.package_kind == crate::PackageKind::DevelopmentSubset
+                    && split == Split::Test
+                {
+                    continue;
+                }
                 if !counts.contains_key(&split) {
                     return Err(DatasetError::InvalidInput(
                         "missing_hard_negative_split_count",
