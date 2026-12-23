@@ -9,6 +9,7 @@ selection, or real AP/inference-cost evidence.
 from __future__ import annotations
 
 import copy
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -16,6 +17,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -37,6 +39,7 @@ from homework_model import (
     Label,
     LockedTrainRows,
     MediaType,
+    PairFeatureInput,
     PilotPackageResolver,
     SelectionProtocol,
     Split,
@@ -44,28 +47,39 @@ from homework_model import (
     TrainingError,
     ValidationError,
     build_inner_validation_partition,
+    capture_and_measure_candidate,
+    extract_pair_features,
+    extract_pair_features_batch,
     load_inference_cost_measurement,
     measure_and_select_candidate,
     measure_candidate_inference_costs,
     plan_candidate_experiment,
     run_candidate_experiment,
     select_candidate_experiment,
+    simple_encoder,
 )
 from homework_model._canonical import canonical_json, sha256_hex
 from homework_model import experiments as orchestrator
 from homework_model.development_package import load_development_subset
-from homework_model.experiments import (
-    _FixedBatchEncoder,
-    _extract_features,
-    train_candidate_encoders,
-)
+from homework_model.experiments import train_candidate_encoders
 from homework_model.evaluation import _average_precision, _rows_for
-from homework_model.features import FEATURE_NAMES
+from homework_model.features import FEATURE_NAMES, normalize_for_features
 from homework_model.formal_selection import (
     InferenceCostMeasurement,
     measure_inference_cost,
 )
 from homework_model.lora import LoraEncoder, LoraTrainingConfig, LoraTrainingResult
+from homework_model.runtime_environment import (
+    _cpu_model,
+    _installed_distributions,
+    _inventory_digest,
+    _memory_bytes,
+    _measured_model_evidence,
+    _observed_accelerator,
+    _settings,
+    _uv_lock_bytes,
+    capture_runtime_environment,
+)
 from homework_model.scoring import V1_FEATURE_SCHEMA_VERSION, V1_MISSINGNESS_RULE
 from homework_model.training import TrainingConfig
 
@@ -410,9 +424,14 @@ class CandidateOrchestrationValidationTests(unittest.TestCase):
         self.assertEqual(lora["selection_identity"]["adapter_sha256"], _ADAPTER_SHA)
         self.assertTrue(matched["control_uses_frozen_pretrained_weights"])
         self.assertEqual(report["cohort_anomaly_available"], False)
-        self.assertFalse(report["input_schedule"]["fused_multi_pair_encoding_implemented"])
+        self.assertTrue(report["input_schedule"]["multi_pair_shared_chunk_batching_implemented"])
+        self.assertFalse(report["input_schedule"]["fused_neural_kernel_implemented"])
+        self.assertFalse(report["input_schedule"]["cross_pair_vector_mixing"])
+        self.assertFalse(report["input_schedule"]["deduplicates_equal_pair_texts"])
         self.assertIn("cohort_anomaly", report["structural_limitations"])
         self.assertIn("pair_batching", report["structural_limitations"])
+        self.assertIn("runtime_environment", report["structural_limitations"])
+        self.assertIsNone(report["runtime_environment_capture"])
         self.assertEqual(report["synthetic_rows_in_validation_metrics"], 0)
         self.assertEqual(report["validation_workload"]["ordered_example_ids"], ["e04", "e10"])
         self.assertFalse(report["calibration_rows_used_for_fitting_or_selection"])
@@ -690,10 +709,9 @@ class CandidateOrchestrationCostAndSelectionTests(unittest.TestCase):
             )
             self.assertEqual(len(records), 2)
             for encoder, before in ((base, base_before), (lora, lora_before)):
-                # 10 passes x 2 pairs x 2 sides = 40 one-chunk encoder calls; no
-                # response is cached across warm-ups or the seven timed repeats.
-                self.assertEqual(len(encoder.batch_sizes) - before, 40)
-                self.assertTrue(all(size == 1 for size in encoder.batch_sizes[before:]))
+                # All eligible sides (2 pairs x 2 one-chunk sides) share one
+                # 4-chunk encoder call per pass; 10 passes x 2 arms, no cache.
+                self.assertEqual(encoder.batch_sizes[before:], [4] * 10)
         self.assertTrue(all(isinstance(record, InferenceCostMeasurement) for record in records))
         for arm, record in zip(run.arms, records, strict=True):
             self.assertTrue(record.frozen)
@@ -958,35 +976,48 @@ class CandidateOrchestrationCostAndSelectionTests(unittest.TestCase):
             select_candidate_experiment(run, expected_environment={"python_implementation": "CPython"})  # type: ignore[arg-type]
         self.assertIsNone(select_candidate_experiment(run, expected_environment=_synthetic_environment())["selected_candidate"])
 
-    def test_encoder_wrapper_caps_each_call_and_checks_provenance(self) -> None:
+    def test_encoder_batch_call_cap_and_provenance_checks(self) -> None:
         base = _ToyEncoder({f"text-{index}": (1.0, 0.0, 0.0, 0.0) for index in range(37)})
-        wrapped = _FixedBatchEncoder(base)
-        chunks = [Chunk(f"chunk-{index}", f"text-{index}", MediaType.TEXT) for index in range(37)]
-        result = wrapped.encode(chunks)
-        self.assertEqual(base.batch_sizes, [16, 16, 5])
-        self.assertEqual([embedding.chunk_id for embedding in result.embeddings], [chunk.chunk_id for chunk in chunks])
-        self.assertTrue(all(len(embedding.vector) == 4 for embedding in result.embeddings))
-        self.assertEqual((result.artifact_id, result.artifact_sha256), (base.artifact_id, base.artifact_sha256))
-        self.assertEqual(wrapped.encode([]).embeddings, ())
+        pairs = [
+            PairFeatureInput(f"l{index:02d}", f"text-{index}", f"r{index:02d}", f"text-{(index + 1) % 37}")
+            for index in range(37)
+        ]
+        features = extract_pair_features_batch(base, pairs)
+        self.assertEqual(base.batch_sizes, [16, 16, 16, 16, 10])
+        self.assertEqual(len(features), 37)
+        self.assertTrue(all(tuple(item) == FEATURE_NAMES for item in features))
+        self.assertTrue(all(item["max_cosine"] == 1.0 for item in features))
+        self.assertEqual(extract_pair_features_batch(base, ()), ())
+        self.assertEqual(base.batch_sizes, [16, 16, 16, 16, 10])
+        seen = extract_pair_features(base, "text-0", "text-1")
+        self.assertEqual(features[0], seen)
 
-        wrong_provenance = _ToyEncoder({})
+        wrong_provenance = _ToyEncoder({"x": (1.0, 0.0, 0.0, 0.0), "y": (1.0, 0.0, 0.0, 0.0)})
         wrong_provenance.provenance_tag = "different-encoder"
 
         with self.assertRaises(ArtifactError) as context:
-            _FixedBatchEncoder(wrong_provenance).encode([])
-        self.assertEqual(context.exception.code, "invalid_experiment_encoder_provenance")
+            extract_pair_features_batch(
+                wrong_provenance, [PairFeatureInput("a", "x", "b", "y")]
+            )
+        self.assertEqual(context.exception.code, "invalid_feature_encoder_provenance")
 
         class WrongOrder(_ToyEncoder):
             def encode(self, chunks: Chunk | list[Chunk] | tuple[Chunk, ...]) -> EncodingResult:
                 return EncodingResult(self.artifact_id, self.artifact_sha256, (Embedding("wrong-chunk", (1.0, 0.0, 0.0, 0.0)),))
 
         with self.assertRaises(ArtifactError) as context:
-            _FixedBatchEncoder(WrongOrder({})).encode([Chunk("expected-chunk", "x", MediaType.TEXT)])
-        self.assertEqual(context.exception.code, "invalid_experiment_encoder_result")
+            extract_pair_features_batch(
+                WrongOrder({"x": (1.0, 0.0, 0.0, 0.0), "y": (1.0, 0.0, 0.0, 0.0)}),
+                [PairFeatureInput("a", "x", "b", "y")],
+            )
+        self.assertEqual(context.exception.code, "invalid_feature_encoder_result")
 
     def test_extracted_features_declare_missing_anomaly_contract(self) -> None:
         _, run, _, _ = _toy_run("worse")
-        features = _extract_features(_FixedBatchEncoder(_ToyEncoder(_vector_map())), run.plan.data, run.plan.data.examples[4])
+        example = run.plan.data.examples[4]
+        features = extract_pair_features(
+            _ToyEncoder(_vector_map()), run.plan.data.documents[example.left_id], run.plan.data.documents[example.right_id]
+        )
         self.assertEqual(tuple(features), FEATURE_NAMES)
         self.assertEqual(features["robust_cohort_anomaly"], 0.0)
         self.assertEqual(features["missingness_flag"], 1.0)
@@ -1450,6 +1481,775 @@ class TinyLocalCandidateOrchestrationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(again, selection)
         self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, before)
+
+    def test_automatic_capture_requires_loaded_arm_facts_and_freezes_real_provenance(self) -> None:
+        import torch
+
+        original = self.orchestration.to_dict()
+        self.assertTrue(all(isinstance(arm.encoder, type(self.trained.base_encoder)) for arm in self.orchestration.arms))
+        before = {name: getattr(self.orchestration, name) for name in ("report", "plan", "arms", "workload")}
+        with mock.patch("torch.get_num_threads", side_effect=AssertionError("capture called clock or inference")), \
+                mock.patch.object(orchestrator, "_score_workload", side_effect=AssertionError("capture scored pairs")):
+            with self.assertRaises(ValidationError) as context:
+                capture_runtime_environment(self.orchestration, concurrent_workload_confirmed=False)
+            self.assertEqual(context.exception.code, "runtime_environment_concurrency_unconfirmed")
+        # Real loaded arms and an explicit acknowledgement produce the complete
+        # existing environment schema without inference, score reads, or writes.
+        with tempfile.TemporaryDirectory(prefix="homework-capture-observation-") as temporary:
+            observed = capture_runtime_environment(
+                self.orchestration, repo_root=_MODEL_ROOT, concurrent_workload_confirmed=True
+            ).to_dict()
+            environment = observed["environment"]
+            self.assertEqual(observed["evidence"]["schema"], "homework-model.runtime-environment-capture/1")
+            self.assertEqual(observed["evidence"]["encoder_devices"], [
+                self.trained.base_encoder.device, self.trained.lora_encoder.device
+            ])
+            self.assertEqual(observed["evidence"]["measured_precision"], "float32")
+            self.assertTrue(observed["evidence"]["concurrent_workload_confirmed_by_caller"])
+            self.assertFalse(observed["evidence"]["concurrent_workload_independently_probed"])
+            self.assertEqual(environment["python_implementation"], "CPython")
+            self.assertEqual(environment["python_version"], ".".join(map(str, sys.version_info[:3])))
+            self.assertEqual(environment["accelerator_device"], self.trained.base_encoder.device)
+            self.assertEqual(environment["precision"], "float32")
+            self.assertEqual(environment["concurrent_workload"], False)
+            if environment["accelerator_device"] == "cpu":
+                self.assertIsNone(environment["gpu_model"])
+                self.assertEqual(environment["gpu_count"], 0)
+                self.assertIsNone(environment["accelerator_driver"])
+            else:
+                self.assertTrue(environment["gpu_model"])
+                self.assertGreaterEqual(environment["gpu_count"], 1)
+                self.assertTrue(environment["accelerator_driver"])
+            self.assertEqual(environment["cpu_model"], _cpu_model())
+            self.assertEqual(environment["memory_bytes"], _memory_bytes())
+            self.assertEqual(environment["cpu_count"], os.cpu_count())
+            self.assertTrue(environment["thread_settings"])
+            self.assertTrue(environment["blas_settings"])
+            self.assertEqual(
+                environment["uv_lock_sha256"],
+                "053e57a4ebea567332e67d930b7c205f00290520cff8c385a73ee1a202014709",
+            )
+            self.assertEqual(len(environment["environment_lock_sha256"]), 64)
+            self.assertTrue(observed["evidence"]["distribution_inventory"])
+            # Declared device facts came from this loaded run, not from its timings.
+            self.assertEqual(
+                observed["evidence"]["runtime_versions_observed"]["torch"], importlib.metadata.version("torch")
+            )
+            self.assertEqual(
+                observed["evidence"]["runtime_versions_observed"]["transformers"],
+                importlib.metadata.version("transformers"),
+            )
+            self.assertEqual(self.orchestration.to_dict(), original)
+            self.assertEqual({name: getattr(self.orchestration, name) for name in before}, before)
+            self.assertFalse(any("synthetic" in str(value).lower() for value in environment.values()))
+            serialized = json.dumps(observed, ensure_ascii=False)
+            self.assertNotIn(str(self.root), serialized)
+            self.assertNotIn(os.environ.get("USERNAME", "NO-SUCH-USER-NAME"), serialized)
+            self.assertNotIn(sys.prefix, serialized)
+            # Same runtime and explicit acknowledgement yield identical facts.
+            again = capture_runtime_environment(
+                self.orchestration, repo_root=_MODEL_ROOT, concurrent_workload_confirmed=True
+            ).to_dict()
+            self.assertEqual(observed, again)
+            # An unreadable lockfile fails typed instead of substituting a hash.
+            with self.assertRaises(ValidationError) as context:
+                capture_runtime_environment(
+                    self.orchestration, repo_root=Path(temporary) / "missing-lock", concurrent_workload_confirmed=True
+                )
+            self.assertEqual(context.exception.code, "invalid_runtime_environment_capture")
+            self.assertEqual(list(Path(temporary).iterdir()), [])
+        # Runtime facts are not a benchmark- or fixture-specific hardcode.
+        with mock.patch("platform.platform", return_value="synthetic-capture-test-os"):
+            renamed = capture_runtime_environment(
+                self.orchestration, repo_root=_MODEL_ROOT, concurrent_workload_confirmed=True
+            ).to_dict()
+        self.assertEqual(renamed["environment"]["os"], "synthetic-capture-test-os")
+        self.assertEqual(
+            renamed["environment"]["environment_lock_sha256"], observed["environment"]["environment_lock_sha256"]
+        )
+
+    def test_captured_environment_is_frozen_and_used_for_the_decision(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="homework-capture-costs-") as temporary:
+            directory = Path(temporary) / "captured-costs"
+            captured = capture_runtime_environment(
+                self.orchestration, repo_root=_MODEL_ROOT, concurrent_workload_confirmed=True
+            ).to_dict()
+            environment = captured["environment"]
+            report = capture_and_measure_candidate(
+                self.orchestration,
+                output_dir=directory,
+                concurrent_workload_confirmed=True,
+                repo_root=_MODEL_ROOT,
+                clock_ns=_ScriptedClock(_elapsed_pair()),
+            )
+            self.assertEqual(report["runtime_environment_capture"], captured)
+            self.assertEqual(report["evidence_scope"], CANDIDATE_EXPERIMENT_SCOPE)
+            self.assertFalse(report["formal_selection_claim"])
+            self.assertFalse(report["formal_cost_measurement_claim"])
+            self.assertFalse(report["real_data_effectiveness_claim"])
+            self.assertEqual(report["status"], "structural_orchestration_complete_not_formal_selection")
+            self.assertEqual(report["selection"]["selection_status"],
+                             "average_precision_tie_broken_by_lower_frozen_inference_cost")
+            self.assertEqual(report["selection"]["selected_candidate"], LORA_CANDIDATE_ID)
+            for candidate_id, summary in report["cost_measurements"].items():
+                path = directory / summary["file"]
+                loaded = load_inference_cost_measurement(
+                    path, expected_sha256=summary["artifact_sha256"], protocol=self.plan.protocol
+                )
+                self.assertEqual(loaded.environment, environment)
+                self.assertEqual(loaded.environment_sha256, captured["evidence"]["environment_digest_sha256"])
+                self.assertEqual(summary["environment_sha256"], loaded.environment_sha256)
+                self.assertTrue(loaded.frozen)
+            # No replacement of already frozen records and no timing before refusal.
+            before = {path.name: path.read_bytes() for path in directory.iterdir()}
+            clock = _ScriptedClock([])
+            with self.assertRaises(ArtifactError) as context:
+                capture_and_measure_candidate(
+                    self.orchestration,
+                    output_dir=directory,
+                    concurrent_workload_confirmed=True,
+                    repo_root=_MODEL_ROOT,
+                    clock_ns=clock,
+                )
+            self.assertEqual(context.exception.code, "inference_cost_artifact_exists")
+            self.assertEqual(clock.calls, 0)
+            self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, before)
+            # Without the explicit acknowledgement, nothing is captured or written.
+            refused = Path(temporary) / "refused-costs"
+            with self.assertRaises(ValidationError) as context:
+                capture_and_measure_candidate(
+                    self.orchestration, output_dir=refused, concurrent_workload_confirmed=False
+                )
+            self.assertEqual(context.exception.code, "runtime_environment_concurrency_unconfirmed")
+            self.assertFalse(refused.exists())
+
+
+class CandidateMultiPairBatchingTests(unittest.TestCase):
+    """Synthetic shared-call schedule checks; no throughput or formal cost claim."""
+
+    def test_shared_batch_preserves_scalar_features_and_isolates_pairs(self) -> None:
+        documents: dict[str, str] = {}
+        examples, _, rows, _ = _toy_documents()
+        pairs: list[PairFeatureInput] = []
+        for index, example in enumerate(examples):
+            left_id, right_id = f"z-{index:02d}", f"a-{index:02d}"
+            left = "alpha beta gamma " * (1 + (index * 11) % 90) + f" tail {index}"
+            right = "alpha beta delta " * (1 + (index * 7) % 80) + f" end {index}"
+            documents[left_id], documents[right_id] = left, right
+            pairs.append(
+                PairFeatureInput(
+                    left_id,
+                    left,
+                    right_id,
+                    right,
+                    media_type=(MediaType.TEXT, MediaType.CODE, MediaType.MIXED)[index % 3],
+                )
+            )
+        mapping: dict[str, tuple[float, ...]] = {}
+        for text in documents.values():
+            normalized = normalize_for_features(text)
+            for start in range(0, len(normalized), 192):
+                mapping[normalized[start : start + 256]] = (1.0, float(len(text) % 7), 0.25, -0.1)
+        encoder = _ToyEncoder(mapping)
+        got = extract_pair_features_batch(encoder, pairs)
+        self.assertEqual(len(got), len(pairs))
+        for pair, features in zip(pairs, got, strict=True):
+            left, right = (
+                (pair.left_text, pair.right_text)
+                if pair.left_submission_id < pair.right_submission_id
+                else (pair.right_text, pair.left_text)
+            )
+            want = extract_pair_features(encoder, left, right, media_type=pair.media_type)
+            self.assertEqual(features, want)
+        self.assertGreater(len(encoder.batch_sizes), 2)
+        self.assertTrue(all(0 < size <= 16 for size in encoder.batch_sizes))
+        first_calls = len(encoder.batch_sizes)
+        # Reverse pair order must not change any individual pair's feature dict.
+        shuffled = extract_pair_features_batch(encoder, list(reversed(pairs)), batch_size=5)
+        self.assertEqual(tuple(reversed(shuffled)), got)
+        second_calls = encoder.batch_sizes[first_calls:]
+        self.assertTrue(all(0 < size <= 5 for size in second_calls))
+
+    def test_long_and_duplicate_pairs_are_scoped_not_deduplicated_or_mixed(self) -> None:
+        repeated = "same content repeated " * 120
+        distinct = "different code tokens " * 95
+        mapping: dict[str, tuple[float, ...]] = {}
+        for source, vector in (
+            (repeated, (1.0, 0.0, 0.0)),
+            (distinct, (0.6, 0.8, 0.0)),
+            ("other short", (0.0, 1.0, 0.0)),
+        ):
+            normalized = normalize_for_features(source)
+            for start in range(0, len(normalized), 192):
+                mapping[normalized[start : start + 256]] = vector
+        encoder = _ToyEncoder(mapping)
+        pairs = [
+            PairFeatureInput("l1", repeated, "r1", repeated),
+            PairFeatureInput("l2", distinct, "r2", repeated),
+            PairFeatureInput("l3", repeated, "r3", distinct),
+            PairFeatureInput("l4", repeated, "r4", repeated),
+            PairFeatureInput("l5", "other short", "r5", repeated),
+        ]
+        got = extract_pair_features_batch(encoder, pairs)
+        self.assertGreater(len(encoder.batch_sizes), 1)
+        self.assertTrue(all(size <= 16 for size in encoder.batch_sizes))
+        for pair, features in zip(pairs, got, strict=True):
+            want = extract_pair_features(encoder, pair.left_text, pair.right_text)
+            self.assertEqual(features, want)
+        self.assertEqual(got[0], got[3])
+        self.assertGreater(got[0]["max_char5_jaccard"], got[1]["max_char5_jaccard"])
+        self.assertAlmostEqual(got[1]["max_cosine"], 0.6)
+        # Disjoint nonempty vectors have a defined zero cosine, not missingness.
+        self.assertEqual(got[4]["max_cosine"], 0.0)
+        self.assertEqual(got[4]["missingness_flag"], 1.0)
+        # Identical input text is encoded again on each call, not read from a cache.
+        calls = len(encoder.batch_sizes)
+        self.assertEqual(extract_pair_features_batch(encoder, [pairs[0], pairs[3]]), (got[0], got[0]))
+        self.assertGreater(len(encoder.batch_sizes), calls)
+
+    def test_cohort_arguments_never_cross_pairs_and_missing_cohort_stays_flagged(self) -> None:
+        encoder = _ToyEncoder({"aa": (1.0, 0.0), "bb": (0.8, 0.6), "cc": (0.6, 0.8)})
+        reference = [0.1, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19]
+        pairs = [
+            PairFeatureInput("p1", "aa", "q1", "aa", cohort_reference=reference),
+            PairFeatureInput("p2", "bb", "q2", "cc"),
+            PairFeatureInput("p3", "aa", "q3", "bb", cohort_reference=reference, cohort_similarity=0.1),
+            PairFeatureInput("p4", "cc", "q4", "cc", cohort_reference=reference[:9]),
+        ]
+        got = extract_pair_features_batch(encoder, pairs, batch_size=2)
+        self.assertEqual(got[0]["missingness_flag"], 0.0)
+        self.assertNotEqual(got[0]["robust_cohort_anomaly"], 0.0)
+        self.assertEqual(got[2]["missingness_flag"], 0.0)
+        self.assertNotEqual(got[2]["robust_cohort_anomaly"], got[0]["robust_cohort_anomaly"])
+        self.assertEqual(got[1]["robust_cohort_anomaly"], 0.0)
+        self.assertEqual(got[1]["missingness_flag"], 1.0)
+        self.assertEqual(got[3]["robust_cohort_anomaly"], 0.0)
+        self.assertEqual(got[3]["missingness_flag"], 1.0)
+        for pair, features in zip(pairs, got, strict=True):
+            want = extract_pair_features(
+                encoder,
+                pair.left_text,
+                pair.right_text,
+                cohort_reference=pair.cohort_reference,
+                cohort_similarity=pair.cohort_similarity,
+            )
+            self.assertEqual(features, want)
+
+    def test_invalid_batch_requests_fail_typed_before_encoding(self) -> None:
+        encoder = _ToyEncoder({"a": (1.0, 0.0), "b": (0.0, 1.0)})
+        good = PairFeatureInput("l", "a", "r", "b")
+        for invalid in ("not-a-sequence", [object()], b"bytes"):
+            with self.assertRaises(ValidationError) as context:
+                extract_pair_features_batch(encoder, invalid)  # type: ignore[arg-type]
+            self.assertEqual(context.exception.code, "invalid_feature_batch")
+        for size in (0, 17, True, 1.5, "16"):
+            with self.assertRaises(ValidationError) as context:
+                extract_pair_features_batch(encoder, [good], batch_size=size)  # type: ignore[arg-type]
+            self.assertEqual(context.exception.code, "invalid_feature_batch")
+        with self.assertRaises(ValidationError):
+            extract_pair_features_batch(encoder, [PairFeatureInput("l", "a", "r", "b", media_type="binary")])
+        with self.assertRaises(FeatureError) as context:
+            extract_pair_features_batch(encoder, [good, PairFeatureInput("l2", " \t\n", "r2", "b")])
+        self.assertEqual(context.exception.code, "required_signal_unavailable")
+        self.assertEqual(encoder.batch_sizes, [])
+        # Invalid content in a later pair is rejected before any encoder call.
+        big = "x" * 600
+        mapping = {big: (1.0, 0.0), "small": (0.0, 1.0)}
+        failing = _ToyEncoder(mapping)
+        with self.assertRaises(FeatureError) as context:
+            extract_pair_features_batch(
+                failing,
+                [PairFeatureInput("l", big, "r", big), PairFeatureInput("l2", "small", "r2", " ")],
+            )
+        self.assertEqual(context.exception.code, "required_signal_unavailable")
+        self.assertEqual(failing.batch_sizes, [])
+
+    def test_batch_result_shape_order_provenance_and_nonfinite_values_are_rejected(self) -> None:
+        good_mapping = {"a": (1.0, 0.0), "b": (0.0, 1.0)}
+
+        class Short(_ToyEncoder):
+            def encode(self, chunks):
+                return EncodingResult(self.artifact_id, self.artifact_sha256, ())
+
+        class NotResult(_ToyEncoder):
+            def encode(self, chunks):
+                return None
+
+        class WrongId(_ToyEncoder):
+            def encode(self, chunks):
+                return EncodingResult("different@v1", self.artifact_sha256, super().encode(chunks).embeddings)
+
+        class NonFinite(_ToyEncoder):
+            def encode(self, chunks):
+                return EncodingResult(
+                    self.artifact_id, self.artifact_sha256, tuple(Embedding(c.chunk_id, (math.nan,)) for c in chunks)
+                )
+
+        class BoolComponent(_ToyEncoder):
+            def encode(self, chunks):
+                return EncodingResult(
+                    self.artifact_id, self.artifact_sha256, tuple(Embedding(c.chunk_id, (True, 0.0)) for c in chunks)
+                )
+
+        class WrongVectorType(_ToyEncoder):
+            def encode(self, chunks):
+                return EncodingResult(
+                    self.artifact_id, self.artifact_sha256, tuple(Embedding(c.chunk_id, [1.0, 0.0]) for c in chunks)
+                )
+
+        for cls, code in (
+            (Short, "invalid_feature_encoder_result"),
+            (NotResult, "invalid_feature_encoder_result"),
+            (WrongId, "invalid_feature_encoder_provenance"),
+            (NonFinite, "invalid_feature_encoder_result"),
+            (BoolComponent, "invalid_feature_encoder_result"),
+            (WrongVectorType, "invalid_feature_encoder_result"),
+        ):
+            with self.subTest(cls.__name__), self.assertRaises(ArtifactError) as context:
+                extract_pair_features_batch(cls(good_mapping), [PairFeatureInput("l", "a", "r", "b")])
+            self.assertEqual(context.exception.code, code)
+
+        missing_provenance = _ToyEncoder(good_mapping)
+        missing_provenance.artifact_id = ""
+        with self.assertRaises(ArtifactError) as context:
+            extract_pair_features_batch(missing_provenance, [PairFeatureInput("l", "a", "r", "b")])
+        self.assertEqual(context.exception.code, "invalid_feature_encoder_provenance")
+
+    def test_multichunk_scalar_and_batched_features_are_exactly_equal(self) -> None:
+        # Distinct variable-length sides, mixed media types, and empty-vector
+        # anomaly branch. A scalar comparison verifies every numeric field.
+        base = simple_encoder()
+        pairs = [
+            PairFeatureInput("s1", "alpha beta gamma delta " * 46, "t1", "alpha beta gamma omega " * 38, media_type="text"),
+            PairFeatureInput(
+                "s2",
+                "def solve(value):\n    return value + 1\n" * 50,
+                "t2",
+                "def solve(x):\n    return x - 1\n" * 40,
+                media_type="code",
+            ),
+            PairFeatureInput("s3", "中文 文本 归一化 测试 " * 31, "t3", "text and 中文 mixed " * 44, media_type="mixed"),
+            PairFeatureInput("s4", "tiny", "t4", "unrelated", media_type="text"),
+        ]
+        got = extract_pair_features_batch(base, pairs, batch_size=3)
+        for pair, features in zip(pairs, got, strict=True):
+            want = extract_pair_features(base, pair.left_text, pair.right_text, media_type=pair.media_type)
+            self.assertEqual(features, want)
+            self.assertEqual(tuple(features), FEATURE_NAMES)
+        with self.assertRaises(ValidationError) as context:
+            extract_pair_features(base, "x", "y", media_type="invalid")
+        self.assertEqual(context.exception.code, "invalid_media_type")
+
+
+class CandidateRuntimeCaptureValidationTests(unittest.TestCase):
+    """Typed refusal paths need no optional runtime and run no inference."""
+
+    def test_capture_requires_real_loaded_arms_and_explicit_exclusivity(self) -> None:
+        _, run, _, _ = _toy_run("worse")
+        for acknowledgement in (False,):
+            with self.subTest(acknowledgement=acknowledgement), self.assertRaises(ValidationError) as context:
+                capture_runtime_environment(run, concurrent_workload_confirmed=acknowledgement)  # type: ignore[arg-type]
+            self.assertEqual(context.exception.code, "runtime_environment_concurrency_unconfirmed")
+        for acknowledgement in (None, 1, "true", [], {}):
+            with self.subTest(acknowledgement=acknowledgement), self.assertRaises(ValidationError) as context:
+                capture_runtime_environment(run, concurrent_workload_confirmed=acknowledgement)  # type: ignore[arg-type]
+            self.assertEqual(context.exception.code, "invalid_runtime_environment_capture")
+        with self.assertRaises(TypeError):
+            capture_runtime_environment(run)  # type: ignore[call-arg]
+        with self.assertRaises(ValidationError) as context:
+            capture_runtime_environment(run, concurrent_workload_confirmed=True)
+        self.assertEqual(context.exception.code, "invalid_runtime_environment_capture")
+        self.assertIn("actual loaded pretrained encoders", context.exception.message)
+        with self.assertRaises(ValidationError):
+            capture_runtime_environment({"not": "a run"}, concurrent_workload_confirmed=True)
+
+        with tempfile.TemporaryDirectory(prefix="homework-capture-refusal-") as temporary:
+            before = list(Path(temporary).iterdir())
+            with self.assertRaises(ValidationError):
+                capture_and_measure_candidate(
+                    run,
+                    output_dir=Path(temporary) / "new-costs",
+                    concurrent_workload_confirmed=False,
+                    clock_ns=_ScriptedClock([]),
+                )
+            self.assertEqual(list(Path(temporary).iterdir()), before)
+            self.assertFalse((Path(temporary) / "new-costs").exists())
+
+    def test_capture_is_dependency_free_and_not_implicit(self) -> None:
+        code = (
+            "import sys, inspect, homework_model\n"
+            "assert not any(n == 'torch' or n.startswith('torch.') for n in sys.modules)\n"
+            "assert not any(n in sys.modules for n in ('transformers','peft','safetensors'))\n"
+            "assert hasattr(homework_model, 'capture_runtime_environment')\n"
+            "assert hasattr(homework_model, 'capture_and_measure_candidate')\n"
+            "assert hasattr(homework_model, 'extract_pair_features_batch')\n"
+            "params = inspect.signature(homework_model.capture_runtime_environment).parameters\n"
+            "assert params['concurrent_workload_confirmed'].default is inspect.Parameter.empty\n"
+            "params = inspect.signature(homework_model.measure_candidate_inference_costs).parameters\n"
+            "assert params['environment'].default is inspect.Parameter.empty\n"
+        )
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(_MODEL_ROOT / "src")
+        result = subprocess.run([sys.executable, "-c", code], env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class RuntimeCaptureProbeTests(unittest.TestCase):
+    """Fake runtime observations prove parsing/refusal; they are never hardware evidence."""
+
+    def test_cuda_capture_reads_visible_devices_and_a_verified_driver(self) -> None:
+        from types import SimpleNamespace as NS
+
+        class FakeTorch:
+            float32 = "torch.float32"
+            version = NS(hip=None)
+            cuda = NS(
+                is_available=lambda: True,
+                device_count=lambda: 2,
+                get_device_name=lambda index: f" Synthetic accelerator {index} ",
+                get_driver_version=lambda: 13002,
+            )
+
+        self.assertEqual(
+            _observed_accelerator(FakeTorch(), "cuda"),
+            {
+                "gpu_model": "Synthetic accelerator 0 ; Synthetic accelerator 1",
+                "gpu_count": 2,
+                "accelerator_driver": "CUDA driver API version 13002",
+            },
+        )
+        FakeTorch.cuda.get_driver_version = lambda: None
+        with mock.patch("homework_model.runtime_environment.subprocess.check_output", return_value="546.92\n"):
+            self.assertEqual(_observed_accelerator(FakeTorch(), "cuda")["accelerator_driver"], "NVIDIA driver 546.92")
+        for output in ("", "NVIDIA-SMI has failed", "546.92\n551.10\n", "unknown"):
+            with mock.patch("homework_model.runtime_environment.subprocess.check_output", return_value=output):
+                with self.assertRaises(ValidationError):
+                    _observed_accelerator(FakeTorch(), "cuda")
+        with mock.patch(
+            "homework_model.runtime_environment.subprocess.check_output",
+            side_effect=FileNotFoundError("no vendor tool"),
+        ):
+            with self.assertRaises(ValidationError):
+                _observed_accelerator(FakeTorch(), "cuda")
+        FakeTorch.version.hip = "6.0"
+        FakeTorch.cuda.get_device_name = lambda index: "ROCm synthetic GPU"
+        with self.assertRaises(ValidationError):
+            _observed_accelerator(FakeTorch(), "cuda")
+
+    def test_cuda_and_mps_missing_or_inconsistent_facts_fail_typed(self) -> None:
+        from types import SimpleNamespace as NS
+
+        fake = NS(
+            cuda=NS(is_available=lambda: False, device_count=lambda: 0),
+            version=NS(hip=None),
+            backends=NS(mps=NS(is_available=lambda: True)),
+            mps=NS(device_count=lambda: 1),
+        )
+        with self.assertRaises(ValidationError):
+            _observed_accelerator(fake, "cuda")
+        fake.cuda = NS(is_available=lambda: False, device_count=lambda: 1)
+        with self.assertRaises(ValidationError):
+            _observed_accelerator(fake, "cuda")
+        fake.cuda = NS(is_available=lambda: True, device_count=lambda: 1, get_device_name=lambda _: " ")
+        with self.assertRaises(ValidationError):
+            _observed_accelerator(fake, "cuda")
+        with mock.patch(
+            "homework_model.runtime_environment._sysctl",
+            side_effect=["26.4.1", "25F123"],
+        ), mock.patch(
+            "homework_model.runtime_environment.subprocess.check_output",
+            return_value=json.dumps({"SPDisplaysDataType": [{"sppci_model": "Synthetic Metal GPU"}]}),
+        ):
+            facts = _observed_accelerator(fake, "mps")
+        self.assertEqual(facts["gpu_count"], 1)
+        self.assertEqual(facts["accelerator_driver"], "macOS 26.4.1 build 25F123 (Metal/MPS)")
+        self.assertEqual(facts["gpu_model"], "Synthetic Metal GPU")
+        for response in ("{}", "{bad json", json.dumps({"SPDisplaysDataType": [{"sppci_model": " "}]})):
+            with mock.patch("homework_model.runtime_environment._sysctl", side_effect=["26.4.1", "25F123"]), \
+                    mock.patch(
+                        "homework_model.runtime_environment.subprocess.check_output", return_value=response
+                    ):
+                with self.assertRaises(ValidationError):
+                    _observed_accelerator(fake, "mps")
+        fake.mps = NS(device_count=lambda: 0)
+        with self.assertRaises(ValidationError):
+            _observed_accelerator(fake, "mps")
+        fake.mps = NS(device_count=lambda: 1)
+        fake.backends.mps = NS(is_available=lambda: False)
+        with self.assertRaises(ValidationError):
+            _observed_accelerator(fake, "mps")
+        with self.assertRaises(ValidationError):
+            _observed_accelerator(fake, "privateuseone")
+
+    def test_thread_and_blas_settings_come_from_runtime_and_incomplete_facts_fail(self) -> None:
+        from types import SimpleNamespace as NS
+
+        info = (
+            "ATen/Parallel:\n        at::get_num_threads() : 4\n"
+            "Intel(R) oneAPI Math Kernel Library Version 2026.2-Product Build 20260915 for Intel(R) 64\n"
+            "        mkl_get_max_threads() : 4\n        Intel(R) MKL-DNN v3.14.1 (Git Hash abc)\n"
+        )
+        value = torch = NS(
+            float32="torch.float32",
+            get_num_threads=lambda: 4,
+            get_num_interop_threads=lambda: 2,
+            __config__=NS(parallel_info=lambda: info),
+            backends=NS(
+                mkl=NS(is_available=lambda: True),
+                mkldnn=NS(is_available=lambda: True),
+                cpu=NS(get_cpu_capability=lambda: "AVX2"),
+            ),
+        )
+
+        class Parameter:
+            dtype = torch.float32
+            device = NS(type="cpu")
+
+        class Model:
+            def parameters(self):
+                return iter([Parameter()])
+
+        class E:
+            device = "cpu"
+            _model = Model()
+
+        with mock.patch.dict("os.environ", {"MKL_NUM_THREADS": "3", "OPENBLAS_NUM_THREADS": "2"}, clear=True):
+            threads, blas = _settings(torch)
+        self.assertEqual(
+            threads,
+            {
+                "torch_intraop_threads": "4",
+                "torch_interop_threads": "2",
+                "MKL_NUM_THREADS": "3",
+                "OPENBLAS_NUM_THREADS": "2",
+            },
+        )
+        self.assertEqual(blas["mkl_available"], "True")
+        self.assertEqual(blas["mkl_version"], "2026.2-Product Build 20260915")
+        self.assertEqual(blas["onednn_version"], "3.14.1")
+        self.assertEqual(blas["OPENBLAS_NUM_THREADS"], "2")
+        self.assertEqual(blas["cpu_capability"], "AVX2")
+        for broken in (None, "", "no library lines here"):
+            torch.__config__.parallel_info = lambda broken=broken: broken
+            with self.assertRaises(ValidationError):
+                _settings(torch)
+        torch.__config__.parallel_info = lambda: info
+        torch.backends.mkl.is_available = lambda: (_ for _ in ()).throw(RuntimeError("probe exploded"))
+        with self.assertRaises(ValidationError):
+            _settings(torch)
+
+    def test_inventory_capture_ignores_install_paths_and_handles_duplicates(self) -> None:
+        def distribution(name, version, path):
+            return types.SimpleNamespace(metadata={"Name": name}, version=version, _path=path)
+
+        observed = [distribution("Torch", "2.16.0", "a"), distribution("my_pkg", "1.0", "a")]
+        with mock.patch("homework_model.runtime_environment.importlib.metadata.distributions", return_value=observed):
+            first = _installed_distributions()
+            with mock.patch(
+                "homework_model.runtime_environment.importlib.metadata.distributions",
+                return_value=[distribution("Torch", "2.16.0", "other-path"), distribution("my_pkg", "1.0", "b")],
+            ):
+                second = _installed_distributions()
+        self.assertEqual(first, second)
+        self.assertEqual(first, [{"name": "my-pkg", "version": "1.0"}, {"name": "torch", "version": "2.16.0"}])
+        conflict = [distribution("Torch", "2.16.0", "a"), distribution("torch", "2.15.0", "b")]
+        with mock.patch("homework_model.runtime_environment.importlib.metadata.distributions", return_value=conflict):
+            with self.assertRaises(ValidationError):
+                _installed_distributions()
+        with mock.patch(
+            "homework_model.runtime_environment.importlib.metadata.distributions",
+            side_effect=OSError("metadata unavailable"),
+        ):
+            with self.assertRaises(ValidationError):
+                _installed_distributions()
+
+    def test_inventory_digest_is_canonical_and_lock_hash_normalizes_text(self) -> None:
+        inventory = [{"name": "alpha", "version": "1.0"}, {"name": "torch", "version": "2.16.0"}]
+        baseline = _inventory_digest(inventory, "3.12.10")
+        self.assertEqual(len(baseline), 64)
+        self.assertEqual(baseline, _inventory_digest(list(inventory), "3.12.10"))
+        self.assertNotEqual(baseline, _inventory_digest(inventory, "3.12.11"))
+        self.assertNotEqual(
+            baseline, _inventory_digest([{"name": "alpha", "version": "1.0.1"}, inventory[1]], "3.12.10")
+        )
+        with tempfile.TemporaryDirectory(prefix="homework-lock-probe-") as temporary:
+            root = Path(temporary)
+            (root / "model").mkdir()
+            (root / "model" / "uv.lock").write_bytes(b"first\r\nsecond\r\n")
+            raw = (root / "model" / "uv.lock").read_bytes()
+            self.assertEqual(_uv_lock_bytes(root), raw)
+            normalized = _uv_lock_bytes(root)
+            (root / "model" / "uv.lock").write_bytes(b"first\nsecond\n")
+            self.assertEqual(normalized.replace(b"\r\n", b"\n"), _uv_lock_bytes(root))
+            project = root / "model"
+            (project / "pyproject.toml").write_text("[project]\nname='fake'\n", encoding="utf-8")
+            self.assertEqual(_uv_lock_bytes(project).replace(b"\r\n", b"\n"), b"first\nsecond\n")
+            with self.assertRaises(ValidationError):
+                _uv_lock_bytes(root / "missing")
+        with self.assertRaises(ValidationError):
+            _uv_lock_bytes(Path(__file__))
+
+    def test_real_loaded_encoder_type_is_required_and_torch_absence_fails_typed(self) -> None:
+        from types import SimpleNamespace as NS
+
+        from homework_model.pretrained import PretrainedEncoder
+
+        _, run, _, _ = _toy_run("worse")
+        fake_encoder = PretrainedEncoder(
+            tokenizer=None,
+            model=NS(),
+            artifact_id="tiny@unit",
+            artifact_sha256="0" * 64,
+            dimension=2,
+            pooling="l2",
+            max_tokens=None,
+            torch_dtype="float32",
+            device="cpu",
+        )
+
+        def candidate_run_for(encoder):
+            arms = tuple(replace(arm, encoder=encoder) for arm in run.arms)
+            return replace(run, arms=arms)
+
+        class Borrowed:
+            pass
+
+        for encoder in (Borrowed(), self.__class__):
+            with self.assertRaises(ValidationError) as context:
+                capture_runtime_environment(candidate_run_for(encoder), concurrent_workload_confirmed=True)
+            self.assertEqual(context.exception.code, "invalid_runtime_environment_capture")
+        cpu_run = candidate_run_for(fake_encoder)
+        with self.assertRaises(ValidationError) as context:
+            capture_runtime_environment(cpu_run, concurrent_workload_confirmed=True)
+        self.assertIn(
+            context.exception.code,
+            ("invalid_runtime_environment_capture", "runtime_environment_torch_unavailable"),
+        )
+        real_import = __import__
+
+        def no_torch(name, *args, **kwargs):
+            if name == "torch":
+                raise ModuleNotFoundError("No module named 'torch'", name="torch")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=no_torch):
+            with self.assertRaises(ValidationError) as context:
+                capture_runtime_environment(cpu_run, concurrent_workload_confirmed=True)
+        self.assertEqual(context.exception.code, "runtime_environment_torch_unavailable")
+        # Reached only after real-type/device and OS/CPU validation, without a runtime import.
+        fake_encoder._device = "cuda"
+        with self.assertRaises(ValidationError) as context:
+            capture_runtime_environment(candidate_run_for(fake_encoder), concurrent_workload_confirmed=True)
+        self.assertIn(
+            context.exception.code,
+            ("runtime_environment_torch_unavailable", "invalid_runtime_environment_capture"),
+        )
+        fake_encoder._device = "cpu"
+        wrong_order = replace(cpu_run, arms=tuple(reversed(cpu_run.arms)))
+        with self.assertRaises(ValidationError) as context:
+            capture_runtime_environment(wrong_order, concurrent_workload_confirmed=True)
+        self.assertEqual(context.exception.code, "invalid_runtime_environment_capture")
+        cuda_encoder = copy.copy(fake_encoder)
+        cuda_encoder._device = "cuda"
+        mismatched = replace(cpu_run, arms=(replace(cpu_run.arms[0], encoder=cuda_encoder), cpu_run.arms[1]))
+        with self.assertRaises(ValidationError):
+            capture_runtime_environment(mismatched, concurrent_workload_confirmed=True)
+        with self.assertRaises(ValidationError) as mismatch:
+            capture_runtime_environment(mismatched, concurrent_workload_confirmed=True)
+        self.assertEqual(mismatch.exception.code, "experiment_device_mismatch")
+        # The production constructor rejects non-concrete devices; this guards
+        # the capture boundary against a mutated loaded object as well.
+        fake_encoder._device = "directml"
+        with self.assertRaises(ValidationError):
+            capture_runtime_environment(candidate_run_for(fake_encoder), concurrent_workload_confirmed=True)
+        fake_encoder._device = "cpu"
+
+    def test_measured_model_evidence_rejects_wrong_float_type_placement_and_missing_parameters(self) -> None:
+        from types import SimpleNamespace as NS
+
+        class Parameter:
+            dtype = "float32"
+            device = NS(type="cpu")
+
+        torch_like = NS(float32="float32")
+        valid_model = NS(parameters=lambda: iter([Parameter()]))
+        probe = NS(_model=valid_model, device="cpu")
+        self.assertEqual(_measured_model_evidence(torch_like, [probe]), "float32")
+        for broken_model in (
+            NS(parameters=lambda: iter(())),
+            NS(),
+            NS(parameters=lambda: (_ for _ in ()).throw(RuntimeError("inspect exploded"))),
+        ):
+            with self.assertRaises(ValidationError):
+                _measured_model_evidence(torch_like, [NS(_model=broken_model, device="cpu")])
+        Parameter.device = NS(type="cuda")
+        with self.assertRaises(ValidationError) as context:
+            _measured_model_evidence(torch_like, [probe])
+        self.assertEqual(context.exception.code, "experiment_device_mismatch")
+        Parameter.dtype = "float16"
+        Parameter.device = NS(type="cpu")
+        with self.assertRaises(ValidationError):
+            _measured_model_evidence(torch_like, [probe])
+
+    def test_unsupported_observed_runtime_refuses_before_optional_import(self) -> None:
+        import sys
+        from types import SimpleNamespace as NS
+
+        from homework_model.pretrained import PretrainedEncoder
+
+        _, run, _, _ = _toy_run("worse")
+        encoder = PretrainedEncoder(
+            tokenizer=None, model=NS(), artifact_id="tiny@unit", artifact_sha256="0" * 64,
+            dimension=2, pooling="l2", max_tokens=None, torch_dtype="float32", device="cpu",
+        )
+        cpu_run = replace(run, arms=tuple(replace(arm, encoder=encoder) for arm in run.arms))
+        cases = (
+            (mock.patch("platform.python_version", return_value="3.11.9"), "unsupported_runtime_environment"),
+            (mock.patch("sys.implementation", NS(name="pypy")), "unsupported_runtime_environment"),
+            (mock.patch("platform.machine", return_value="riscv64"), "invalid_runtime_environment_capture"),
+            (mock.patch("os.cpu_count", return_value=None), "invalid_runtime_environment_capture"),
+            (mock.patch("platform.platform", return_value=""), "invalid_runtime_environment_capture"),
+            (mock.patch("homework_model.runtime_environment._cpu_model", return_value=""), "invalid_runtime_environment_capture"),
+        )
+        for patcher, code in cases:
+            with self.subTest(code=code), patcher:
+                with mock.patch.dict(sys.modules, {"torch": None}):
+                    with self.assertRaises(ValidationError) as context:
+                        capture_runtime_environment(cpu_run, concurrent_workload_confirmed=True)
+                self.assertEqual(context.exception.code, code)
+        with mock.patch("platform.machine", return_value="x86_64") as machine, \
+                mock.patch("platform.python_version", return_value="3.12.10"), \
+                mock.patch("sys.implementation", NS(name="cpython")), \
+                mock.patch("platform.platform", return_value="Synthetic OS"), \
+                mock.patch("os.cpu_count", return_value=2), \
+                mock.patch("homework_model.runtime_environment._cpu_model", return_value="Synthetic CPU"), \
+                mock.patch("homework_model.runtime_environment._memory_bytes", return_value=1024), \
+                mock.patch.dict(sys.modules, {"torch": None}):
+            with self.assertRaises(ValidationError) as context:
+                capture_runtime_environment(cpu_run, concurrent_workload_confirmed=True)
+            self.assertIn(context.exception.code, ("runtime_environment_torch_unavailable", "invalid_runtime_environment_capture"))
+            machine.assert_called_once_with()
+
+    def test_os_cpu_and_memory_probes_reject_empty_or_unavailable_facts(self) -> None:
+        self.assertTrue(_cpu_model())
+        self.assertIs(type(_memory_bytes()), int)
+        self.assertGreater(_memory_bytes(), 0)
+        with mock.patch("homework_model.runtime_environment._cpu_model", return_value=" "):
+            _, run, _, _ = _toy_run("worse")
+            from types import SimpleNamespace as NS
+            from homework_model.pretrained import PretrainedEncoder
+
+            encoder = PretrainedEncoder(
+                tokenizer=None, model=NS(), artifact_id="tiny@unit", artifact_sha256="0" * 64,
+                dimension=2, pooling="l2", max_tokens=None, torch_dtype="float32", device="cpu",
+            )
+            arm = replace(run.arms[0], encoder=encoder)
+            with self.assertRaises(ValidationError):
+                capture_runtime_environment(replace(run, arms=(arm, run.arms[1])), concurrent_workload_confirmed=True)
+        if sys.platform == "darwin":
+            with mock.patch("homework_model.runtime_environment.subprocess.check_output", return_value=""):
+                with self.assertRaises(ValidationError):
+                    _cpu_model()
 
 
 if __name__ == "__main__":

@@ -13,14 +13,17 @@ import math
 import statistics
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-from .boundary import Chunk, Encoder, MediaType
+from .boundary import Chunk, Embedding, Encoder, EncodingResult, MediaType
 from .encoders import cosine_similarity
-from .errors import FeatureError, ValidationError
+from .errors import ArtifactError, FeatureError, ValidationError
 
 __all__ = [
     "FEATURE_NAMES",
+    "PairFeatureInput",
     "extract_pair_features",
+    "extract_pair_features_batch",
     "extract_pair_features_for_submissions",
     "normalize_for_features",
     "order_pair_texts_by_submission_id",
@@ -38,6 +41,25 @@ _CHUNK_SCALARS = 256
 _CHUNK_OVERLAP = 64
 _MIN_RUN = 5
 _MIN_COHORT_PEERS = 10
+_MAX_CHUNK_BATCH = 16
+
+
+@dataclass(frozen=True, slots=True)
+class PairFeatureInput:
+    """One typed pair request for ordered, multi-pair feature extraction.
+
+    Sides are ordered by ascending opaque submission IDs before encoding.
+    Optional cohort evidence belongs only to this input; the batch never
+    shares similarity values or peer references between pairs.
+    """
+
+    left_submission_id: str
+    left_text: str
+    right_submission_id: str
+    right_text: str
+    media_type: MediaType | str = MediaType.TEXT
+    cohort_reference: Sequence[float] | None = None
+    cohort_similarity: float | None = None
 
 
 def normalize_for_features(text: str) -> str:
@@ -142,39 +164,26 @@ def _robust_anomaly(value: float, reference: Sequence[float] | None) -> float | 
     return (value - median) / (1.4826 * mad)
 
 
-def extract_pair_features(
-    encoder: Encoder,
-    left_text: str,
-    right_text: str,
-    *,
-    media_type: MediaType | str = MediaType.TEXT,
-    cohort_reference: Sequence[float] | None = None,
-    cohort_similarity: float | None = None,
-) -> dict[str, float]:
-    """Compute the fixed symmetric five-feature set for one pair of texts.
-
-    Unavailable non-anomaly signals (empty normalized content, undefined
-    coverage/lexical/cosine) raise ``FeatureError`` with code
-    ``required_signal_unavailable`` and produce no score. An unavailable
-    cohort anomaly is represented only as ``robust_cohort_anomaly=0`` with
-    ``missingness_flag=1``.
-    """
-    if not isinstance(left_text, str) or not isinstance(right_text, str):
-        raise ValidationError("pair texts must be strings", code="invalid_text")
+def _resolve_media_type(media_type: MediaType | str) -> MediaType:
     try:
-        media = media_type if isinstance(media_type, MediaType) else MediaType(str(media_type))
+        return media_type if isinstance(media_type, MediaType) else MediaType(str(media_type))
     except ValueError as exc:
         raise ValidationError("media_type must be text, code, or mixed", code="invalid_media_type") from exc
 
-    left_normalized = normalize_for_features(left_text)
-    right_normalized = normalize_for_features(right_text)
-    if not left_normalized or not right_normalized:
-        raise FeatureError("normalized content is required for feature computation", code="required_signal_unavailable")
-    left_chunks = _chunks_for_text(left_normalized, "left", media)
-    right_chunks = _chunks_for_text(right_normalized, "right", media)
-    left_encoded = encoder.encode(left_chunks).embeddings
-    right_encoded = encoder.encode(right_chunks).embeddings
-    similarities = [[cosine_similarity(l.vector, r.vector) for r in right_encoded] for l in left_encoded]
+
+def _features_from_embeddings(
+    left_normalized: str,
+    right_normalized: str,
+    left_chunks: Sequence[Chunk],
+    right_chunks: Sequence[Chunk],
+    left_embeddings: Sequence[Embedding],
+    right_embeddings: Sequence[Embedding],
+    *,
+    cohort_reference: Sequence[float] | None,
+    cohort_similarity: float | None,
+) -> dict[str, float]:
+    """Assemble one pair's features solely from that pair's own vectors."""
+    similarities = [[cosine_similarity(l.vector, r.vector) for r in right_embeddings] for l in left_embeddings]
     max_cosine = max((value for row in similarities for value in row), default=0.0)
     max_char5 = _max_char5_jaccard(left_chunks, right_chunks)
     bilateral_coverage = _bilateral_min_coverage(left_normalized, right_normalized)
@@ -194,6 +203,189 @@ def extract_pair_features(
         "robust_cohort_anomaly": anomaly_value,
         "missingness_flag": missingness,
     }
+
+
+def extract_pair_features(
+    encoder: Encoder,
+    left_text: str,
+    right_text: str,
+    *,
+    media_type: MediaType | str = MediaType.TEXT,
+    cohort_reference: Sequence[float] | None = None,
+    cohort_similarity: float | None = None,
+) -> dict[str, float]:
+    """Compute the fixed symmetric five-feature set for one pair of texts.
+
+    Unavailable non-anomaly signals (empty normalized content, undefined
+    coverage/lexical/cosine) raise ``FeatureError`` with code
+    ``required_signal_unavailable`` and produce no score. An unavailable
+    cohort anomaly is represented only as ``robust_cohort_anomaly=0`` with
+    ``missingness_flag=1``.
+    """
+    if not isinstance(left_text, str) or not isinstance(right_text, str):
+        raise ValidationError("pair texts must be strings", code="invalid_text")
+    media = _resolve_media_type(media_type)
+
+    left_normalized = normalize_for_features(left_text)
+    right_normalized = normalize_for_features(right_text)
+    if not left_normalized or not right_normalized:
+        raise FeatureError("normalized content is required for feature computation", code="required_signal_unavailable")
+    left_chunks = _chunks_for_text(left_normalized, "left", media)
+    right_chunks = _chunks_for_text(right_normalized, "right", media)
+    left_encoded = encoder.encode(left_chunks).embeddings
+    right_encoded = encoder.encode(right_chunks).embeddings
+    return _features_from_embeddings(
+        left_normalized,
+        right_normalized,
+        left_chunks,
+        right_chunks,
+        left_encoded,
+        right_encoded,
+        cohort_reference=cohort_reference,
+        cohort_similarity=cohort_similarity,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedPair:
+    normalized: tuple[str, str]
+    chunks: tuple[list[Chunk], list[Chunk]]
+    cohort_reference: Sequence[float] | None
+    cohort_similarity: float | None
+
+
+def _validated_batch_result(
+    result: object,
+    batch: Sequence[Chunk],
+    expected_provenance: tuple[str, str],
+) -> tuple[tuple[str, str], tuple[Embedding, ...]]:
+    """Reject misaligned or non-finite batch output before scattering it."""
+    if not isinstance(result, EncodingResult):
+        raise ArtifactError("encoder returned an invalid batch result", code="invalid_feature_encoder_result")
+    if not isinstance(result.artifact_id, str) or not result.artifact_id or not isinstance(result.artifact_sha256, str):
+        raise ArtifactError("encoder batch provenance is invalid", code="invalid_feature_encoder_provenance")
+    observed = (result.artifact_id, result.artifact_sha256)
+    if observed != expected_provenance:
+        raise ArtifactError("encoder batch provenance differs from the encoder artifact", code="invalid_feature_encoder_provenance")
+    if len(result.embeddings) != len(batch):
+        raise ArtifactError("encoder batch output length differs from input", code="invalid_feature_encoder_result")
+    for chunk, embedding in zip(batch, result.embeddings, strict=True):
+        if not isinstance(embedding, Embedding) or embedding.chunk_id != chunk.chunk_id:
+            raise ArtifactError("encoder batch output order or chunk ID changed", code="invalid_feature_encoder_result")
+        if not isinstance(embedding.vector, tuple) or not embedding.vector:
+            raise ArtifactError("encoder batch vector is invalid", code="invalid_feature_encoder_result")
+        if any(
+            not isinstance(component, (int, float)) or isinstance(component, bool) or not math.isfinite(component)
+            for component in embedding.vector
+        ):
+            raise ArtifactError("encoder batch vector is not finite", code="invalid_feature_encoder_result")
+    return observed, tuple(result.embeddings)
+
+
+def extract_pair_features_batch(
+    encoder: Encoder,
+    pairs: Sequence[PairFeatureInput],
+    *,
+    batch_size: int = _MAX_CHUNK_BATCH,
+) -> tuple[dict[str, float], ...]:
+    """Extract features for ordered pairs using shared across-pair chunk batches.
+
+    Eligible pair sides are ordered by ascending submission ID. Their chunks
+    are flattened in input-pair order (left side then right side) with
+    pair-scoped, globally unique IDs and sent to ``encoder.encode`` in batches
+    of at most 16 chunks (or the smaller explicit ``batch_size``). Returned
+    vectors are scattered back by position to their originating pair. Each
+    pair's five features are computed from that pair alone; no vectors,
+    features, cohort evidence, ordering state, or results are shared between
+    pairs. The method does not deduplicate equal texts. One invalid or
+    unavailable required signal fails the call with a typed error and no
+    partial results. An empty input returns an empty tuple without encoding.
+
+    This composes the existing encoder boundary and fixed features only. It
+    adds no cross-pair attention, does not establish real-data effectiveness,
+    and is not itself an inference-cost measurement or a formal selection.
+    """
+    if isinstance(pairs, (str, bytes, bytearray)) or not isinstance(pairs, Sequence):
+        raise ValidationError("pairs must be an ordered sequence of PairFeatureInput", code="invalid_feature_batch")
+    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or not 1 <= batch_size <= _MAX_CHUNK_BATCH:
+        raise ValidationError("batch_size must be an integer in [1, 16]", code="invalid_feature_batch")
+    if any(not isinstance(pair, PairFeatureInput) for pair in pairs):
+        raise ValidationError("every batch item must be a PairFeatureInput", code="invalid_feature_batch")
+    expected_provenance = (
+        getattr(encoder, "artifact_id", None),
+        getattr(encoder, "artifact_sha256", None),
+    )
+    if (
+        not isinstance(expected_provenance[0], str)
+        or not expected_provenance[0]
+        or not isinstance(expected_provenance[1], str)
+        or not expected_provenance[1]
+    ):
+        raise ArtifactError("encoder does not expose declared artifact provenance", code="invalid_feature_encoder_provenance")
+    prepared: list[_PreparedPair] = []
+    for pair in pairs:
+        ordered_left, ordered_right = order_pair_texts_by_submission_id(
+            pair.left_submission_id, pair.left_text, pair.right_submission_id, pair.right_text
+        )
+        media = _resolve_media_type(pair.media_type)
+        left_normalized = normalize_for_features(ordered_left)
+        right_normalized = normalize_for_features(ordered_right)
+        if not left_normalized or not right_normalized:
+            raise FeatureError(
+                "normalized content is required for feature computation", code="required_signal_unavailable"
+            )
+        prepared.append(
+            _PreparedPair(
+                normalized=(left_normalized, right_normalized),
+                chunks=(
+                    _chunks_for_text(left_normalized, "left", media),
+                    _chunks_for_text(right_normalized, "right", media),
+                ),
+                cohort_reference=pair.cohort_reference,
+                cohort_similarity=pair.cohort_similarity,
+            )
+        )
+    if not prepared:
+        return ()
+
+    flattened: list[Chunk] = []
+    routes: list[tuple[int, int]] = []
+    for pair_index, item in enumerate(prepared):
+        for side_index, side_chunks in enumerate(item.chunks):
+            for chunk in side_chunks:
+                # The same local chunk IDs repeat on every pair. Scoping makes
+                # the shared encoder input valid and preserves routing exactly.
+                flattened.append(
+                    Chunk(
+                        chunk_id=f"pair-{pair_index:06d}-{chunk.chunk_id}",
+                        text=chunk.text,
+                        media_type=chunk.media_type,
+                    )
+                )
+                routes.append((pair_index, side_index))
+
+    vectors: list[list[list[Embedding]]] = [[[], []] for _ in prepared]
+    for start in range(0, len(flattened), batch_size):
+        batch = flattened[start : start + batch_size]
+        observed, embeddings = _validated_batch_result(encoder.encode(batch), batch, expected_provenance)
+        for (pair_index, side_index), embedding in zip(routes[start : start + batch_size], embeddings, strict=True):
+            vectors[pair_index][side_index].append(embedding)
+
+    results: list[dict[str, float]] = []
+    for item, pair_vectors in zip(prepared, vectors, strict=True):
+        results.append(
+            _features_from_embeddings(
+                item.normalized[0],
+                item.normalized[1],
+                item.chunks[0],
+                item.chunks[1],
+                pair_vectors[0],
+                pair_vectors[1],
+                cohort_reference=item.cohort_reference,
+                cohort_similarity=item.cohort_similarity,
+            )
+        )
+    return tuple(results)
 
 
 def extract_pair_features_for_submissions(

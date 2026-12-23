@@ -24,13 +24,14 @@ from types import MappingProxyType
 from typing import Any
 
 from ._canonical import canonical_json, sha256_hex
-from .boundary import Chunk, Embedding, EncodingResult, MediaType
+from .boundary import MediaType
 from .dataset import CompanionMetadata, DatasetExample, Label, Split
 from .errors import ArtifactError, FeatureError, SplitLeakageError, TrainingError, ValidationError
 from .evaluation import _average_precision, _rows_for
 from .features import (
     FEATURE_NAMES,
-    extract_pair_features_for_submissions,
+    PairFeatureInput,
+    extract_pair_features_batch,
     normalize_for_features,
 )
 from .formal_selection import (
@@ -63,6 +64,7 @@ __all__ = [
     "LORA_CANDIDATE_ID",
     "CandidateExperimentPlan",
     "CandidateExperimentRun",
+    "capture_and_measure_candidate",
     "LockedTrainRows",
     "TrainedCandidateEncoders",
     "load_locked_train_rows",
@@ -386,45 +388,6 @@ def train_candidate_encoders(
     return TrainedCandidateEncoders(base_encoder=base, lora_encoder=result.encoder, lora_training=result)
 
 
-class _FixedBatchEncoder:
-    """Adapter capping every encoder call at the fixed 16-chunk batch size.
-
-    This checks result provenance tightly because feature extraction consumes
-    the returned vectors directly. It does not implement fused multi-pair
-    encoding; the paired-inference batching limitation is recorded in reports.
-    """
-
-    def __init__(self, encoder: Any, *, batch_size: int = _CHUNK_BATCH_SIZE) -> None:
-        self._encoder = encoder
-        self._batch_size = batch_size
-        self._artifact_id = str(encoder.artifact_id)
-        self._artifact_sha256 = str(encoder.artifact_sha256)
-
-    def _checked(self, result: object, batch: Sequence[Chunk]) -> tuple[Embedding, ...]:
-        if not isinstance(result, EncodingResult):
-            raise ArtifactError("encoder returned an invalid result", code="invalid_experiment_encoder_result")
-        if result.artifact_id != self._artifact_id or result.artifact_sha256 != self._artifact_sha256:
-            raise ArtifactError("encoder result provenance changed", code="invalid_experiment_encoder_provenance")
-        if len(result.embeddings) != len(batch):
-            raise ArtifactError("encoder output length differs from input", code="invalid_experiment_encoder_result")
-        for chunk, embedding in zip(batch, result.embeddings, strict=True):
-            if not isinstance(embedding, Embedding) or embedding.chunk_id != chunk.chunk_id:
-                raise ArtifactError("encoder output order or chunk ID changed", code="invalid_experiment_encoder_result")
-        return tuple(result.embeddings)
-
-    def encode(self, chunks: Sequence[Chunk]) -> EncodingResult:
-        if not isinstance(chunks, Sequence) or isinstance(chunks, (str, bytes, bytearray)):
-            raise ValidationError("chunks must be an ordered sequence", code="invalid_chunks")
-        ordered = list(chunks)
-        if not ordered:
-            return EncodingResult(self._artifact_id, self._artifact_sha256, self._checked(self._encoder.encode([]), []))
-        collected: list[Embedding] = []
-        for start in range(0, len(ordered), self._batch_size):
-            batch = ordered[start : start + self._batch_size]
-            collected.extend(self._checked(self._encoder.encode(batch), batch))
-        return EncodingResult(self._artifact_id, self._artifact_sha256, tuple(collected))
-
-
 def _pair_media_type(data: LockedTrainRows, example: DatasetExample) -> MediaType:
     left = data.media_types[example.left_id]
     right = data.media_types[example.right_id]
@@ -433,13 +396,12 @@ def _pair_media_type(data: LockedTrainRows, example: DatasetExample) -> MediaTyp
     return MediaType.MIXED
 
 
-def _extract_features(encoder: _FixedBatchEncoder, data: LockedTrainRows, example: DatasetExample) -> dict[str, float]:
-    return extract_pair_features_for_submissions(
-        encoder,
-        example.left_id,
-        data.documents[example.left_id],
-        example.right_id,
-        data.documents[example.right_id],
+def _pair_input(data: LockedTrainRows, example: DatasetExample) -> PairFeatureInput:
+    return PairFeatureInput(
+        left_submission_id=example.left_id,
+        left_text=data.documents[example.left_id],
+        right_submission_id=example.right_id,
+        right_text=data.documents[example.right_id],
         media_type=_pair_media_type(data, example),
     )
 
@@ -515,18 +477,21 @@ def _build_workload(plan: CandidateExperimentPlan) -> _ValidationWorkload:
 def _score_workload(
     encoder: Any, scorer: LinearScorer, workload: _ValidationWorkload, data: LockedTrainRows
 ) -> tuple[float, ...]:
-    """Score every frozen ordered workload pair afresh in fixed groups.
+    """Score every frozen ordered workload pair afresh in groups of 16 pairs.
 
     Intended to be called inside the frozen cost-measurement callback. Nothing
-    is cached between group, arm, warm-up or repeat evaluations. Each pair is
-    still computed through the existing single-pair feature API; this is a
-    structural composition, not a formally qualified batched inference engine.
+    is cached between group, arm, warm-up or repeat evaluations. Each group
+    flattens eligible pair sides into shared encoder calls of at most 16
+    chunks, scatters each vector back to its pair by position, and computes
+    every pair's fixed features from that pair alone.
     """
-    wrapped = _FixedBatchEncoder(encoder)
     scores: list[float] = []
     for start in range(0, len(workload.items), _PAIR_BATCH_SIZE):
-        for item in workload.items[start : start + _PAIR_BATCH_SIZE]:
-            features = _extract_features(wrapped, data, item.example)
+        group = workload.items[start : start + _PAIR_BATCH_SIZE]
+        batch_features = extract_pair_features_batch(
+            encoder, [_pair_input(data, item.example) for item in group], batch_size=_CHUNK_BATCH_SIZE
+        )
+        for features in batch_features:
             if tuple(features) != FEATURE_NAMES:
                 raise FeatureError("feature extraction changed the fixed feature set", code="feature_contract_violation")
             scores.append(float(scorer.score(features)))
@@ -602,7 +567,7 @@ def _normalized_exclusions(trainer: LinearTrainer) -> dict[str, list[str]]:
 
 
 def _train_features(
-    wrapper: _FixedBatchEncoder, plan: CandidateExperimentPlan
+    encoder: Any, plan: CandidateExperimentPlan
 ) -> tuple[dict[str, dict[str, float]], list[DatasetExample]]:
     data = plan.data
     train_components = set(plan.partition.inner_train_component_ids)
@@ -616,14 +581,29 @@ def _train_features(
         or data.companion_metadata[example.example_id].component_id in train_components
     ]
     features: dict[str, dict[str, float]] = {}
-    for example in examples:
-        if example.label == Label.UNCERTAIN:
-            continue
+    eligible = [example for example in examples if example.label != Label.UNCERTAIN]
+    for start in range(0, len(eligible), _PAIR_BATCH_SIZE):
+        group = eligible[start : start + _PAIR_BATCH_SIZE]
         try:
-            features[example.example_id] = _extract_features(wrapper, data, example)
+            batch_features = extract_pair_features_batch(
+                encoder, [_pair_input(data, example) for example in group], batch_size=_CHUNK_BATCH_SIZE
+            )
         except FeatureError as exc:
             if exc.code != "required_signal_unavailable":
                 raise
+            # Preserve the exact trainer-recorded exclusions if one row in the
+            # group lacks a required signal: no partial batch is assigned.
+            for example in group:
+                try:
+                    features[example.example_id] = extract_pair_features_batch(
+                        encoder, [_pair_input(data, example)], batch_size=_CHUNK_BATCH_SIZE
+                    )[0]
+                except FeatureError as single_exc:
+                    if single_exc.code != "required_signal_unavailable":
+                        raise
+            continue
+        for example, item_features in zip(group, batch_features, strict=True):
+            features[example.example_id] = item_features
     # The trainer receives the locked inner-train-component rows, including
     # uncertain and missing-signal rows, so it records the exclusions itself.
     return features, examples
@@ -632,8 +612,7 @@ def _train_features(
 def _fit_arm_scorer(
     plan: CandidateExperimentPlan, encoder: Any, config: TrainingConfig
 ) -> tuple[LinearScorer, dict[str, list[str]]]:
-    wrapper = _FixedBatchEncoder(encoder)
-    features, examples = _train_features(wrapper, plan)
+    features, examples = _train_features(encoder, plan)
     trainer = LinearTrainer(features, config=config)
     scorer = trainer.train(examples)
     if not scorer.is_v1_compatible:
@@ -1008,7 +987,14 @@ def run_candidate_experiment(
             "overlap_scalars": 64,
             "encoder_call_chunk_cap": _CHUNK_BATCH_SIZE,
             "pair_group_cap_for_cost_callback": _PAIR_BATCH_SIZE,
-            "fused_multi_pair_encoding_implemented": False,
+            "multi_pair_shared_chunk_batching_implemented": True,
+            "fused_neural_kernel_implemented": False,
+            "multi_pair_batch_encoder_calls": (
+                "flatten ordered eligible pair sides in group order; encode up to 16 chunks per shared encoder call; "
+                "scatter returned vectors to their own pair by position"
+            ),
+            "cross_pair_vector_mixing": False,
+            "deduplicates_equal_pair_texts": False,
             "pair_text_order": "ascending opaque submission ID; IDs never enter predictive features",
         },
         "matched_comparison": {
@@ -1074,10 +1060,21 @@ def run_candidate_experiment(
             ),
             "pair_batching": (
                 "The preregistered cost protocol specifies 16 pairs per inference batch and encoder chunks batched "
-                "16 at a time. This structural composition slices the frozen ordered validation workload into "
-                "groups of at most 16 pairs, scores each through the existing single-pair feature path, and caps "
-                "every encoder call at 16 chunks. It does not provide fused 16-pair encoder execution and cannot "
-                "qualify as a formal preregistered cost measurement."
+                "16 at a time. A cost callback now slices the frozen ordered workload into groups of at most 16 "
+                "eligible pairs, flattens those pair sides into shared encoder batches of at most 16 chunks, and "
+                "scatters vectors to each pair by position before computing that pair's features. This implements "
+                "structured shared batching over the existing encoder call boundary, not a fused neural kernel or "
+                "guarantee of zero padding/waste; each pair remains isolated for features. Automatic environment "
+                "capture is available separately; no real-data evidence or formal measurement has been produced "
+                "by this structural composition."
+            ),
+            "runtime_environment": (
+                "The orchestrator does not infer hardware provenance from validation AP or timings. Automatic "
+                "environment capture reads loaded encoder/runtime/process evidence and requires an explicit "
+                "no-concurrent-workload acknowledgement; incomplete or non-CPython-3.12 observations fail typed. "
+                "Measured device and precision must match the selected loaded arms and cost records remain frozen. "
+                "Use capture_and_measure_candidate for automatic capture; measure_candidate_inference_costs still "
+                "accepts only an explicit complete environment mapping."
             ),
             "training_configuration": (
                 "LoRA defaults are the proposed configuration awaiting maintainer confirmation; the logistic "
@@ -1086,6 +1083,7 @@ def run_candidate_experiment(
             ),
         },
         "cost_measurements": {},
+        "runtime_environment_capture": None,
         "selection": None,
     }
     canonical_json(report)
@@ -1112,6 +1110,11 @@ def measure_candidate_inference_costs(
     function. Production callers omit it and use ``perf_counter_ns``. The
     callback always scores the same frozen ordered workload afresh; timings
     are selection-only and never enter scoring or AP.
+
+    A caller that wants automatic capture first calls
+    ``capture_and_measure_candidate`` (or ``capture_runtime_environment``),
+    then passes the captured mapping here explicitly. This function never
+    invents environment facts or reads them on the caller's behalf.
     """
     if not isinstance(run, CandidateExperimentRun):
         raise ValidationError("run must be a CandidateExperimentRun", code="invalid_candidate_experiment_run")
@@ -1177,6 +1180,40 @@ def measure_candidate_inference_costs(
     return tuple(reloaded)
 
 
+def capture_and_measure_candidate(
+    run: CandidateExperimentRun,
+    *,
+    output_dir: str | Path,
+    concurrent_workload_confirmed: bool,
+    repo_root: str | Path | None = None,
+    clock_ns: Any | None = None,
+) -> dict[str, Any]:
+    """Automatically capture real runtime provenance, freeze costs, and select.
+
+    Capture occurs before creating the output directory, timing any callback,
+    or writing anything. It validates the actually loaded encoder arms, and
+    requires an explicit caller acknowledgement of no concurrent workload.
+    The captured mapping is passed to the existing freeze path and reloaded
+    records drive the deterministic decision; the returned capture evidence is
+    separate provenance and is not part of any artifact identity or cost digest.
+    """
+    if not isinstance(run, CandidateExperimentRun):
+        raise ValidationError("run must be a CandidateExperimentRun", code="invalid_candidate_experiment_run")
+    from .runtime_environment import capture_runtime_environment
+
+    captured = capture_runtime_environment(
+        run, repo_root=repo_root, concurrent_workload_confirmed=concurrent_workload_confirmed
+    )
+    environment = captured.environment
+    records = measure_candidate_inference_costs(
+        run, output_dir=output_dir, environment=environment, clock_ns=clock_ns
+    )
+    decision = select_candidate_experiment(run, cost_measurements=records, expected_environment=environment)
+    report = _cost_report(run, records, decision)
+    report["runtime_environment_capture"] = json.loads(canonical_json(captured.to_dict()).decode("utf-8"))
+    return json.loads(canonical_json(report).decode("utf-8"))
+
+
 def select_candidate_experiment(
     run: CandidateExperimentRun,
     *,
@@ -1237,6 +1274,14 @@ def measure_and_select_candidate(
         run, output_dir=output_dir, environment=environment, clock_ns=clock_ns
     )
     decision = select_candidate_experiment(run, cost_measurements=records, expected_environment=environment)
+    return _cost_report(run, records, decision)
+
+
+def _cost_report(
+    run: CandidateExperimentRun,
+    records: Sequence[InferenceCostMeasurement],
+    decision: Mapping[str, Any],
+) -> dict[str, Any]:
     report = run.to_dict()
     summaries: dict[str, dict[str, Any]] = {}
     for arm, record in zip(run.arms, records, strict=True):
@@ -1263,7 +1308,7 @@ def measure_and_select_candidate(
             "median_ms_per_pair": record.median_ms_per_pair,
         }
     report["cost_measurements"] = summaries
-    report["selection"] = decision
+    report["selection"] = json.loads(canonical_json(dict(decision)).decode("utf-8"))
     report["status"] = _COMPLETE_STATUS
     canonical_json(report)
     return json.loads(canonical_json(report).decode("utf-8"))

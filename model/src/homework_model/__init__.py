@@ -90,6 +90,7 @@ from .experiments import (
     CandidateExperimentRun,
     LockedTrainRows,
     TrainedCandidateEncoders,
+    capture_and_measure_candidate,
     load_locked_train_rows,
     measure_and_select_candidate,
     measure_candidate_inference_costs,
@@ -98,7 +99,7 @@ from .experiments import (
     select_candidate_experiment,
     train_candidate_encoders,
 )
-from .features import FEATURE_NAMES, extract_pair_features
+from .features import FEATURE_NAMES, PairFeatureInput, extract_pair_features, extract_pair_features_batch
 from .formal_selection import (
     COST_MEASUREMENT_SCHEMA,
     INNER_VALIDATION_PARTITION_SCHEMA,
@@ -116,6 +117,7 @@ from .formal_selection import (
 )
 from .pilot_package import PilotPackageResolver
 from .pretrained import PRETRAINED_ENCODER_SCHEMA, PretrainedEncoder, load_pretrained_encoder
+from .runtime_environment import RuntimeEnvironmentCapture, capture_runtime_environment
 from .scoring import LinearScorer, ScoringArtifact
 from .selection import compare_candidates
 from .smoke import chunk_scalars, run_encoder_smoke
@@ -158,6 +160,7 @@ __all__ = [
     "FrozenThreshold",
     "EXCLUSION_REASONS",
     "PairJoin",
+    "PairFeatureInput",
     "FEATURE_NAMES",
     "FROZEN_BASE_CANDIDATE_ID",
     "FeatureError",
@@ -192,6 +195,7 @@ __all__ = [
     "PlattParameters",
     "REQUIRED_ABLATION_FAMILIES",
     "ReliabilityBin",
+    "RuntimeEnvironmentCapture",
     "SELECTION_DECISION_SCHEMA",
     "SELECTION_PROTOCOL_SCHEMA",
     "Scorer",
@@ -210,11 +214,14 @@ __all__ = [
     "build_inner_validation_partition",
     "calibration_quality_rule_passes",
     "calibration_report_bytes",
+    "capture_and_measure_candidate",
     "compare_candidates",
     "cosine_similarity",
     "chunk_scalars",
+    "capture_runtime_environment",
     "run_encoder_smoke",
     "extract_pair_features",
+    "extract_pair_features_batch",
     "fit_calibrator",
     "load_calibration_report",
     "load_encoder",
