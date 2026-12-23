@@ -1,8 +1,7 @@
 //! Policy and risk-classification tests for the versioned calibration and
-//! threshold artifacts described in the M0-L1 lead decision record
-//! (`core/decisions/M0-L1-lead-decisions.md`): fixture-only inputs with no
-//! model substitute and no persistence. Version-change tests below keep
-//! earlier outcomes intact while binding new calibration or threshold versions.
+//! threshold artifacts: fixture-only inputs with no model substitute and no
+//! persistence. Version-change tests below keep earlier outcomes intact while
+//! binding new calibration or threshold versions.
 
 mod common;
 

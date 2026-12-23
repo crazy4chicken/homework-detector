@@ -1,5 +1,4 @@
-//! Pipeline integration tests for the in-memory typed core handoff fixed by
-//! the M0-L1 lead decision record (`core/decisions/M0-L1-lead-decisions.md`):
+//! Pipeline integration tests for the in-memory typed core handoff:
 //! pure Rust domain outputs, no model substitute, and no persistence. The
 //! versioned history fixtures below exercise `REQ-052` by keeping earlier
 //! outputs intact while new threshold or calibration versions create
