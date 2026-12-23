@@ -13,6 +13,10 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 use crate::dto::{Disposition, Id, PairReview, PairReviewRequest, Timestamp};
 use crate::foundation::{Error, Store, audit_review};
 use crate::policy::Rejection;
+use crate::runs::{
+    corrupt_failure, error_failure, finish, serialization_failure, storage_failure,
+    transaction_error_failure, transaction_failure, ServiceFailure,
+};
 
 /// Fixed active label-definition authority version stored with trusted state.
 const ACTIVE_DEFINITION_VERSION: &str = "homework-ontology/1";
@@ -96,14 +100,19 @@ fn seed_ontology_authority(tx: &Transaction<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn active_definition_version(tx: &Transaction<'_>) -> Result<String, Error> {
+fn active_definition_version(
+    tx: &Transaction<'_>,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> Result<String, ServiceFailure> {
     match tx.query_row(
         "SELECT version FROM label_definitions WHERE active = 1",
         [],
         |row| row.get(0),
     ) {
         Ok(version) => Ok(version),
-        Err(_) => Err(Error::Storage),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Err(corrupt_failure(run_id, pair_id)),
+        Err(error) => Err(storage_failure(error, run_id, pair_id)),
     }
 }
 
@@ -134,7 +143,7 @@ fn disposition_in_ontology(
     tx: &Transaction<'_>,
     definition_version: &str,
     disposition: Disposition,
-) -> Result<bool, Error> {
+) -> rusqlite::Result<bool> {
     let exists: i64 = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM label_dispositions \
          WHERE definition_version = ?1 AND disposition = ?2)",
@@ -187,23 +196,30 @@ fn validate_supporting_evidence_ids(
 /// version, then return the trusted active authority version.
 fn validate_request(
     tx: &Transaction<'_>,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
     request: &PairReviewRequest,
     pair_evidence_ids: &HashSet<&str>,
-) -> Result<String, Error> {
-    let active_version = active_definition_version(tx)?;
-    if !disposition_in_ontology(tx, &active_version, request.disposition)? {
-        return Err(Error::Denied(Rejection::ValidationFailed));
+) -> Result<String, ServiceFailure> {
+    let active_version = active_definition_version(tx, run_id, pair_id)?;
+    let disposition_valid = disposition_in_ontology(tx, &active_version, request.disposition)
+        .map_err(|error| storage_failure(error, run_id, pair_id))?;
+    if !disposition_valid {
+        return Err(ServiceFailure::Denied(Rejection::ValidationFailed));
     }
-    validate_rationale(&request.rationale).map_err(Error::Denied)?;
+    validate_rationale(&request.rationale)
+        .map_err(|rejection| ServiceFailure::Denied(rejection))?;
     validate_supporting_evidence_ids(&request.supporting_evidence_ids, pair_evidence_ids)
-        .map_err(Error::Denied)?;
+        .map_err(|rejection| ServiceFailure::Denied(rejection))?;
     if request.definition_version.0 != active_version {
-        return Err(Error::Denied(Rejection::DefinitionVersionMismatch));
+        return Err(ServiceFailure::Denied(
+            Rejection::DefinitionVersionMismatch,
+        ));
     }
     Ok(active_version)
 }
 
-fn new_review_id(tx: &Transaction<'_>) -> Result<String, Error> {
+fn new_review_id(tx: &Transaction<'_>) -> rusqlite::Result<String> {
     let id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
     Ok(id)
 }
@@ -214,13 +230,15 @@ pub(crate) fn history(
     tx: &Transaction<'_>,
     run_id: &str,
     pair_id: &str,
-) -> Result<Vec<PairReview>, Error> {
-    let mut statement = tx.prepare(
-        "SELECT review_id, run_id, pair_id, disposition, rationale, \
-         supporting_evidence_ids, definition_version, reviewer_id, reviewed_at \
-         FROM pair_reviews WHERE run_id = ?1 AND pair_id = ?2 \
-         ORDER BY reviewed_at ASC, review_id ASC",
-    )?;
+) -> Result<Vec<PairReview>, ServiceFailure> {
+    let mut statement = tx
+        .prepare(
+            "SELECT review_id, run_id, pair_id, disposition, rationale, \
+             supporting_evidence_ids, definition_version, reviewer_id, reviewed_at \
+             FROM pair_reviews WHERE run_id = ?1 AND pair_id = ?2 \
+             ORDER BY reviewed_at ASC, review_id ASC",
+        )
+        .map_err(|error| storage_failure(error, Some(run_id), Some(pair_id)))?;
     let rows = statement
         .query_map(params![run_id, pair_id], |row| {
             Ok((
@@ -234,8 +252,10 @@ pub(crate) fn history(
                 row.get::<_, String>(7)?,
                 row.get::<_, i64>(8)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        })
+        .map_err(|error| storage_failure(error, Some(run_id), Some(pair_id)))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| storage_failure(error, Some(run_id), Some(pair_id)))?;
 
     let mut reviews = Vec::with_capacity(rows.len());
     for (
@@ -250,10 +270,14 @@ pub(crate) fn history(
         reviewed_at,
     ) in rows
     {
-        let disposition = disposition_from_code(&disposition).ok_or(Error::Storage)?;
-        let supporting_evidence_ids: Vec<Id> =
-            serde_json::from_str(&supporting_evidence_ids).map_err(|_| Error::Storage)?;
-        let reviewed_at = Timestamp(crate::runs::timestamp(reviewed_at)?);
+        let disposition = disposition_from_code(&disposition)
+            .ok_or_else(|| corrupt_failure(Some(run_id), Some(pair_id)))?;
+        let supporting_evidence_ids: Vec<Id> = serde_json::from_str(&supporting_evidence_ids)
+            .map_err(|_| corrupt_failure(Some(run_id), Some(pair_id)))?;
+        let reviewed_at = Timestamp(
+            crate::runs::timestamp(reviewed_at)
+                .map_err(|_| corrupt_failure(Some(run_id), Some(pair_id)))?,
+        );
         reviews.push(PairReview {
             review_id: Id(review_id),
             run_id: Id(stored_run_id),
@@ -275,12 +299,14 @@ pub(crate) fn reviewed(
     tx: &Transaction<'_>,
     run_id: &str,
     pair_id: &str,
-) -> Result<bool, Error> {
-    let exists: i64 = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pair_reviews WHERE run_id = ?1 AND pair_id = ?2)",
-        params![run_id, pair_id],
-        |row| row.get(0),
-    )?;
+) -> Result<bool, ServiceFailure> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pair_reviews WHERE run_id = ?1 AND pair_id = ?2)",
+            params![run_id, pair_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| storage_failure(error, Some(run_id), Some(pair_id)))?;
     Ok(exists == 1)
 }
 
@@ -295,90 +321,127 @@ pub fn create_pair_review(
     request_id: &str,
     at: i64,
 ) -> Result<PairReview, Error> {
+    let outcome = create_pair_review_inner(store, token, run_id, pair_id, &request, request_id, at);
+    finish(store, request_id, outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_pair_review_inner(
+    store: &mut Store,
+    token: &str,
+    run_id: &str,
+    pair_id: &str,
+    request: &PairReviewRequest,
+    request_id: &str,
+    at: i64,
+) -> Result<PairReview, ServiceFailure> {
     let tx = store
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| storage_failure(error, None, None))?;
     let actor = match crate::queue::authenticate_audited(&tx, token, request_id, at) {
         Ok(actor) => actor,
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
+        Err(error) => match error {
+            Error::Denied(rejection) => {
+                tx.commit()
+                    .map_err(|error| transaction_failure(error, None, None))?;
+                return Err(ServiceFailure::Denied(rejection));
             }
-            return Err(error);
-        }
+            other => return Err(error_failure(other, None, None)),
+        },
     };
-    ensure_request_identifiers(run_id, pair_id, &request)?;
-    match crate::queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
-        Ok(()) => {}
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
+    let actor_id = actor.user_id.as_str();
+    let outcome = (|tx: Transaction<'_>| -> Result<PairReview, ServiceFailure> {
+        ensure_request_identifiers(run_id, pair_id, request)
+            .map_err(|error| error_failure(error, None, None))?;
+        match crate::queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
+            Ok(()) => {}
+            Err(error) => {
+                return match error {
+                    Error::Denied(rejection) => {
+                        tx.commit()
+                            .map_err(|error| transaction_failure(error, None, None))?;
+                        Err(ServiceFailure::Denied(rejection))
+                    }
+                    other => Err(error_failure(other, None, None)),
+                };
             }
-            return Err(error);
         }
-    }
-    let pair_evidence = crate::results::load_pair_evidence_ids(&tx, run_id, pair_id)?;
-    let pair_evidence_ids: HashSet<&str> = pair_evidence
-        .iter()
-        .map(|evidence_id| evidence_id.0.as_str())
-        .collect();
-    validate_request(&tx, &request, &pair_evidence_ids)?;
+        let pair_evidence = crate::results::load_pair_evidence_ids(&tx, run_id, pair_id)?;
+        let pair_evidence_ids: HashSet<&str> = pair_evidence
+            .iter()
+            .map(|evidence_id| evidence_id.0.as_str())
+            .collect();
+        validate_request(
+            &tx,
+            Some(run_id),
+            Some(pair_id),
+            request,
+            &pair_evidence_ids,
+        )?;
 
-    let review_id = new_review_id(&tx)?;
-    let reviewed_at = crate::runs::timestamp(at)?;
-    let supporting_evidence_ids =
-        serde_json::to_string(&request.supporting_evidence_ids).map_err(|_| Error::Storage)?;
-    let disposition = disposition_code(request.disposition);
-    tx.execute(
-        "INSERT INTO pair_reviews \
-         (review_id, run_id, pair_id, disposition, rationale, supporting_evidence_ids, \
-          definition_version, reviewer_id, reviewed_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            review_id,
+        let review_id = new_review_id(&tx)
+            .map_err(|error| storage_failure(error, Some(run_id), Some(pair_id)))?;
+        let reviewed_at = crate::runs::timestamp(at)
+            .map_err(|_| serialization_failure(Some(run_id), Some(pair_id)))?;
+        let supporting_evidence_ids = serde_json::to_string(&request.supporting_evidence_ids)
+            .map_err(|_| serialization_failure(Some(run_id), Some(pair_id)))?;
+        let disposition = disposition_code(request.disposition);
+        tx.execute(
+            "INSERT INTO pair_reviews \
+             (review_id, run_id, pair_id, disposition, rationale, supporting_evidence_ids, \
+              definition_version, reviewer_id, reviewed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                review_id,
+                run_id,
+                pair_id,
+                disposition,
+                request.rationale,
+                supporting_evidence_ids,
+                request.definition_version.0,
+                actor.user_id.as_str(),
+                at,
+            ],
+        )
+        .map_err(|error| transaction_failure(error, Some(run_id), Some(pair_id)))?;
+        let evidence_id_strs: Vec<&str> = request
+            .supporting_evidence_ids
+            .iter()
+            .map(|evidence_id| evidence_id.0.as_str())
+            .collect();
+        audit_review(
+            &tx,
+            "pair_review_created",
+            request_id,
+            actor.user_id.as_str(),
             run_id,
             pair_id,
+            review_id.as_str(),
             disposition,
-            request.rationale,
-            supporting_evidence_ids,
-            request.definition_version.0,
-            actor.user_id,
+            request.rationale.as_str(),
+            &evidence_id_strs,
+            request.definition_version.0.as_str(),
             at,
-        ],
-    )?;
-    let evidence_id_strs: Vec<&str> = request
-        .supporting_evidence_ids
-        .iter()
-        .map(|evidence_id| evidence_id.0.as_str())
-        .collect();
-    audit_review(
-        &tx,
-        "pair_review_created",
-        request_id,
-        actor.user_id.as_str(),
-        run_id,
-        pair_id,
-        review_id.as_str(),
-        disposition,
-        request.rationale.as_str(),
-        &evidence_id_strs,
-        request.definition_version.0.as_str(),
-        at,
-    )?;
-    tx.commit()?;
+        )
+        .map_err(|error| transaction_error_failure(error, Some(run_id), Some(pair_id)))?;
+        tx.commit()
+            .map_err(|error| transaction_failure(error, Some(run_id), Some(pair_id)))?;
 
-    Ok(PairReview {
-        review_id: Id(review_id),
-        run_id: Id(run_id.to_owned()),
-        pair_id: Id(pair_id.to_owned()),
-        disposition: request.disposition,
-        rationale: request.rationale,
-        supporting_evidence_ids: request.supporting_evidence_ids,
-        definition_version: request.definition_version,
-        reviewer_id: Id(actor.user_id),
-        reviewed_at: Timestamp(reviewed_at),
-        advisory_only: true,
-    })
+        Ok(PairReview {
+            review_id: Id(review_id),
+            run_id: Id(run_id.to_owned()),
+            pair_id: Id(pair_id.to_owned()),
+            disposition: request.disposition,
+            rationale: request.rationale.clone(),
+            supporting_evidence_ids: request.supporting_evidence_ids.clone(),
+            definition_version: request.definition_version.clone(),
+            reviewer_id: Id(actor.user_id.clone()),
+            reviewed_at: Timestamp(reviewed_at),
+            advisory_only: true,
+        })
+    })(tx);
+    outcome.map_err(|failure| failure.with_actor(Some(actor_id)))
 }
 
 #[cfg(test)]
@@ -518,20 +581,26 @@ mod tests {
             supporting_evidence_ids: vec![Id("missing".to_owned())],
             definition_version: Id("homework-ontology/999".to_owned()),
         };
-        assert_eq!(
-            validate_request(&tx, &invalid, &pair_evidence),
-            Err(Error::Denied(Rejection::ValidationFailed))
-        );
+        assert!(matches!(
+            validate_request(&tx, Some("run-1"), Some("pair-1"), &invalid, &pair_evidence),
+            Err(ServiceFailure::Denied(Rejection::ValidationFailed))
+        ));
 
         let version_only = request(
             Disposition::CopyingPositive,
             "reviewed rationale",
             "homework-ontology/999",
         );
-        assert_eq!(
-            validate_request(&tx, &version_only, &pair_evidence),
-            Err(Error::Denied(Rejection::DefinitionVersionMismatch))
-        );
+        assert!(matches!(
+            validate_request(
+                &tx,
+                Some("run-1"),
+                Some("pair-1"),
+                &version_only,
+                &pair_evidence
+            ),
+            Err(ServiceFailure::Denied(Rejection::DefinitionVersionMismatch))
+        ));
 
         let valid = request(
             Disposition::CopyingPositive,
@@ -539,8 +608,9 @@ mod tests {
             "homework-ontology/1",
         );
         assert_eq!(
-            validate_request(&tx, &valid, &pair_evidence),
-            Ok("homework-ontology/1".to_owned())
+            validate_request(&tx, Some("run-1"), Some("pair-1"), &valid, &pair_evidence)
+                .unwrap(),
+            "homework-ontology/1".to_owned()
         );
     }
 

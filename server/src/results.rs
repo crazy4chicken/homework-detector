@@ -18,15 +18,78 @@ use homework_core::{PreparedRun, SnapshotFile};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::dto::{
-    CandidateRecallStatus, CoverageLedger, EvidenceMatch, EvidenceSide, EvidenceSpan, Id, Mode,
-    PairDetail, PairOrderingBy, PairOrderingTieBreaker, PairPage, PairPageOrdering, PairRecord,
-    PairReview, PairStatus, ReviewStatus, RunCreateRequest, VerifiedEvidenceMatch,
-    VerifiedEvidenceSpan, View,
+    CandidateRecallStatus, CoverageLedger, DiagnosticCause, DiagnosticInvariant, ErrorDiagnostic,
+    EvidenceMatch, EvidenceSide, EvidenceSpan, Id, Mode, PairDetail, PairOrderingBy,
+    PairOrderingTieBreaker, PairPage, PairPageOrdering, PairRecord, PairReview, PairStatus,
+    ReviewStatus, RunCreateRequest, VerifiedEvidenceMatch, VerifiedEvidenceSpan, View,
 };
 use crate::foundation::{self, Error, Store};
 use crate::mapping;
 use crate::policy::Rejection;
 use crate::queue::{self, QueueState};
+use crate::runs::{corrupt_failure, finish, storage_failure, transaction_failure, ServiceFailure};
+
+fn owned(value: Option<&str>) -> Option<String> {
+    value.map(str::to_owned)
+}
+
+fn diagnostic(
+    cause: DiagnosticCause,
+    invariant: Option<DiagnosticInvariant>,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> ErrorDiagnostic {
+    ErrorDiagnostic::new(cause, invariant, owned(run_id), owned(pair_id))
+}
+
+fn storage_diagnostic(
+    error: &rusqlite::Error,
+    run_id: &str,
+    pair_id: Option<&str>,
+) -> ErrorDiagnostic {
+    let cause = match foundation::classify_storage_error(error) {
+        DiagnosticCause::StorageCorrupt => DiagnosticCause::StorageCorrupt,
+        _ => DiagnosticCause::StorageUnavailable,
+    };
+    diagnostic(cause, None, Some(run_id), pair_id)
+}
+
+fn transaction_diagnostic(
+    error: &rusqlite::Error,
+    run_id: &str,
+    pair_id: Option<&str>,
+) -> ErrorDiagnostic {
+    let cause = match foundation::classify_storage_error(error) {
+        DiagnosticCause::StorageCorrupt => DiagnosticCause::StorageCorrupt,
+        _ => DiagnosticCause::TransactionFailed,
+    };
+    diagnostic(cause, None, Some(run_id), pair_id)
+}
+
+fn corrupt_diagnostic(run_id: &str, pair_id: Option<&str>) -> ErrorDiagnostic {
+    diagnostic(DiagnosticCause::StorageCorrupt, None, Some(run_id), pair_id)
+}
+
+fn transaction_failed_diagnostic(run_id: &str, pair_id: Option<&str>) -> ErrorDiagnostic {
+    diagnostic(DiagnosticCause::TransactionFailed, None, Some(run_id), pair_id)
+}
+
+fn serialization_diagnostic(run_id: &str, pair_id: Option<&str>) -> ErrorDiagnostic {
+    diagnostic(DiagnosticCause::SerializationFailed, None, Some(run_id), pair_id)
+}
+
+fn unexpected_diagnostic(run_id: &str, pair_id: Option<&str>) -> ErrorDiagnostic {
+    diagnostic(DiagnosticCause::UnexpectedFailure, None, Some(run_id), pair_id)
+}
+
+fn evidence_verification_failure(run_id: &str, pair_id: &str) -> ServiceFailure {
+    ServiceFailure::detection(
+        DiagnosticCause::EvidenceVerificationFailed,
+        None,
+        Some(run_id),
+        Some(pair_id),
+    )
+}
 
 /// Requested pair-list filters, view, and page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,12 +165,14 @@ pub fn init(tx: &Transaction<'_>) -> Result<(), Error> {
 ///
 /// The run must already be `running`. Any invalid handoff, accepted-context
 /// drift, or stored input identity mismatch writes no result rows, transitions
-/// the run to `failed` with the redacted `core_output_invalid` failure, commits
-/// that failure, and returns [`Error::CoreOutputInvalid`]. A malformed
+/// the run to `failed` with the redacted `core_output_invalid` failure and
+/// its exact invariant/known pair correlation, commits that failure, and
+/// returns the stored failure as a synchronous detection error. A malformed
 /// persisted payload or accepted context transitions terminally to `failed`
 /// with the redacted `internal_error` persistence failure and audit, commits
-/// it, and returns [`Error::Storage`] so the queue cannot stall. Transient
-/// storage failures roll back and leave the run `running`.
+/// it, and returns that stored failure as a detection error so the queue
+/// cannot stall. Transient storage failures roll back and leave the run
+/// `running`.
 pub fn commit_results(
     store: &mut Store,
     run_id: &str,
@@ -115,34 +180,115 @@ pub fn commit_results(
     handoff: &PipelineHandoff,
     at: i64,
 ) -> Result<(), Error> {
+    match commit_results_inner(store, run_id, prepared, handoff, at) {
+        Ok(()) => Ok(()),
+        Err(CommitOutcome::Terminal(error)) => Err(error),
+        Err(CommitOutcome::Detection(diagnostic)) => {
+            let request_id = store.new_failure_request_id().unwrap_or_else(|_| run_id.to_owned());
+            Err(store.detection_failure(&request_id, None, diagnostic))
+        }
+    }
+}
+
+fn commit_results_inner(
+    store: &mut Store,
+    run_id: &str,
+    prepared: &PreparedRun,
+    handoff: &PipelineHandoff,
+    at: i64,
+) -> Result<(), CommitOutcome> {
     let tx = store
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| {
+            CommitOutcome::Detection(storage_diagnostic(&error, run_id, None))
+        })?;
 
-    let context = match queue::commit_context(&tx, run_id)? {
-        Some(context) if context.state == QueueState::Running => context,
-        _ => return Err(Error::Storage),
+    let context = match queue::commit_context(&tx, run_id) {
+        Ok(Some(context)) if context.state == QueueState::Running => context,
+        Ok(Some(_)) => {
+            return Err(CommitOutcome::Detection(unexpected_diagnostic(run_id, None)))
+        }
+        Ok(None) => return Err(CommitOutcome::Detection(corrupt_diagnostic(run_id, None))),
+        Err(error @ Error::Detection(_)) => return Err(CommitOutcome::Terminal(error)),
+        Err(_) => return Err(CommitOutcome::Detection(corrupt_diagnostic(run_id, None))),
     };
 
     let data = match build_commit_data(&tx, run_id, prepared, handoff, &context) {
         Ok(data) => data,
-        Err(CommitFailure::CoreOutput(invariant)) => {
-            queue::fail_core_output(&tx, run_id, at, Some(invariant))?;
-            tx.commit()?;
-            return Err(Error::CoreOutputInvalid);
+        Err(CommitFailure::CoreOutput { invariant, pair_id }) => {
+            let failure = match queue::fail_core_output(
+                &tx,
+                run_id,
+                at,
+                Some(invariant.as_str()),
+                pair_id.as_deref(),
+            ) {
+                Ok(failure) => failure,
+                Err(error @ Error::Detection(_)) => {
+                    return Err(CommitOutcome::Terminal(error));
+                }
+                Err(_) => {
+                    return Err(CommitOutcome::Detection(corrupt_diagnostic(
+                        run_id,
+                        pair_id.as_deref(),
+                    )))
+                }
+            };
+            if tx.commit().is_err() {
+                return Err(CommitOutcome::Terminal(queue::terminal_commit_failure(
+                    run_id, &failure,
+                )));
+            }
+            return Err(CommitOutcome::Terminal(Error::Detection(
+                queue::failure_response(run_id, &failure).error,
+            )));
         }
         Err(CommitFailure::MalformedPersisted) => {
-            queue::fail_internal(&tx, run_id, at, "persistence", "storage_corrupt")?;
-            tx.commit()?;
-            return Err(Error::Storage);
+            let failure = match queue::fail_internal(
+                &tx,
+                run_id,
+                at,
+                "persistence",
+                "storage_corrupt",
+                None,
+            ) {
+                Ok(failure) => failure,
+                Err(error @ Error::Detection(_)) => {
+                    return Err(CommitOutcome::Terminal(error));
+                }
+                Err(_) => {
+                    return Err(CommitOutcome::Detection(corrupt_diagnostic(run_id, None)))
+                }
+            };
+            if tx.commit().is_err() {
+                return Err(CommitOutcome::Terminal(queue::terminal_commit_failure(
+                    run_id, &failure,
+                )));
+            }
+            return Err(CommitOutcome::Terminal(Error::Detection(
+                queue::failure_response(run_id, &failure).error,
+            )));
         }
-        Err(CommitFailure::Internal(error)) => return Err(error),
+        Err(CommitFailure::Detection(diagnostic)) => {
+            return Err(CommitOutcome::Detection(diagnostic))
+        }
     };
 
-    persist_commit_data(&tx, run_id, &context.input_snapshot_sha256, prepared, &data, at)?;
-    queue::complete(&tx, run_id, at)?;
-    tx.commit()?;
+    persist_commit_data(&tx, run_id, &context.input_snapshot_sha256, prepared, &data, at)
+        .map_err(|diagnostic| CommitOutcome::Detection(diagnostic))?;
+    queue::complete(&tx, run_id, at).map_err(|error| match error {
+        Error::Detection(detail) => CommitOutcome::Terminal(Error::Detection(detail)),
+        _ => CommitOutcome::Detection(transaction_failed_diagnostic(run_id, None)),
+    })?;
+    tx.commit()
+        .map_err(|error| CommitOutcome::Detection(transaction_diagnostic(&error, run_id, None)))?;
     Ok(())
+}
+
+enum CommitOutcome {
+    Terminal(Error),
+    Detection(ErrorDiagnostic),
 }
 
 /// Read the committed coverage ledger for an owned run.
@@ -153,33 +299,57 @@ pub fn get_run_coverage(
     request_id: &str,
     at: i64,
 ) -> Result<CoverageLedger, Error> {
+    let outcome = get_run_coverage_inner(store, token, run_id, request_id, at);
+    finish(store, request_id, outcome)
+}
+
+fn get_run_coverage_inner(
+    store: &mut Store,
+    token: &str,
+    run_id: &str,
+    request_id: &str,
+    at: i64,
+) -> Result<CoverageLedger, ServiceFailure> {
     let tx = store
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| storage_failure(error, None, None))?;
 
     let actor = match queue::authenticate_audited(&tx, token, request_id, at) {
         Ok(actor) => actor,
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
+        Err(error) => match error {
+            Error::Denied(rejection) => {
+                tx.commit()
+                    .map_err(|error| transaction_failure(error, None, None))?;
+                return Err(ServiceFailure::Denied(rejection));
             }
-            return Err(error);
-        }
+            other => return Err(crate::runs::error_failure(other, None, None)),
+        },
     };
-    crate::runs::ensure_detection_id(run_id)?;
-    match queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
-        Ok(()) => {}
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
+    let actor_id = actor.user_id.as_str();
+    let outcome = (|tx: Transaction<'_>| -> Result<CoverageLedger, ServiceFailure> {
+        crate::runs::ensure_detection_id(run_id)
+            .map_err(|error| crate::runs::error_failure(error, None, None))?;
+        match queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
+            Ok(()) => {}
+            Err(error) => {
+                return match error {
+                    Error::Denied(rejection) => {
+                        tx.commit()
+                            .map_err(|error| transaction_failure(error, None, None))?;
+                        Err(ServiceFailure::Denied(rejection))
+                    }
+                    other => Err(crate::runs::error_failure(other, None, None)),
+                };
             }
-            return Err(error);
         }
-    }
 
-    let coverage = load_coverage(&tx, run_id)?;
-    tx.commit()?;
-    Ok(coverage)
+        let coverage = load_coverage(&tx, run_id)?;
+        tx.commit()
+            .map_err(|error| transaction_failure(error, Some(run_id), None))?;
+        Ok(coverage)
+    })(tx);
+    outcome.map_err(|failure| failure.with_actor(Some(actor_id)))
 }
 
 /// Read one page of pair records for an owned, completed run.
@@ -191,37 +361,60 @@ pub fn list_run_pairs(
     request_id: &str,
     at: i64,
 ) -> Result<PairPage, Error> {
+    let outcome = list_run_pairs_inner(store, token, run_id, query, request_id, at);
+    finish(store, request_id, outcome)
+}
+
+fn list_run_pairs_inner(
+    store: &mut Store,
+    token: &str,
+    run_id: &str,
+    query: &ListPairsQuery,
+    request_id: &str,
+    at: i64,
+) -> Result<PairPage, ServiceFailure> {
     let tx = store
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| storage_failure(error, None, None))?;
 
     let actor = match queue::authenticate_audited(&tx, token, request_id, at) {
         Ok(actor) => actor,
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
+        Err(error) => match error {
+            Error::Denied(rejection) => {
+                tx.commit()
+                    .map_err(|error| transaction_failure(error, None, None))?;
+                return Err(ServiceFailure::Denied(rejection));
             }
-            return Err(error);
-        }
+            other => return Err(crate::runs::error_failure(other, None, None)),
+        },
     };
 
-    if query.page == 0 || query.limit == 0 || query.limit > 200 {
-        return Err(Error::Denied(Rejection::MalformedRequest));
-    }
-    crate::runs::ensure_detection_id(run_id)?;
-    if let Some(submission_id) = query.submission_id.as_deref() {
-        crate::runs::ensure_detection_id(submission_id)?;
-    }
-
-    match queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
-        Ok(()) => {}
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
-            }
-            return Err(error);
+    let actor_id = actor.user_id.as_str();
+    let outcome = (|tx: Transaction<'_>| -> Result<PairPage, ServiceFailure> {
+        if query.page == 0 || query.limit == 0 || query.limit > 200 {
+            return Err(ServiceFailure::Denied(Rejection::MalformedRequest));
         }
-    }
+        crate::runs::ensure_detection_id(run_id)
+            .map_err(|error| crate::runs::error_failure(error, None, None))?;
+        if let Some(submission_id) = query.submission_id.as_deref() {
+            crate::runs::ensure_detection_id(submission_id)
+                .map_err(|error| crate::runs::error_failure(error, None, None))?;
+        }
+
+        match queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
+            Ok(()) => {}
+            Err(error) => {
+                return match error {
+                    Error::Denied(rejection) => {
+                        tx.commit()
+                            .map_err(|error| transaction_failure(error, None, None))?;
+                        Err(ServiceFailure::Denied(rejection))
+                    }
+                    other => Err(crate::runs::error_failure(other, None, None)),
+                };
+            }
+        }
 
     let coverage = load_coverage(&tx, run_id)?;
     let review_queue = query.view == View::ReviewQueue;
@@ -241,13 +434,15 @@ pub fn list_run_pairs(
            AND (?3 IS NULL OR left_submission_id = ?3 OR right_submission_id = ?3)"
     };
 
-    let total: i64 = tx.query_row(
-        count_sql,
-        params![run_id, status_text, query.submission_id.as_deref()],
-        |row| row.get(0),
-    )?;
+    let total: i64 = tx
+        .query_row(
+            count_sql,
+            params![run_id, status_text, query.submission_id.as_deref()],
+            |row| row.get(0),
+        )
+        .map_err(|error| storage_failure(error, Some(run_id), None))?;
     if total < 0 {
-        return Err(Error::Storage);
+        return Err(corrupt_failure(Some(run_id), None));
     }
     let total = total as u64;
 
@@ -273,25 +468,36 @@ pub fn list_run_pairs(
                  LIMIT ?4 OFFSET ?5"
             };
 
-            let offset_i64 = i64::try_from(offset).map_err(|_| Error::Storage)?;
-            let limit_i64 = i64::try_from(query.limit).map_err(|_| Error::Storage)?;
-            let mut statement = tx.prepare(page_sql)?;
-            let rows = statement.query_map(
-                params![
-                    run_id,
-                    status_text,
-                    query.submission_id.as_deref(),
-                    limit_i64,
-                    offset_i64
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )?;
+            let offset_i64 = match i64::try_from(offset) {
+                Ok(value) => value,
+                Err(_) => return Err(unexpected_for_query(Some(run_id))),
+            };
+            let limit_i64 = match i64::try_from(query.limit) {
+                Ok(value) => value,
+                Err(_) => return Err(unexpected_for_query(Some(run_id))),
+            };
+            let mut statement = tx
+                .prepare(page_sql)
+                .map_err(|error| storage_failure(error, Some(run_id), None))?;
+            let rows = statement
+                .query_map(
+                    params![
+                        run_id,
+                        status_text,
+                        query.submission_id.as_deref(),
+                        limit_i64,
+                        offset_i64
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(|error| storage_failure(error, Some(run_id), None))?;
             for row in rows {
-                let (pair_id, record_json) = row?;
-                let mut record: PairRecord =
-                    serde_json::from_str(&record_json).map_err(|_| Error::Storage)?;
+                let (pair_id, record_json) = row
+                    .map_err(|error| storage_failure(error, Some(run_id), None))?;
+                let mut record: PairRecord = serde_json::from_str(&record_json)
+                    .map_err(|_| corrupt_failure(Some(run_id), Some(pair_id.as_str())))?;
                 if record.pair_id.0.as_str() != pair_id.as_str() {
-                    return Err(Error::Storage);
+                    return Err(corrupt_failure(Some(run_id), Some(pair_id.as_str())));
                 }
                 let reviewed = crate::reviews::reviewed(&tx, run_id, &pair_id)?;
                 record.review_status = if reviewed {
@@ -319,8 +525,15 @@ pub fn list_run_pairs(
         ordering: PairPageOrdering { by, tie_breaker },
         coverage_caveats: coverage_caveats(&coverage),
     };
-    tx.commit()?;
+    tx.commit()
+        .map_err(|error| transaction_failure(error, Some(run_id), None))?;
     Ok(page)
+    })(tx);
+    outcome.map_err(|failure| failure.with_actor(Some(actor_id)))
+}
+
+fn unexpected_for_query(run_id: Option<&str>) -> ServiceFailure {
+    ServiceFailure::detection(DiagnosticCause::UnexpectedFailure, None, run_id, None)
 }
 
 /// Read a pair detail with verified, authorized evidence and review history.
@@ -332,67 +545,87 @@ pub fn get_run_pair(
     request_id: &str,
     at: i64,
 ) -> Result<PairDetail, Error> {
+    let outcome = get_run_pair_inner(store, token, run_id, pair_id, request_id, at);
+    finish(store, request_id, outcome)
+}
+
+fn get_run_pair_inner(
+    store: &mut Store,
+    token: &str,
+    run_id: &str,
+    pair_id: &str,
+    request_id: &str,
+    at: i64,
+) -> Result<PairDetail, ServiceFailure> {
     let tx = store
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| storage_failure(error, None, None))?;
 
     let actor = match queue::authenticate_audited(&tx, token, request_id, at) {
         Ok(actor) => actor,
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
+        Err(error) => match error {
+            Error::Denied(rejection) => {
+                tx.commit()
+                    .map_err(|error| transaction_failure(error, None, None))?;
+                return Err(ServiceFailure::Denied(rejection));
             }
-            return Err(error);
-        }
+            other => return Err(crate::runs::error_failure(other, None, None)),
+        },
     };
-    crate::runs::ensure_detection_id(run_id)?;
-    crate::runs::ensure_detection_id(pair_id)?;
-    match queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
-        Ok(()) => {}
-        Err(error) => {
-            if matches!(&error, Error::Denied(_)) {
-                tx.commit()?;
+    let actor_id = actor.user_id.as_str();
+    let outcome = (|tx: Transaction<'_>| -> Result<PairDetail, ServiceFailure> {
+        crate::runs::ensure_detection_id(run_id)
+            .map_err(|error| crate::runs::error_failure(error, None, None))?;
+        crate::runs::ensure_detection_id(pair_id)
+            .map_err(|error| crate::runs::error_failure(error, None, None))?;
+        match queue::authorize_run_audited(&tx, &actor, run_id, true, request_id, at) {
+            Ok(()) => {}
+            Err(error) => {
+                return match error {
+                    Error::Denied(rejection) => {
+                        tx.commit()
+                            .map_err(|error| transaction_failure(error, None, None))?;
+                        Err(ServiceFailure::Denied(rejection))
+                    }
+                    other => Err(crate::runs::error_failure(other, None, None)),
+                };
             }
-            return Err(error);
         }
-    }
 
-    let mut detail = match load_pair(&tx, run_id, pair_id) {
-        Ok(detail) => detail,
-        Err(Error::InternalError) => {
-            foundation::audit_pair(
-                &tx,
-                "evidence_verification_failed",
-                request_id,
-                Some(actor.user_id.as_str()),
-                Some(run_id),
-                Some(pair_id),
-                at,
-            )?;
-            tx.commit()?;
-            return Err(Error::InternalError);
-        }
-        Err(error) => return Err(error),
-    };
+        let mut detail = load_pair(&tx, run_id, pair_id)?;
 
-    detail.reviews = crate::reviews::history(&tx, run_id, pair_id)?;
-    detail.review_status = if crate::reviews::reviewed(&tx, run_id, pair_id)? {
-        ReviewStatus::Reviewed
-    } else {
-        ReviewStatus::Unreviewed
-    };
+        detail.reviews = crate::reviews::history(&tx, run_id, pair_id)?;
+        detail.review_status = if crate::reviews::reviewed(&tx, run_id, pair_id)? {
+            ReviewStatus::Reviewed
+        } else {
+            ReviewStatus::Unreviewed
+        };
 
-    foundation::audit_pair(
-        &tx,
-        "evidence_accessed",
-        request_id,
-        Some(actor.user_id.as_str()),
+        foundation::audit_pair(
+            &tx,
+            "evidence_accessed",
+            request_id,
+            Some(actor.user_id.as_str()),
+            Some(run_id),
+            Some(pair_id),
+            at,
+        )
+        .map_err(|_| transaction_failed_service_failure(run_id, Some(pair_id)))?;
+        tx.commit()
+            .map_err(|error| transaction_failure(error, Some(run_id), Some(pair_id)))?;
+        Ok(detail)
+    })(tx);
+    outcome.map_err(|failure| failure.with_actor(Some(actor_id)))
+}
+
+fn transaction_failed_service_failure(run_id: &str, pair_id: Option<&str>) -> ServiceFailure {
+    ServiceFailure::detection(
+        DiagnosticCause::TransactionFailed,
+        None,
         Some(run_id),
-        Some(pair_id),
-        at,
-    )?;
-    tx.commit()?;
-    Ok(detail)
+        pair_id,
+    )
 }
 
 /// Load one stored pair as metadata without verifying or encoding excerpts.
@@ -403,26 +636,28 @@ fn load_pair_metadata(
     tx: &Transaction<'_>,
     run_id: &str,
     pair_id: &str,
-) -> Result<(PairRecord, Vec<EvidenceMatch>), Error> {
+) -> Result<(PairRecord, Vec<EvidenceMatch>), ServiceFailure> {
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT pair_record, evidence FROM run_pairs WHERE run_id = ?1 AND pair_id = ?2",
             params![run_id, pair_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?;
+        .optional()
+        .map_err(|error| storage_failure(error, Some(run_id), None))?;
     let Some((record_json, evidence_json)) = row else {
-        return Err(Error::Denied(Rejection::NotFound));
+        return Err(ServiceFailure::Denied(Rejection::NotFound));
     };
 
-    let record: PairRecord = serde_json::from_str(&record_json).map_err(|_| Error::Storage)?;
-    let evidence: Vec<EvidenceMatch> =
-        serde_json::from_str(&evidence_json).map_err(|_| Error::Storage)?;
+    let record: PairRecord = serde_json::from_str(&record_json)
+        .map_err(|_| corrupt_failure(Some(run_id), Some(pair_id)))?;
+    let evidence: Vec<EvidenceMatch> = serde_json::from_str(&evidence_json)
+        .map_err(|_| corrupt_failure(Some(run_id), Some(pair_id)))?;
     if record.pair_id.0.as_str() != pair_id {
-        return Err(Error::Storage);
+        return Err(corrupt_failure(Some(run_id), Some(pair_id)));
     }
     if record.evidence_count != evidence.len() as u64 {
-        return Err(Error::Storage);
+        return Err(corrupt_failure(Some(run_id), Some(pair_id)));
     }
     Ok((record, evidence))
 }
@@ -433,9 +668,11 @@ pub(crate) fn load_pair_evidence_ids(
     tx: &Transaction<'_>,
     run_id: &str,
     pair_id: &str,
-) -> Result<Vec<Id>, Error> {
-    crate::runs::ensure_detection_id(run_id)?;
-    crate::runs::ensure_detection_id(pair_id)?;
+) -> Result<Vec<Id>, ServiceFailure> {
+    crate::runs::ensure_detection_id(run_id)
+        .map_err(|error| crate::runs::error_failure(error, None, None))?;
+    crate::runs::ensure_detection_id(pair_id)
+        .map_err(|error| crate::runs::error_failure(error, None, None))?;
     let (_record, evidence) = load_pair_metadata(tx, run_id, pair_id)?;
     Ok(evidence
         .into_iter()
@@ -452,11 +689,13 @@ pub(crate) fn load_pair(
     tx: &Transaction<'_>,
     run_id: &str,
     pair_id: &str,
-) -> Result<PairDetail, Error> {
-    crate::runs::ensure_detection_id(run_id)?;
-    crate::runs::ensure_detection_id(pair_id)?;
+) -> Result<PairDetail, ServiceFailure> {
+    crate::runs::ensure_detection_id(run_id)
+        .map_err(|error| crate::runs::error_failure(error, None, None))?;
+    crate::runs::ensure_detection_id(pair_id)
+        .map_err(|error| crate::runs::error_failure(error, None, None))?;
     let (record, evidence) = load_pair_metadata(tx, run_id, pair_id)?;
-    let verified = verify_stored_evidence(tx, run_id, &record, &evidence)?;
+    let verified = verify_stored_evidence(tx, run_id, pair_id, &record, &evidence)?;
     Ok(detail_from_record(
         record,
         verified,
@@ -466,14 +705,28 @@ pub(crate) fn load_pair(
 }
 
 enum CommitFailure {
-    CoreOutput(&'static str),
+    CoreOutput {
+        invariant: DiagnosticInvariant,
+        pair_id: Option<String>,
+    },
     MalformedPersisted,
-    Internal(Error),
+    Detection(ErrorDiagnostic),
 }
 
-impl From<Error> for CommitFailure {
-    fn from(error: Error) -> Self {
-        Self::Internal(error)
+fn core_failure(
+    invariant: DiagnosticInvariant,
+    pair_id: Option<&str>,
+) -> CommitFailure {
+    CommitFailure::CoreOutput {
+        invariant,
+        pair_id: owned(pair_id),
+    }
+}
+
+fn mapping_failure(failure: mapping::MappingFailure) -> CommitFailure {
+    CommitFailure::CoreOutput {
+        invariant: failure.invariant,
+        pair_id: failure.pair_id,
     }
 }
 
@@ -503,52 +756,61 @@ fn build_commit_data(
     handoff: &PipelineHandoff,
     context: &queue::CommitContext,
 ) -> Result<CommitData, CommitFailure> {
-    let computed_snapshot = prepared
-        .verify_input_snapshot_sha256()
-        .map_err(|_| CommitFailure::CoreOutput("payload_invariant_invalid"))?;
+    let computed_snapshot = prepared.verify_input_snapshot_sha256().map_err(|_| {
+        core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None)
+    })?;
     if computed_snapshot.as_str() != context.input_snapshot_sha256
         || handoff.input_snapshot_sha256.as_str() != computed_snapshot.as_str()
     {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(
+            DiagnosticInvariant::PayloadInvariantInvalid,
+            None,
+        ));
     }
 
     let request = load_stored_request(tx, run_id)?;
     validate_stored_request(&request, prepared)?;
     let accepted: queue::AcceptedContext =
         serde_json::from_slice(&context.accepted_context).map_err(|_| CommitFailure::MalformedPersisted)?;
-    mapping::verify_accepted_context(prepared, handoff, &request, &accepted).map_err(
-        |error| match error {
-            Error::CoreOutputInvalid => CommitFailure::CoreOutput("payload_invariant_invalid"),
-            other => CommitFailure::Internal(other),
-        },
-    )?;
+    mapping::verify_accepted_context(prepared, handoff, &request, &accepted)
+        .map_err(|failure| mapping_failure(failure))?;
 
-    let (coverage, projected) = mapping::project(prepared, handoff).map_err(map_core_error)?;
-    let versions = mapping::versions(prepared, handoff).map_err(map_core_error)?;
-    let _ = mapping::handoff_exclusions(prepared, handoff).map_err(map_core_error)?;
-    let exclusions = mapping::exclusions(&request, prepared).map_err(map_core_error)?;
+    let (coverage, projected) = mapping::project(prepared, handoff).map_err(mapping_failure)?;
+    let versions = mapping::versions(prepared, handoff).map_err(mapping_failure)?;
+    let _ = mapping::handoff_exclusions(prepared, handoff).map_err(mapping_failure)?;
+    let exclusions = mapping::exclusions(&request, prepared).map_err(mapping_failure)?;
 
     let mut seen_pairs = BTreeSet::new();
     let mut pairs = Vec::with_capacity(projected.len());
     for pair in &projected {
+        let pair_id = pair.record.pair_id.0.as_str();
         if !seen_pairs.insert(pair.record.pair_id.0.clone()) {
-            return Err(CommitFailure::CoreOutput("duplicate_pair"));
+            return Err(core_failure(
+                DiagnosticInvariant::DuplicatePair,
+                Some(pair_id),
+            ));
         }
         if pair.record.evidence_count != pair.evidence.len() as u64 {
-            return Err(CommitFailure::CoreOutput("evidence_match_invalid"));
+            return Err(core_failure(
+                DiagnosticInvariant::EvidenceMatchInvalid,
+                Some(pair_id),
+            ));
         }
         let native_rank = match pair.rank {
-            Some(rank) => Some(
-                i64::try_from(rank)
-                    .map_err(|_| CommitFailure::CoreOutput("ordering_invalid"))?,
-            ),
+            Some(rank) => Some(i64::try_from(rank).map_err(|_| {
+                core_failure(DiagnosticInvariant::OrderingInvalid, Some(pair_id))
+            })?),
             None => None,
         };
-        let pair_record =
-            serde_json::to_string(&pair.record).map_err(|_| Error::InternalError)?;
-        let evidence = serde_json::to_string(&pair.evidence).map_err(|_| Error::InternalError)?;
-        let evidence_count = i64::try_from(pair.record.evidence_count)
-            .map_err(|_| CommitFailure::CoreOutput("evidence_match_invalid"))?;
+        let pair_record = serde_json::to_string(&pair.record).map_err(|_| {
+            CommitFailure::Detection(serialization_diagnostic(run_id, Some(pair_id)))
+        })?;
+        let evidence = serde_json::to_string(&pair.evidence).map_err(|_| {
+            CommitFailure::Detection(serialization_diagnostic(run_id, Some(pair_id)))
+        })?;
+        let evidence_count = i64::try_from(pair.record.evidence_count).map_err(|_| {
+            core_failure(DiagnosticInvariant::EvidenceMatchInvalid, Some(pair_id))
+        })?;
         pairs.push(PairRow {
             pair_id: pair.record.pair_id.0.clone(),
             native_rank,
@@ -562,9 +824,12 @@ fn build_commit_data(
         });
     }
 
-    let coverage = serde_json::to_string(&coverage).map_err(|_| Error::InternalError)?;
-    let versions = serde_json::to_string(&versions).map_err(|_| Error::InternalError)?;
-    let exclusions = serde_json::to_string(&exclusions).map_err(|_| Error::InternalError)?;
+    let coverage = serde_json::to_string(&coverage)
+        .map_err(|_| CommitFailure::Detection(serialization_diagnostic(run_id, None)))?;
+    let versions = serde_json::to_string(&versions)
+        .map_err(|_| CommitFailure::Detection(serialization_diagnostic(run_id, None)))?;
+    let exclusions = serde_json::to_string(&exclusions)
+        .map_err(|_| CommitFailure::Detection(serialization_diagnostic(run_id, None)))?;
 
     Ok(CommitData {
         coverage,
@@ -572,13 +837,6 @@ fn build_commit_data(
         exclusions,
         pairs,
     })
-}
-
-fn map_core_error(error: Error) -> CommitFailure {
-    match error {
-        Error::CoreOutputInvalid => CommitFailure::CoreOutput("model_output_invalid"),
-        other => CommitFailure::Internal(other),
-    }
 }
 
 fn load_stored_request(
@@ -592,7 +850,9 @@ fn load_stored_request(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|error| CommitFailure::Internal(Error::from(error)))?;
+        .map_err(|error| {
+            CommitFailure::Detection(storage_diagnostic(&error, run_id, None))
+        })?;
     let payload = match payload {
         Some(rusqlite::types::Value::Blob(bytes)) => bytes,
         Some(rusqlite::types::Value::Text(text)) => text.into_bytes(),
@@ -618,7 +878,7 @@ fn validate_stored_request(
     if !mode_matches
         || request.manifest.candidate_policy.is_some() != prepared.candidate_policy().is_some()
     {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
 
     let mut submission_files: BTreeMap<String, BTreeMap<String, &SnapshotFile>> = BTreeMap::new();
@@ -677,12 +937,12 @@ fn validate_stored_request(
     }
 
     if request.submissions.len() != prepared.submissions().len() {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
     let mut seen_submission = BTreeSet::new();
     for submission in &request.submissions {
         let Some(files) = submission_files.get(&submission.submission_id.0) else {
-            return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+            return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
         };
         for file in &submission.files {
             if let Some(snapshot) = files.get(&file.file_id.0) {
@@ -690,7 +950,7 @@ fn validate_stored_request(
                 if !seen_submission
                     .insert((submission.submission_id.0.clone(), file.file_id.0.clone()))
                 {
-                    return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+                    return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
                 }
                 continue;
             }
@@ -700,34 +960,34 @@ fn validate_stored_request(
                 &excluded_submission_files,
                 &excluded_submission_owners,
             ) {
-                return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+                return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
             }
         }
     }
     if seen_submission.len() != count_snapshot_files(&submission_files) {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
 
     let shared_sources = request.manifest.shared_sources.as_deref().unwrap_or(&[]);
     if shared_sources.len() != prepared.sources().len() {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
     let mut seen_sources = BTreeSet::new();
     for source in shared_sources {
         let Some(files) = source_files.get(&source.registry_id.0) else {
-            return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+            return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
         };
         let Some(stored_provenance) = source_provenance.get(&source.registry_id.0) else {
-            return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+            return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
         };
         if *stored_provenance != shared_source_provenance_code(source.provenance) {
-            return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+            return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
         }
         for file in &source.files {
             if let Some(snapshot) = files.get(&file.file_id.0) {
                 verify_submitted_file(file, snapshot)?;
                 if !seen_sources.insert((source.registry_id.0.clone(), file.file_id.0.clone())) {
-                    return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+                    return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
                 }
                 continue;
             }
@@ -737,12 +997,12 @@ fn validate_stored_request(
                 &excluded_source_files,
                 &excluded_source_owners,
             ) {
-                return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+                return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
             }
         }
     }
     if seen_sources.len() != count_snapshot_files(&source_files) {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
     Ok(())
 }
@@ -776,16 +1036,16 @@ fn verify_submitted_file(
     snapshot: &SnapshotFile,
 ) -> Result<(), CommitFailure> {
     if file.content_sha256.0.as_str() != snapshot.content_sha256() {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
     if media_type_code(file.media_type) != core_media_type_code(*snapshot.media_type()) {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
     let decoded = STANDARD
         .decode(file.content_base64.as_bytes())
-        .map_err(|_| CommitFailure::CoreOutput("payload_invariant_invalid"))?;
+        .map_err(|_| core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None))?;
     if decoded.as_slice() != snapshot.text().as_bytes() {
-        return Err(CommitFailure::CoreOutput("payload_invariant_invalid"));
+        return Err(core_failure(DiagnosticInvariant::PayloadInvariantInvalid, None));
     }
     Ok(())
 }
@@ -813,7 +1073,7 @@ fn persist_commit_data(
     prepared: &PreparedRun,
     data: &CommitData,
     at: i64,
-) -> Result<(), Error> {
+) -> Result<(), ErrorDiagnostic> {
     for submission in prepared.submissions() {
         for file in submission.files() {
             tx.execute(
@@ -827,7 +1087,8 @@ fn persist_commit_data(
                     file.content_sha256(),
                     file.text().as_bytes()
                 ],
-            )?;
+            )
+            .map_err(|error| transaction_diagnostic(&error, run_id, None))?;
         }
     }
     tx.execute(
@@ -842,7 +1103,8 @@ fn persist_commit_data(
             data.exclusions,
             at
         ],
-    )?;
+    )
+    .map_err(|error| transaction_diagnostic(&error, run_id, None))?;
     for pair in &data.pairs {
         tx.execute(
             "INSERT INTO run_pairs \
@@ -861,49 +1123,54 @@ fn persist_commit_data(
                 pair.pair_record,
                 pair.evidence
             ],
-        )?;
+        )
+        .map_err(|error| transaction_diagnostic(&error, run_id, Some(pair.pair_id.as_str())))?;
     }
     Ok(())
 }
 
-fn load_coverage(tx: &Transaction<'_>, run_id: &str) -> Result<CoverageLedger, Error> {
+fn load_coverage(tx: &Transaction<'_>, run_id: &str) -> Result<CoverageLedger, ServiceFailure> {
     let coverage_json: Option<String> = tx
         .query_row(
             "SELECT coverage FROM run_results WHERE run_id = ?1",
             params![run_id],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()
+        .map_err(|error| storage_failure(error, Some(run_id), None))?;
     let Some(coverage_json) = coverage_json else {
-        return Err(Error::Storage);
+        return Err(corrupt_failure(Some(run_id), None));
     };
-    serde_json::from_str(&coverage_json).map_err(|_| Error::Storage)
+    serde_json::from_str(&coverage_json).map_err(|_| corrupt_failure(Some(run_id), None))
 }
 
 fn verify_stored_evidence(
     tx: &Transaction<'_>,
     run_id: &str,
+    pair_id: &str,
     record: &PairRecord,
     evidence: &[EvidenceMatch],
-) -> Result<Vec<VerifiedEvidenceMatch>, Error> {
+) -> Result<Vec<VerifiedEvidenceMatch>, ServiceFailure> {
     let mut seen = BTreeSet::new();
     let mut verified = Vec::with_capacity(evidence.len());
     for item in evidence {
         if !seen.insert(item.evidence_id.0.clone()) {
-            return Err(Error::InternalError);
+            return Err(evidence_verification_failure(run_id, pair_id));
         }
         if item.left.side != EvidenceSide::Left || item.right.side != EvidenceSide::Right {
-            return Err(Error::InternalError);
+            return Err(evidence_verification_failure(run_id, pair_id));
         }
         let left = verify_span_for(
             tx,
             run_id,
+            pair_id,
             &record.left_submission_id.0,
             &item.left,
         )?;
         let right = verify_span_for(
             tx,
             run_id,
+            pair_id,
             &record.right_submission_id.0,
             &item.right,
         )?;
@@ -920,9 +1187,10 @@ fn verify_stored_evidence(
 fn verify_span_for(
     tx: &Transaction<'_>,
     run_id: &str,
+    pair_id: &str,
     submission_id: &str,
     span: &EvidenceSpan,
-) -> Result<VerifiedEvidenceSpan, Error> {
+) -> Result<VerifiedEvidenceSpan, ServiceFailure> {
     let file_id = span.file_id.0.as_str();
     let stored: Option<(Vec<u8>, String)> = tx
         .query_row(
@@ -931,14 +1199,16 @@ fn verify_span_for(
             params![run_id, submission_id, file_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?;
+        .optional()
+        .map_err(|error| storage_failure(error, Some(run_id), Some(pair_id)))?;
     let Some((content, stored_sha256)) = stored else {
-        return Err(Error::InternalError);
+        return Err(evidence_verification_failure(run_id, pair_id));
     };
     if stored_sha256.as_str() != span.content_sha256.0.as_str() {
-        return Err(Error::InternalError);
+        return Err(evidence_verification_failure(run_id, pair_id));
     }
-    mapping::verify_span(span, &content).map_err(|_| Error::InternalError)
+    mapping::verify_span(span, &content)
+        .map_err(|_| evidence_verification_failure(run_id, pair_id))
 }
 
 fn detail_from_record(

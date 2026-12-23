@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use homework_server::dto::{
+    Code, DiagnosticCause, DiagnosticInvariant, DiagnosticStage, ErrorDetail, ErrorDiagnostic,
+    ErrorResponse, Id,
+};
+use serde_json::{json, Value};
 
 const OPERATIONS: &[(&str, &str, &str, &str, bool)] = &[
     ("/api/v1/health", "get", "getHealth", "live", false),
@@ -76,6 +80,10 @@ const REQUIRED_SCHEMAS: &[&str] = &[
     "HealthResponse",
     "OpenApiDocument",
     "ErrorResponse",
+    "ErrorDiagnostic",
+    "DiagnosticStage",
+    "DiagnosticCause",
+    "DiagnosticInvariant",
     "ScalarMap",
     "SubmissionFile",
     "SubmissionInput",
@@ -156,7 +164,6 @@ const HELPER_SCHEMAS: &[&str] = &[
 ];
 
 const REMOVED_SCHEMAS: &[&str] = &[
-    "ErrorDiagnostic",
     "ComparisonScope",
     "RegistryScope",
     "PermittedCollaboration",
@@ -174,6 +181,55 @@ const REMOVED_SCHEMAS: &[&str] = &[
     "BoilerplateAnnotation",
     "NullValue",
     "Cursor",
+];
+
+const DIAGNOSTIC_STAGES: &[&str] = &[
+    "configuration",
+    "queue",
+    "persistence",
+    "execution",
+    "core_execution",
+    "core_output_validation",
+    "response_projection",
+    "server",
+];
+
+const DIAGNOSTIC_CAUSES: &[&str] = &[
+    "invalid_configuration",
+    "storage_unavailable",
+    "storage_corrupt",
+    "transaction_failed",
+    "queue_io_failed",
+    "worker_interrupted",
+    "core_execution_failed",
+    "core_output_invariant_failed",
+    "serialization_failed",
+    "evidence_verification_failed",
+    "unexpected_failure",
+];
+
+const DIAGNOSTIC_INVARIANTS: &[&str] = &[
+    "pair_identity",
+    "pair_orientation",
+    "duplicate_pair",
+    "raw_similarity_invalid",
+    "cohort_relative_invalid",
+    "risk_variant_invalid",
+    "fully_explained_invalid",
+    "evidence_span_bounds",
+    "evidence_span_invalid",
+    "evidence_hash_mismatch",
+    "evidence_length_mismatch",
+    "evidence_location_invalid",
+    "evidence_uniqueness",
+    "evidence_match_invalid",
+    "coverage_mismatch",
+    "manifest_summary_invalid",
+    "exclusion_invalid",
+    "version_incomplete",
+    "ordering_invalid",
+    "model_output_invalid",
+    "payload_invariant_invalid",
 ];
 
 fn document() -> Value {
@@ -881,8 +937,8 @@ fn document_metadata_and_operation_inventory() {
     );
     assert_eq!(
         info.get("version").and_then(Value::as_str),
-        Some("0.2.0"),
-        "contract version metadata must be 0.2.0"
+        Some("0.3.0"),
+        "contract version metadata must be 0.3.0"
     );
 
     if let Some(tags) = doc.get("tags").and_then(Value::as_array) {
@@ -1340,13 +1396,13 @@ fn component_security_scheme_and_schema_inventory() {
     for &name in &actual {
         assert!(
             allowed.contains(name),
-            "unexpected component schema outside the 0.2.0 contract: {name}"
+            "unexpected component schema outside the 0.3.0 contract: {name}"
         );
     }
     for removed in REMOVED_SCHEMAS {
         assert!(
             !actual.contains(removed),
-            "superseded or future schema {removed} must not be emitted in 0.2.0"
+            "superseded schema {removed} must not be emitted in 0.3.0"
         );
     }
 }
@@ -1612,16 +1668,15 @@ fn error_envelope_is_redacted_and_closed() {
         error_node,
         &["code", "message", "request_id"],
         &[],
-        &["field_errors"],
+        &["field_errors", "diagnostic"],
         &[],
     );
     let error = resolve(&doc, error_node);
+    let diagnostic = prop(error, "diagnostic");
+    assert_refs(diagnostic, "ErrorResponse.error.diagnostic", &["ErrorDiagnostic"]);
     assert!(
-        !error
-            .get("properties")
-            .and_then(Value::as_object)
-            .map_or(false, |properties| properties.contains_key("diagnostic")),
-        "current 0.2.0 ErrorResponse must not declare diagnostic"
+        !allows_null(&doc, diagnostic),
+        "ErrorResponse.error.diagnostic is optional non-null and must not allow null"
     );
     assert_refs(prop(error, "code"), "ErrorResponse.error.code", &["Code"]);
     let message = prop(error, "message");
@@ -1656,16 +1711,413 @@ fn error_envelope_is_redacted_and_closed() {
         .and_then(|components| components.get("schemas"))
         .and_then(Value::as_object)
         .expect("components.schemas");
+    let diagnostic_owners: BTreeSet<&str> = schemas
+        .iter()
+        .filter(|(_, node)| contains_property_key(node, "diagnostic"))
+        .map(|(name, _)| name.as_str())
+        .collect();
     assert!(
-        !schemas.contains_key("ErrorDiagnostic"),
-        "current 0.2.0 schema must not define ErrorDiagnostic"
+        diagnostic_owners
+            .iter()
+            .all(|name| *name == "ErrorResponse" || *name == "ErrorDetail"),
+        "only the error envelope may declare diagnostic: {diagnostic_owners:?}"
     );
-    for (name, node) in schemas {
+    assert!(
+        !diagnostic_owners.is_empty(),
+        "ErrorResponse.error must declare optional diagnostic"
+    );
+}
+
+#[test]
+fn error_diagnostic_schema_matches_contract() {
+    let doc = document();
+    assert_closed_object(
+        &doc,
+        "ErrorDiagnostic",
+        &["stage", "cause", "retryable"],
+        &[],
+        &["invariant", "run_id", "pair_id"],
+        &[],
+    );
+    let diagnostic = schema(&doc, "ErrorDiagnostic");
+    assert_refs(
+        prop(diagnostic, "stage"),
+        "ErrorDiagnostic.stage",
+        &["DiagnosticStage"],
+    );
+    assert_refs(
+        prop(diagnostic, "cause"),
+        "ErrorDiagnostic.cause",
+        &["DiagnosticCause"],
+    );
+    assert_refs(
+        prop(diagnostic, "invariant"),
+        "ErrorDiagnostic.invariant",
+        &["DiagnosticInvariant"],
+    );
+    assert_enum_values(
+        &doc,
+        "ErrorDiagnostic.stage",
+        prop(diagnostic, "stage"),
+        DIAGNOSTIC_STAGES,
+    );
+    assert_enum_values(
+        &doc,
+        "ErrorDiagnostic.cause",
+        prop(diagnostic, "cause"),
+        DIAGNOSTIC_CAUSES,
+    );
+    assert_enum_values(
+        &doc,
+        "ErrorDiagnostic.invariant",
+        prop(diagnostic, "invariant"),
+        DIAGNOSTIC_INVARIANTS,
+    );
+    assert_type(
+        &doc,
+        "ErrorDiagnostic.retryable",
+        prop(diagnostic, "retryable"),
+        "boolean",
+    );
+    for field in ["run_id", "pair_id"] {
+        let node = prop(diagnostic, field);
+        assert_type(&doc, &format!("ErrorDiagnostic.{field}"), node, "string");
         assert!(
-            !contains_property_key(node, "diagnostic"),
-            "current 0.2.0 schema {name} must not declare diagnostic"
+            !allows_null(&doc, node),
+            "ErrorDiagnostic.{field} is optional non-null and must not allow null"
         );
     }
+    for name in [
+        "ErrorDiagnostic",
+        "DiagnosticStage",
+        "DiagnosticCause",
+        "DiagnosticInvariant",
+    ] {
+        if let Some(description) = schema(&doc, name).get("description").and_then(Value::as_str) {
+            assert!(
+                is_chinese(description),
+                "schema {name} description must be Simplified Chinese: {description}"
+            );
+        }
+    }
+    for field in ["stage", "cause", "invariant", "retryable", "run_id", "pair_id"] {
+        if let Some(description) = prop(diagnostic, field)
+            .get("description")
+            .and_then(Value::as_str)
+        {
+            assert!(
+                is_chinese(description),
+                "ErrorDiagnostic.{field} description must be Simplified Chinese: {description}"
+            );
+        }
+    }
+}
+
+#[test]
+fn error_diagnostic_constructor_derives_exact_mapping_rows() {
+    let rows: &[(&str, &str, DiagnosticCause, DiagnosticStage, bool, &str, bool)] = &[
+        (
+            "configuration",
+            "invalid_configuration",
+            DiagnosticCause::InvalidConfiguration,
+            DiagnosticStage::Configuration,
+            false,
+            "internal_error",
+            false,
+        ),
+        (
+            "persistence",
+            "storage_unavailable",
+            DiagnosticCause::StorageUnavailable,
+            DiagnosticStage::Persistence,
+            true,
+            "internal_error",
+            false,
+        ),
+        (
+            "persistence",
+            "storage_corrupt",
+            DiagnosticCause::StorageCorrupt,
+            DiagnosticStage::Persistence,
+            false,
+            "internal_error",
+            false,
+        ),
+        (
+            "persistence",
+            "transaction_failed",
+            DiagnosticCause::TransactionFailed,
+            DiagnosticStage::Persistence,
+            true,
+            "internal_error",
+            false,
+        ),
+        (
+            "queue",
+            "queue_io_failed",
+            DiagnosticCause::QueueIoFailed,
+            DiagnosticStage::Queue,
+            true,
+            "internal_error",
+            false,
+        ),
+        (
+            "execution",
+            "worker_interrupted",
+            DiagnosticCause::WorkerInterrupted,
+            DiagnosticStage::Execution,
+            false,
+            "internal_error",
+            false,
+        ),
+        (
+            "core_execution",
+            "core_execution_failed",
+            DiagnosticCause::CoreExecutionFailed,
+            DiagnosticStage::CoreExecution,
+            false,
+            "internal_error",
+            false,
+        ),
+        (
+            "core_output_validation",
+            "core_output_invariant_failed",
+            DiagnosticCause::CoreOutputInvariantFailed,
+            DiagnosticStage::CoreOutputValidation,
+            false,
+            "core_output_invalid",
+            true,
+        ),
+        (
+            "response_projection",
+            "evidence_verification_failed",
+            DiagnosticCause::EvidenceVerificationFailed,
+            DiagnosticStage::ResponseProjection,
+            false,
+            "internal_error",
+            false,
+        ),
+        (
+            "response_projection",
+            "serialization_failed",
+            DiagnosticCause::SerializationFailed,
+            DiagnosticStage::ResponseProjection,
+            false,
+            "internal_error",
+            false,
+        ),
+        (
+            "server",
+            "unexpected_failure",
+            DiagnosticCause::UnexpectedFailure,
+            DiagnosticStage::Server,
+            false,
+            "internal_error",
+            false,
+        ),
+    ];
+    assert_eq!(rows.len(), DIAGNOSTIC_CAUSES.len());
+
+    let mut stages_seen = BTreeSet::new();
+    let mut causes_seen = BTreeSet::new();
+    for &(stage_text, cause_text, cause, stage, retryable, code, requires_invariant) in rows {
+        let diagnostic = ErrorDiagnostic::new(
+            cause,
+            Some(DiagnosticInvariant::PairIdentity),
+            Some("run-1".to_owned()),
+            Some("pair-1".to_owned()),
+        );
+        assert_eq!(diagnostic.stage, stage, "{cause_text}");
+        assert_eq!(diagnostic.stage.as_str(), stage_text, "{cause_text}");
+        assert_eq!(diagnostic.cause, cause, "{cause_text}");
+        assert_eq!(diagnostic.cause.as_str(), cause_text, "{cause_text}");
+        assert_eq!(diagnostic.retryable, retryable, "{cause_text}");
+        assert_eq!(diagnostic.code(), code, "{cause_text}");
+        assert_eq!(diagnostic.run_id.as_deref(), Some("run-1"));
+        assert_eq!(diagnostic.pair_id.as_deref(), Some("pair-1"));
+        if requires_invariant {
+            assert_eq!(diagnostic.invariant, Some(DiagnosticInvariant::PairIdentity));
+        } else {
+            assert_eq!(
+                diagnostic.invariant, None,
+                "{cause_text} must omit invariant"
+            );
+        }
+        assert_eq!(stage_text.parse::<DiagnosticStage>(), Ok(stage));
+        assert_eq!(cause_text.parse::<DiagnosticCause>(), Ok(cause));
+        stages_seen.insert(stage_text);
+        causes_seen.insert(cause_text);
+    }
+    assert_eq!(
+        stages_seen,
+        DIAGNOSTIC_STAGES.iter().copied().collect::<BTreeSet<_>>()
+    );
+    assert_eq!(
+        causes_seen,
+        DIAGNOSTIC_CAUSES.iter().copied().collect::<BTreeSet<_>>()
+    );
+    for invalid in [
+        "",
+        "Configuration",
+        "unknown",
+        "pair identity",
+        "core-output-validation",
+    ] {
+        assert!(
+            invalid.parse::<DiagnosticStage>().is_err(),
+            "unexpected stage parse: {invalid:?}"
+        );
+    }
+    for invalid in [
+        "",
+        "InvalidConfiguration",
+        "unknown",
+        "core-output-invariant-failed",
+    ] {
+        assert!(
+            invalid.parse::<DiagnosticCause>().is_err(),
+            "unexpected cause parse: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn error_diagnostic_allowlists_and_serialization_are_closed() {
+    let invariants = [
+        DiagnosticInvariant::PairIdentity,
+        DiagnosticInvariant::PairOrientation,
+        DiagnosticInvariant::DuplicatePair,
+        DiagnosticInvariant::RawSimilarityInvalid,
+        DiagnosticInvariant::CohortRelativeInvalid,
+        DiagnosticInvariant::RiskVariantInvalid,
+        DiagnosticInvariant::FullyExplainedInvalid,
+        DiagnosticInvariant::EvidenceSpanBounds,
+        DiagnosticInvariant::EvidenceSpanInvalid,
+        DiagnosticInvariant::EvidenceHashMismatch,
+        DiagnosticInvariant::EvidenceLengthMismatch,
+        DiagnosticInvariant::EvidenceLocationInvalid,
+        DiagnosticInvariant::EvidenceUniqueness,
+        DiagnosticInvariant::EvidenceMatchInvalid,
+        DiagnosticInvariant::CoverageMismatch,
+        DiagnosticInvariant::ManifestSummaryInvalid,
+        DiagnosticInvariant::ExclusionInvalid,
+        DiagnosticInvariant::VersionIncomplete,
+        DiagnosticInvariant::OrderingInvalid,
+        DiagnosticInvariant::ModelOutputInvalid,
+        DiagnosticInvariant::PayloadInvariantInvalid,
+    ];
+    assert_eq!(invariants.len(), DIAGNOSTIC_INVARIANTS.len());
+    let actual_invariants: BTreeSet<&str> = invariants.iter().map(|item| item.as_str()).collect();
+    let expected_invariants: BTreeSet<&str> = DIAGNOSTIC_INVARIANTS.iter().copied().collect();
+    assert_eq!(actual_invariants, expected_invariants);
+    for invariant in invariants {
+        let text = invariant.as_str();
+        assert_eq!(text.parse::<DiagnosticInvariant>(), Ok(invariant));
+        let diagnostic = ErrorDiagnostic::new(
+            DiagnosticCause::CoreOutputInvariantFailed,
+            Some(invariant),
+            None,
+            None,
+        );
+        assert_eq!(diagnostic.invariant, Some(invariant));
+        assert_eq!(diagnostic.stage, DiagnosticStage::CoreOutputValidation);
+        assert!(!diagnostic.retryable);
+        assert_eq!(diagnostic.code(), "core_output_invalid");
+    }
+    for invalid in [
+        "",
+        "PairIdentity",
+        "unknown",
+        "fully_explained",
+        "pair-identity",
+    ] {
+        assert!(
+            invalid.parse::<DiagnosticInvariant>().is_err(),
+            "unexpected invariant parse: {invalid:?}"
+        );
+    }
+
+    let minimal = ErrorDiagnostic::new(
+        DiagnosticCause::StorageUnavailable,
+        Some(DiagnosticInvariant::PairIdentity),
+        None,
+        None,
+    );
+    let raw = serde_json::to_value(&minimal).expect("serialize minimal diagnostic");
+    assert_eq!(
+        raw,
+        json!({"stage": "persistence", "cause": "storage_unavailable", "retryable": true})
+    );
+    assert_eq!(
+        serde_json::from_value::<ErrorDiagnostic>(raw).expect("deserialize minimal diagnostic"),
+        minimal
+    );
+
+    let full = ErrorDiagnostic::new(
+        DiagnosticCause::CoreOutputInvariantFailed,
+        Some(DiagnosticInvariant::EvidenceSpanBounds),
+        Some("run-1".to_owned()),
+        Some("pair-1".to_owned()),
+    );
+    let raw = serde_json::to_value(&full).expect("serialize full diagnostic");
+    assert_eq!(
+        raw,
+        json!({
+            "stage": "core_output_validation",
+            "cause": "core_output_invariant_failed",
+            "invariant": "evidence_span_bounds",
+            "retryable": false,
+            "run_id": "run-1",
+            "pair_id": "pair-1"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ErrorDiagnostic>(raw).expect("deserialize full diagnostic"),
+        full
+    );
+
+    for invalid in [
+        json!({"stage": "persistence", "cause": "storage_unavailable", "retryable": true, "extra": true}),
+        json!({"stage": "persistence", "cause": "storage_unavailable", "retryable": true, "invariant": null}),
+        json!({"stage": "persistence", "cause": "storage_unavailable", "retryable": true, "run_id": null}),
+        json!({"stage": "persistence", "cause": "storage_unavailable", "retryable": true, "pair_id": null}),
+        json!({"stage": "persistence", "cause": "storage_unavailable"}),
+        json!({"stage": "unknown", "cause": "storage_unavailable", "retryable": true}),
+        json!({"stage": "persistence", "cause": "unknown", "retryable": true}),
+        json!({"stage": "core_output_validation", "cause": "core_output_invariant_failed", "retryable": false, "invariant": "unknown"}),
+    ] {
+        assert!(
+            serde_json::from_value::<ErrorDiagnostic>(invalid.clone()).is_err(),
+            "invalid diagnostic accepted: {invalid}"
+        );
+    }
+
+    let detail = ErrorDetail {
+        code: Code("internal_error".to_owned()),
+        message: "脱敏错误。".to_owned(),
+        request_id: Id("req-1".to_owned()),
+        field_errors: None,
+        diagnostic: None,
+    };
+    let raw = serde_json::to_value(ErrorResponse {
+        error: detail.clone(),
+    })
+    .expect("serialize error without diagnostic");
+    assert!(
+        raw["error"].get("diagnostic").is_none(),
+        "absent diagnostic must be omitted: {raw}"
+    );
+    let with_diagnostic = ErrorResponse {
+        error: ErrorDetail {
+            diagnostic: Some(minimal.clone()),
+            ..detail
+        },
+    };
+    let raw = serde_json::to_value(&with_diagnostic).expect("serialize error with diagnostic");
+    assert_eq!(
+        raw["error"]["diagnostic"],
+        serde_json::to_value(&minimal).expect("minimal diagnostic JSON")
+    );
 }
 
 #[test]

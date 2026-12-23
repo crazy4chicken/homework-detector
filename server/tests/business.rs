@@ -354,25 +354,92 @@ fn assert_denied<T: std::fmt::Debug>(result: Result<T, foundation::Error>, expec
     }
 }
 
-fn assert_storage_error<T: std::fmt::Debug>(result: Result<T, foundation::Error>) {
+fn expect_detection<T: std::fmt::Debug>(
+    result: Result<T, foundation::Error>,
+) -> dto::ErrorDetail {
     match result {
-        Err(foundation::Error::Storage) => {}
-        other => panic!("expected Storage error, got {other:?}"),
+        Err(foundation::Error::Detection(detail)) => detail,
+        other => panic!("expected Detection error, got {other:?}"),
     }
 }
 
-fn assert_core_output_invalid<T: std::fmt::Debug>(result: Result<T, foundation::Error>) {
-    match result {
-        Err(foundation::Error::CoreOutputInvalid) => {}
-        other => panic!("expected CoreOutputInvalid, got {other:?}"),
-    }
+fn assert_detection_fields(
+    detail: &dto::ErrorDetail,
+    code: &str,
+    stage: dto::DiagnosticStage,
+    cause: dto::DiagnosticCause,
+    invariant: Option<dto::DiagnosticInvariant>,
+    retryable: bool,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) {
+    assert_eq!(detail.code.0, code);
+    assert!(!detail.request_id.0.is_empty());
+    assert!(detail.field_errors.is_none());
+    let diagnostic = detail.diagnostic.as_ref().expect("diagnostic present");
+    assert_eq!(diagnostic.stage, stage);
+    assert_eq!(diagnostic.cause, cause);
+    assert_eq!(diagnostic.invariant, invariant);
+    assert_eq!(diagnostic.retryable, retryable);
+    assert_eq!(diagnostic.run_id.as_deref(), run_id);
+    assert_eq!(diagnostic.pair_id.as_deref(), pair_id);
 }
 
-fn assert_internal_error<T: std::fmt::Debug>(result: Result<T, foundation::Error>) {
-    match result {
-        Err(foundation::Error::InternalError) => {}
-        other => panic!("expected InternalError, got {other:?}"),
-    }
+fn assert_unexpected_detection<T: std::fmt::Debug>(
+    result: Result<T, foundation::Error>,
+    run_id: &str,
+) -> dto::ErrorDetail {
+    let detail = expect_detection(result);
+    assert_detection_fields(
+        &detail,
+        "internal_error",
+        dto::DiagnosticStage::Server,
+        dto::DiagnosticCause::UnexpectedFailure,
+        None,
+        false,
+        Some(run_id),
+        None,
+    );
+    detail
+}
+
+fn assert_core_output_detection<T: std::fmt::Debug>(
+    result: Result<T, foundation::Error>,
+    run_id: &str,
+    invariant: dto::DiagnosticInvariant,
+    pair_id: Option<&str>,
+) -> dto::ErrorDetail {
+    let detail = expect_detection(result);
+    assert_detection_fields(
+        &detail,
+        "core_output_invalid",
+        dto::DiagnosticStage::CoreOutputValidation,
+        dto::DiagnosticCause::CoreOutputInvariantFailed,
+        Some(invariant),
+        false,
+        Some(run_id),
+        pair_id,
+    );
+    detail
+}
+
+fn assert_evidence_verification_detection<T: std::fmt::Debug>(
+    result: Result<T, foundation::Error>,
+    run_id: &str,
+    pair_id: &str,
+) -> dto::ErrorDetail {
+    let detail = expect_detection(result);
+    assert_detection_fields(
+        &detail,
+        "internal_error",
+        dto::DiagnosticStage::ResponseProjection,
+        dto::DiagnosticCause::EvidenceVerificationFailed,
+        None,
+        false,
+        Some(run_id),
+        Some(pair_id),
+    );
+    detail
 }
 
 fn assert_corrupt_accepted_failure(
@@ -391,9 +458,16 @@ fn assert_corrupt_accepted_failure(
         runs::timestamp(failed_at).expect("failed timestamp")
     );
     let failure = detail.failure.as_ref().expect("persisted corrupt failure");
-    assert_eq!(failure.error.code.0, "internal_error");
-    assert_eq!(failure.error.message, "internal error");
-    assert!(!failure.error.request_id.0.is_empty());
+    assert_detection_fields(
+        &failure.error,
+        "internal_error",
+        dto::DiagnosticStage::Persistence,
+        dto::DiagnosticCause::StorageCorrupt,
+        None,
+        false,
+        Some(run_id),
+        None,
+    );
     assert_denied(
         results::get_run_coverage(store, token, run_id, "req-corrupt-cov", at),
         Rejection::RunNotReady,
@@ -447,7 +521,15 @@ fn assert_corrupt_accepted_queue_row(
     assert_eq!(audited, 1);
 }
 
-fn assert_failed_core_output_run(store: &mut Store, token: &str, run_id: &str, at: i64) {
+fn assert_failed_core_output_run(
+    store: &mut Store,
+    token: &str,
+    run_id: &str,
+    invariant: dto::DiagnosticInvariant,
+    pair_id: Option<&str>,
+    synchronous: &dto::ErrorDetail,
+    at: i64,
+) {
     let detail = runs::get_run(store, token, run_id, "req-failed-get", at)
         .expect("failed run detail readable");
     assert_eq!(detail.state, dto::RunState::Failed);
@@ -455,7 +537,18 @@ fn assert_failed_core_output_run(store: &mut Store, token: &str, run_id: &str, a
     let failure = detail.failure.as_ref().expect("persisted failure");
     assert_eq!(failure.error.code.0, "core_output_invalid");
     assert_eq!(failure.error.message, "core output invalid");
-    assert!(!failure.error.request_id.0.is_empty());
+    assert_detection_fields(
+        &failure.error,
+        "core_output_invalid",
+        dto::DiagnosticStage::CoreOutputValidation,
+        dto::DiagnosticCause::CoreOutputInvariantFailed,
+        Some(invariant),
+        false,
+        Some(run_id),
+        pair_id,
+    );
+    assert_eq!(failure.error.request_id, synchronous.request_id);
+    assert_eq!(failure.error.diagnostic, synchronous.diagnostic);
     assert_denied(
         results::get_run_coverage(store, token, run_id, "req-failed-cov", at),
         Rejection::RunNotReady,
@@ -1181,13 +1274,16 @@ fn create_run_reports_validation_duplicate_capacity_and_readiness_conflicts() {
     // writing results.
     let second_request = small_request_json("run-conflict-2");
     let second_fixture = RunFixture::prepare(&second_request);
-    assert_storage_error(results::commit_results(
-        &mut store,
+    assert_unexpected_detection(
+        results::commit_results(
+            &mut store,
+            "run-conflict-2",
+            &second_fixture.prepared,
+            &second_fixture.handoff,
+            T0 + 4_000,
+        ),
         "run-conflict-2",
-        &second_fixture.prepared,
-        &second_fixture.handoff,
-        T0 + 4_000,
-    ));
+    );
     let still_pending = runs::get_run(&mut store, &token, "run-conflict-2", "req-get", T0 + 4_010)
         .expect("still accepted run detail");
     assert_eq!(still_pending.state, dto::RunState::Accepted);
@@ -1837,13 +1933,16 @@ fn invalid_handoff_marks_run_failed_without_partial_results() {
     let request = small_request_json("run-invalid-1");
     let fixture = RunFixture::prepare(&request);
     accept_run(&mut store, &token, &request, "run-invalid-1", T0);
-    assert_storage_error(results::commit_results(
-        &mut store,
+    assert_unexpected_detection(
+        results::commit_results(
+            &mut store,
+            "run-invalid-1",
+            &fixture.prepared,
+            &fixture.handoff,
+            T0 + 500,
+        ),
         "run-invalid-1",
-        &fixture.prepared,
-        &fixture.handoff,
-        T0 + 500,
-    ));
+    );
     let accepted = runs::get_run(&mut store, &token, "run-invalid-1", "req-get", T0 + 510)
         .expect("accepted run remains readable");
     assert_eq!(accepted.state, dto::RunState::Accepted);
@@ -1853,27 +1952,48 @@ fn invalid_handoff_marks_run_failed_without_partial_results() {
     claim_expected(&mut store, "run-invalid-1", T0 + 1_000);
 
     // Tampered Core pair identity fails validation and persists a redacted
-    // failed run with no result rows.
+    // failed run with no result rows. The tampered identifier is not a known
+    // canonical pair and must not leak into the diagnostic.
     let mut tampered_pairs = fixture.handoff.clone();
     tampered_pairs.pairs[0].pair_id = "tampered-pair-id".to_owned();
-    assert_core_output_invalid(results::commit_results(
-        &mut store,
+    let pair_failure = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-invalid-1",
+            &fixture.prepared,
+            &tampered_pairs,
+            T0 + 2_000,
+        ),
         "run-invalid-1",
-        &fixture.prepared,
-        &tampered_pairs,
-        T0 + 2_000,
-    ));
-
-    let failed = runs::get_run(&mut store, &token, "run-invalid-1", "req-get", T0 + 2_100)
+        dto::DiagnosticInvariant::PairIdentity,
+        None,
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-invalid-1",
+        dto::DiagnosticInvariant::PairIdentity,
+        None,
+        &pair_failure,
+        T0 + 2_100,
+    );
+    let failed = runs::get_run(&mut store, &token, "run-invalid-1", "req-get", T0 + 2_150)
         .expect("failed run detail");
     assert_eq!(failed.state, dto::RunState::Failed);
     assert!(failed.coverage.is_none());
-    assert!(failed.failure.is_some());
     let failure = failed.failure.as_ref().expect("persisted failure");
     assert_eq!(failure.error.code.0, "core_output_invalid");
     assert_eq!(failure.error.message, "core output invalid");
     assert!(!failure.error.request_id.0.is_empty());
     assert!(failure.error.field_errors.is_none());
+    assert_ne!(
+        failure
+            .error
+            .diagnostic
+            .as_ref()
+            .and_then(|diagnostic| diagnostic.pair_id.as_deref()),
+        Some("tampered-pair-id")
+    );
 
     assert_denied(
         results::get_run_coverage(&mut store, &token, "run-invalid-1", "req-cov", T0 + 2_100),
@@ -1921,13 +2041,16 @@ fn invalid_handoff_marks_run_failed_without_partial_results() {
     );
 
     // A later valid commit cannot revive the failed run.
-    assert_storage_error(results::commit_results(
-        &mut store,
+    assert_unexpected_detection(
+        results::commit_results(
+            &mut store,
+            "run-invalid-1",
+            &fixture.prepared,
+            &fixture.handoff,
+            T0 + 2_200,
+        ),
         "run-invalid-1",
-        &fixture.prepared,
-        &fixture.handoff,
-        T0 + 2_200,
-    ));
+    );
     assert_eq!(
         runs::get_run(&mut store, &token, "run-invalid-1", "req-get", T0 + 2_300)
             .expect("failed run still readable")
@@ -1953,61 +2076,62 @@ fn invalid_handoff_marks_run_failed_without_partial_results() {
     tampered_evidence.pairs[pair_index].evidence[0]
         .left
         .excerpt_sha256 = "0".repeat(64);
-    assert_core_output_invalid(results::commit_results(
-        &mut store,
+    let evidence_pair_id = pair_id_for(&fixture2.handoff, "a", "b");
+    let evidence_failure = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-invalid-2",
+            &fixture2.prepared,
+            &tampered_evidence,
+            T0 + 4_000,
+        ),
         "run-invalid-2",
-        &fixture2.prepared,
-        &tampered_evidence,
-        T0 + 4_000,
-    ));
-    let failed2 = runs::get_run(&mut store, &token, "run-invalid-2", "req-get", T0 + 4_100)
+        dto::DiagnosticInvariant::EvidenceHashMismatch,
+        Some(evidence_pair_id.as_str()),
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-invalid-2",
+        dto::DiagnosticInvariant::EvidenceHashMismatch,
+        Some(evidence_pair_id.as_str()),
+        &evidence_failure,
+        T0 + 4_100,
+    );
+    let failed2 = runs::get_run(&mut store, &token, "run-invalid-2", "req-get", T0 + 4_200)
         .expect("failed evidence run detail");
     assert_eq!(failed2.state, dto::RunState::Failed);
     assert!(failed2.coverage.is_none());
-    assert_eq!(
-        failed2
-            .failure
-            .as_ref()
-            .expect("persisted failure")
-            .error
-            .code
-            .0,
-        "core_output_invalid"
-    );
-    assert_denied(
-        results::get_run_coverage(&mut store, &token, "run-invalid-2", "req-cov", T0 + 4_100),
-        Rejection::RunNotReady,
-    );
 
     // A handoff for a different stored input identity fails validation.
     let request3 = small_request_json("run-invalid-3");
     accept_run(&mut store, &token, &request3, "run-invalid-3", T0 + 5_000);
     claim_expected(&mut store, "run-invalid-3", T0 + 5_100);
     let other_fixture = RunFixture::prepare(&small_request_json("run-other-1"));
-    assert_core_output_invalid(results::commit_results(
-        &mut store,
+    let identity_failure = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-invalid-3",
+            &other_fixture.prepared,
+            &other_fixture.handoff,
+            T0 + 6_000,
+        ),
         "run-invalid-3",
-        &other_fixture.prepared,
-        &other_fixture.handoff,
-        T0 + 6_000,
-    ));
-    let failed3 = runs::get_run(&mut store, &token, "run-invalid-3", "req-get", T0 + 6_100)
+        dto::DiagnosticInvariant::PayloadInvariantInvalid,
+        None,
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-invalid-3",
+        dto::DiagnosticInvariant::PayloadInvariantInvalid,
+        None,
+        &identity_failure,
+        T0 + 6_100,
+    );
+    let failed3 = runs::get_run(&mut store, &token, "run-invalid-3", "req-get", T0 + 6_200)
         .expect("failed identity run detail");
     assert_eq!(failed3.state, dto::RunState::Failed);
-    assert_eq!(
-        failed3
-            .failure
-            .as_ref()
-            .expect("persisted failure")
-            .error
-            .code
-            .0,
-        "core_output_invalid"
-    );
-    assert_denied(
-        results::get_run_coverage(&mut store, &token, "run-invalid-3", "req-cov", T0 + 6_100),
-        Rejection::RunNotReady,
-    );
 
     // The same store still accepts and completes a fresh valid run.
     let request4 = small_request_json("run-invalid-4");
@@ -2436,14 +2560,20 @@ fn tampered_immutable_evidence_bytes_fail_closed_without_excerpt() {
     assert_eq!(changed, 1);
     drop(connection);
 
-    assert_internal_error(results::get_run_pair(
-        &mut store,
-        &token,
+    let tampered_failure = assert_evidence_verification_detection(
+        results::get_run_pair(
+            &mut store,
+            &token,
+            "run-tamper-1",
+            &pair_id,
+            "req-pair",
+            T0 + 4_000,
+        ),
         "run-tamper-1",
         &pair_id,
-        "req-pair",
-        T0 + 4_000,
-    ));
+    );
+    assert_eq!(tampered_failure.code.0, "internal_error");
+    assert_eq!(tampered_failure.message, "internal error");
 
     // Metadata-only list remains available and carries no excerpt bytes.
     let page = results::list_run_pairs(
@@ -2464,15 +2594,20 @@ fn tampered_immutable_evidence_bytes_fail_closed_without_excerpt() {
         dto::RunState::Completed
     );
 
-    // The failed projection is audited with its pair identifier.
+    // The failed projection is audited once with matching correlation.
     let connection = rusqlite::Connection::open(&database.path).expect("audit connection");
     let audited: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM audit \
              WHERE event = 'evidence_verification_failed' \
                AND run_id = 'run-tamper-1' \
-               AND pair_id = ?1",
-            rusqlite::params![pair_id],
+               AND request_id = ?1 \
+               AND pair_id = ?2 \
+               AND error_code = 'internal_error' \
+               AND stage = 'response_projection' \
+               AND cause = 'evidence_verification_failed' \
+               AND invariant IS NULL",
+            rusqlite::params![tampered_failure.request_id.0, pair_id],
             |row| row.get(0),
         )
         .expect("count evidence verification audit rows");
@@ -2500,14 +2635,27 @@ fn incomplete_or_swapped_pair_handoffs_are_rejected_atomically() {
     assert_eq!(incomplete.pairs.len(), 2);
     accept_run(&mut store, &token, &request, "run-pairs-1", T0);
     claim_expected(&mut store, "run-pairs-1", T0 + 100);
-    assert_core_output_invalid(results::commit_results(
-        &mut store,
+    let missing_pair = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-pairs-1",
+            &fixture.prepared,
+            &incomplete,
+            T0 + 200,
+        ),
         "run-pairs-1",
-        &fixture.prepared,
-        &incomplete,
-        T0 + 200,
-    ));
-    assert_failed_core_output_run(&mut store, &token, "run-pairs-1", T0 + 300);
+        dto::DiagnosticInvariant::PairIdentity,
+        Some(removed.pair_id.as_str()),
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-pairs-1",
+        dto::DiagnosticInvariant::PairIdentity,
+        Some(removed.pair_id.as_str()),
+        &missing_pair,
+        T0 + 300,
+    );
 
     // Swapped pair identifiers: every identifier is unique and every pair has
     // canonical endpoints, but each identifier is bound to the wrong pair.
@@ -2526,14 +2674,28 @@ fn incomplete_or_swapped_pair_handoffs_are_rejected_atomically() {
     swapped.pairs[1].pair_id = first_id;
     accept_run(&mut store, &token, &request2, "run-pairs-2", T0 + 1_000);
     claim_expected(&mut store, "run-pairs-2", T0 + 1_100);
-    assert_core_output_invalid(results::commit_results(
-        &mut store,
+    let swapped_pair_id = swapped.pairs[0].pair_id.clone();
+    let swapped_failure = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-pairs-2",
+            &fixture2.prepared,
+            &swapped,
+            T0 + 1_200,
+        ),
         "run-pairs-2",
-        &fixture2.prepared,
-        &swapped,
-        T0 + 1_200,
-    ));
-    assert_failed_core_output_run(&mut store, &token, "run-pairs-2", T0 + 1_300);
+        dto::DiagnosticInvariant::PairIdentity,
+        Some(swapped_pair_id.as_str()),
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-pairs-2",
+        dto::DiagnosticInvariant::PairIdentity,
+        Some(swapped_pair_id.as_str()),
+        &swapped_failure,
+        T0 + 1_300,
+    );
 
     // Swapped left/right endpoints on one pair.
     let request3 = no_evidence_request_json("run-pairs-3");
@@ -2545,14 +2707,28 @@ fn incomplete_or_swapped_pair_handoffs_are_rejected_atomically() {
     reversed.pairs[0].right_submission_id = left;
     accept_run(&mut store, &token, &request3, "run-pairs-3", T0 + 2_000);
     claim_expected(&mut store, "run-pairs-3", T0 + 2_100);
-    assert_core_output_invalid(results::commit_results(
-        &mut store,
+    let reversed_pair_id = reversed.pairs[0].pair_id.clone();
+    let reversed_failure = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-pairs-3",
+            &fixture3.prepared,
+            &reversed,
+            T0 + 2_200,
+        ),
         "run-pairs-3",
-        &fixture3.prepared,
-        &reversed,
-        T0 + 2_200,
-    ));
-    assert_failed_core_output_run(&mut store, &token, "run-pairs-3", T0 + 2_300);
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(reversed_pair_id.as_str()),
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-pairs-3",
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(reversed_pair_id.as_str()),
+        &reversed_failure,
+        T0 + 2_300,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2565,6 +2741,7 @@ fn assert_context_drift_rejected(
     base_snapshot: &str,
     drifted_request: &Value,
     drifted_deployment: &runs::Deployment,
+    expected_invariant: dto::DiagnosticInvariant,
     at: i64,
 ) {
     accept_run_with(
@@ -2582,14 +2759,27 @@ fn assert_context_drift_rejected(
         base_snapshot,
         "context drift must reproduce the accepted input snapshot hash"
     );
-    assert_core_output_invalid(results::commit_results(
-        store,
+    let drift_failure = assert_core_output_detection(
+        results::commit_results(
+            store,
+            run_id,
+            &drift.prepared,
+            &drift.handoff,
+            at + 200,
+        ),
         run_id,
-        &drift.prepared,
-        &drift.handoff,
-        at + 200,
-    ));
-    assert_failed_core_output_run(store, token, run_id, at + 300);
+        expected_invariant,
+        None,
+    );
+    assert_failed_core_output_run(
+        store,
+        token,
+        run_id,
+        expected_invariant,
+        None,
+        &drift_failure,
+        at + 300,
+    );
 }
 
 #[test]
@@ -2616,6 +2806,7 @@ fn accepted_context_drift_is_rejected_even_with_the_same_snapshot() {
         &base_snapshot,
         &drifted_author,
         &deployment(),
+        dto::DiagnosticInvariant::PayloadInvariantInvalid,
         T0,
     );
 
@@ -2636,6 +2827,7 @@ fn accepted_context_drift_is_rejected_even_with_the_same_snapshot() {
         &base_snapshot,
         &schema_request,
         &deployment_variant("schema-2", "policy-1", "pipeline-1"),
+        dto::DiagnosticInvariant::ManifestSummaryInvalid,
         T0 + 1_000,
     );
 
@@ -2656,6 +2848,7 @@ fn accepted_context_drift_is_rejected_even_with_the_same_snapshot() {
         &base_snapshot,
         &policy_request,
         &deployment_variant("schema-1", "policy-2", "pipeline-1"),
+        dto::DiagnosticInvariant::ManifestSummaryInvalid,
         T0 + 2_000,
     );
 
@@ -2676,6 +2869,7 @@ fn accepted_context_drift_is_rejected_even_with_the_same_snapshot() {
         &base_snapshot,
         &version_request,
         &deployment_variant("schema-1", "policy-1", "pipeline-2"),
+        dto::DiagnosticInvariant::VersionIncomplete,
         T0 + 3_000,
     );
 
@@ -2699,6 +2893,7 @@ fn accepted_context_drift_is_rejected_even_with_the_same_snapshot() {
         &base_snapshot,
         &drifted_candidate,
         &candidate_deployment(),
+        dto::DiagnosticInvariant::ManifestSummaryInvalid,
         T0 + 4_000,
     );
 }
@@ -3096,5 +3291,1151 @@ fn identifier_length_boundary_and_unicode_are_enforced_without_rewriting() {
             T0 + 1_300,
         ),
         Rejection::ValidationFailed,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_row_count(
+    database: &Path,
+    event: &str,
+    request_id: &str,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+    error_code: &str,
+    stage: &str,
+    cause: &str,
+    invariant: Option<&str>,
+) -> i64 {
+    let connection = rusqlite::Connection::open(database).expect("audit connection");
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM audit \
+             WHERE event = ?1 \
+               AND request_id = ?2 \
+               AND run_id IS ?3 \
+               AND pair_id IS ?4 \
+               AND error_code = ?5 \
+               AND stage = ?6 \
+               AND cause = ?7 \
+               AND invariant IS ?8",
+            rusqlite::params![
+                event,
+                request_id,
+                run_id,
+                pair_id,
+                error_code,
+                stage,
+                cause,
+                invariant
+            ],
+            |row| row.get(0),
+        )
+        .expect("count correlated audit rows")
+}
+
+fn audit_principal_count(
+    database: &Path,
+    event: &str,
+    request_id: &str,
+    principal: Option<&str>,
+) -> i64 {
+    let connection = rusqlite::Connection::open(database).expect("audit connection");
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM audit \
+             WHERE event = ?1 AND request_id = ?2 AND principal_id IS ?3",
+            rusqlite::params![event, request_id, principal],
+            |row| row.get(0),
+        )
+        .expect("count correlated audit principal rows")
+}
+
+type FailedRunSnapshot = (
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+);
+
+fn failed_run_snapshot(database: &Path, run_id: &str) -> FailedRunSnapshot {
+    let connection = rusqlite::Connection::open(database).expect("snapshot connection");
+    connection
+        .query_row(
+            "SELECT state, finished_at, failure_code, failure_stage, failure_cause, \
+                    failure_invariant, failure_pair_id, failure_retryable, \
+                    failure_request_id, failure_at \
+             FROM queue_runs WHERE run_id = ?1",
+            rusqlite::params![run_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
+        )
+        .expect("failed run snapshot")
+}
+
+fn assert_no_diagnostic_key(value: &Value) {
+    match value {
+        Value::Object(map) => {
+            assert!(
+                !map.contains_key("diagnostic"),
+                "unexpected diagnostic member in {value}"
+            );
+            for entry in map.values() {
+                assert_no_diagnostic_key(entry);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_no_diagnostic_key(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn synchronous_detection_failures_classify_configuration_queue_and_serialization() {
+    let database = TempDatabase::new("diag-sync");
+    let mut store = Store::create(&database.path).expect("file-backed store");
+    let owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+
+    let config_request = small_request_json("run-config-1");
+    let config_detail = expect_detection(runs::create_run(
+        &mut store,
+        &token,
+        parse_request(&config_request),
+        deployment_variant("", "policy-1", "pipeline-1"),
+        "req-config",
+        T0,
+    ));
+    assert_detection_fields(
+        &config_detail,
+        "internal_error",
+        dto::DiagnosticStage::Configuration,
+        dto::DiagnosticCause::InvalidConfiguration,
+        None,
+        false,
+        None,
+        None,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            "req-config",
+            None,
+            None,
+            "internal_error",
+            "configuration",
+            "invalid_configuration",
+            None,
+        ),
+        1
+    );
+    assert_eq!(
+        audit_principal_count(
+            &database.path,
+            "detection_failed",
+            "req-config",
+            Some(owner.user_id.as_str()),
+        ),
+        1
+    );
+    let connection = rusqlite::Connection::open(&database.path).expect("run connection");
+    let config_runs: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM queue_runs WHERE run_id = 'run-config-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count config runs");
+    assert_eq!(config_runs, 0);
+
+    let queue_request = small_request_json("run-queue-io");
+    connection
+        .execute_batch("DROP TABLE queue_runs")
+        .expect("drop queue table to force enqueue failure");
+    drop(connection);
+    let queue_detail = expect_detection(runs::create_run(
+        &mut store,
+        &token,
+        parse_request(&queue_request),
+        deployment(),
+        "req-queue-io",
+        T0 + 100,
+    ));
+    assert_detection_fields(
+        &queue_detail,
+        "internal_error",
+        dto::DiagnosticStage::Queue,
+        dto::DiagnosticCause::QueueIoFailed,
+        None,
+        true,
+        Some("run-queue-io"),
+        None,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            "req-queue-io",
+            Some("run-queue-io"),
+            None,
+            "internal_error",
+            "queue",
+            "queue_io_failed",
+            None,
+        ),
+        1
+    );
+
+    let serialization_database = TempDatabase::new("diag-serialize");
+    let mut store = Store::create(&serialization_database.path).expect("file-backed store");
+    let _owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+    let request = small_request_json("run-serialize-1");
+    accept_run(&mut store, &token, &request, "run-serialize-1", T0);
+    let connection =
+        rusqlite::Connection::open(&serialization_database.path).expect("tamper connection");
+    connection
+        .execute_batch("DROP TRIGGER IF EXISTS queue_runs_preserve_immutable")
+        .expect("drop immutable trigger");
+    connection
+        .execute(
+            "UPDATE queue_runs SET accepted_at = ?1 WHERE run_id = 'run-serialize-1'",
+            rusqlite::params![i64::MAX],
+        )
+        .expect("tamper accepted timestamp");
+    drop(connection);
+    let serialization_detail = expect_detection(runs::get_run(
+        &mut store,
+        &token,
+        "run-serialize-1",
+        "req-serialize",
+        T0 + 100,
+    ));
+    assert_detection_fields(
+        &serialization_detail,
+        "internal_error",
+        dto::DiagnosticStage::ResponseProjection,
+        dto::DiagnosticCause::SerializationFailed,
+        None,
+        false,
+        Some("run-serialize-1"),
+        None,
+    );
+    assert_eq!(
+        audit_row_count(
+            &serialization_database.path,
+            "detection_failed",
+            "req-serialize",
+            Some("run-serialize-1"),
+            None,
+            "internal_error",
+            "response_projection",
+            "serialization_failed",
+            None,
+        ),
+        1
+    );
+}
+
+#[test]
+fn persisted_read_failures_distinguish_corrupt_from_unavailable() {
+    let database = TempDatabase::new("diag-read");
+    let mut store = Store::create(&database.path).expect("file-backed store");
+    let owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+    let request = small_request_json("run-read-1");
+    let fixture = complete_run(
+        &mut store,
+        &token,
+        &request,
+        "run-read-1",
+        T0,
+        T0 + 100,
+        T0 + 200,
+    );
+    let pair_id = pair_id_for(&fixture.handoff, "a", "b");
+
+    let connection = rusqlite::Connection::open(&database.path).expect("tamper connection");
+    connection
+        .execute(
+            "UPDATE run_results SET coverage = '{not json' WHERE run_id = 'run-read-1'",
+            [],
+        )
+        .expect("corrupt stored coverage");
+    drop(connection);
+    let coverage_detail = expect_detection(results::get_run_coverage(
+        &mut store,
+        &token,
+        "run-read-1",
+        "req-corrupt-cov",
+        T0 + 300,
+    ));
+    assert_detection_fields(
+        &coverage_detail,
+        "internal_error",
+        dto::DiagnosticStage::Persistence,
+        dto::DiagnosticCause::StorageCorrupt,
+        None,
+        false,
+        Some("run-read-1"),
+        None,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            "req-corrupt-cov",
+            Some("run-read-1"),
+            None,
+            "internal_error",
+            "persistence",
+            "storage_corrupt",
+            None,
+        ),
+        1
+    );
+    assert_eq!(
+        audit_principal_count(
+            &database.path,
+            "detection_failed",
+            "req-corrupt-cov",
+            Some(owner.user_id.as_str()),
+        ),
+        1
+    );
+
+    let connection = rusqlite::Connection::open(&database.path).expect("pair tamper connection");
+    connection
+        .execute(
+            "UPDATE run_pairs SET pair_record = '{not json' \
+             WHERE run_id = 'run-read-1' AND pair_id = ?1",
+            rusqlite::params![pair_id],
+        )
+        .expect("corrupt stored pair record");
+    drop(connection);
+    let pair_detail = expect_detection(results::get_run_pair(
+        &mut store,
+        &token,
+        "run-read-1",
+        &pair_id,
+        "req-corrupt-pair",
+        T0 + 400,
+    ));
+    assert_detection_fields(
+        &pair_detail,
+        "internal_error",
+        dto::DiagnosticStage::Persistence,
+        dto::DiagnosticCause::StorageCorrupt,
+        None,
+        false,
+        Some("run-read-1"),
+        Some(pair_id.as_str()),
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            "req-corrupt-pair",
+            Some("run-read-1"),
+            Some(pair_id.as_str()),
+            "internal_error",
+            "persistence",
+            "storage_corrupt",
+            None,
+        ),
+        1
+    );
+    assert_eq!(
+        audit_principal_count(
+            &database.path,
+            "detection_failed",
+            "req-corrupt-pair",
+            Some(owner.user_id.as_str()),
+        ),
+        1
+    );
+
+    let connection = rusqlite::Connection::open(&database.path).expect("drop connection");
+    connection
+        .execute_batch("DROP TABLE run_results")
+        .expect("drop results table");
+    drop(connection);
+    let unavailable_detail = expect_detection(results::get_run_coverage(
+        &mut store,
+        &token,
+        "run-read-1",
+        "req-unavail-cov",
+        T0 + 500,
+    ));
+    assert_detection_fields(
+        &unavailable_detail,
+        "internal_error",
+        dto::DiagnosticStage::Persistence,
+        dto::DiagnosticCause::StorageUnavailable,
+        None,
+        true,
+        Some("run-read-1"),
+        None,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            "req-unavail-cov",
+            Some("run-read-1"),
+            None,
+            "internal_error",
+            "persistence",
+            "storage_unavailable",
+            None,
+        ),
+        1
+    );
+}
+
+#[test]
+fn transaction_failure_rolls_back_and_leaves_run_retryable_in_place() {
+    let database = TempDatabase::new("diag-tx");
+    let mut store = Store::create(&database.path).expect("file-backed store");
+    let _owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+    let request = small_request_json("run-tx-1");
+    let fixture = RunFixture::prepare(&request);
+    accept_run(&mut store, &token, &request, "run-tx-1", T0);
+    claim_expected(&mut store, "run-tx-1", T0 + 100);
+    let pair_id = pair_id_for(&fixture.handoff, "a", "b");
+    let connection = rusqlite::Connection::open(&database.path).expect("trigger connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER force_pair_insert_failure BEFORE INSERT ON run_pairs \
+             BEGIN SELECT RAISE(ABORT, 'forced pair insert failure'); END;",
+        )
+        .expect("create failure trigger");
+    drop(connection);
+
+    let failure_detail = expect_detection(results::commit_results(
+        &mut store,
+        "run-tx-1",
+        &fixture.prepared,
+        &fixture.handoff,
+        T0 + 200,
+    ));
+    assert_detection_fields(
+        &failure_detail,
+        "internal_error",
+        dto::DiagnosticStage::Persistence,
+        dto::DiagnosticCause::TransactionFailed,
+        None,
+        true,
+        Some("run-tx-1"),
+        Some(pair_id.as_str()),
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            &failure_detail.request_id.0,
+            Some("run-tx-1"),
+            Some(pair_id.as_str()),
+            "internal_error",
+            "persistence",
+            "transaction_failed",
+            None,
+        ),
+        1
+    );
+
+    let connection = rusqlite::Connection::open(&database.path).expect("state connection");
+    let state: String = connection
+        .query_row(
+            "SELECT state FROM queue_runs WHERE run_id = 'run-tx-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("run state");
+    assert_eq!(state, "running");
+    let results_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM run_results WHERE run_id = 'run-tx-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("result rows");
+    let snapshot_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM run_snapshot_files WHERE run_id = 'run-tx-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("snapshot rows");
+    assert_eq!(results_rows, 0);
+    assert_eq!(snapshot_rows, 0);
+    connection
+        .execute_batch("DROP TRIGGER force_pair_insert_failure")
+        .expect("drop failure trigger");
+    drop(connection);
+
+    results::commit_results(
+        &mut store,
+        "run-tx-1",
+        &fixture.prepared,
+        &fixture.handoff,
+        T0 + 300,
+    )
+    .expect("retry commit succeeds");
+    assert_eq!(
+        runs::get_run(&mut store, &token, "run-tx-1", "req-get", T0 + 400)
+            .expect("completed run detail")
+            .state,
+        dto::RunState::Completed
+    );
+}
+
+#[test]
+fn terminal_core_validation_failure_round_trip_and_audit_correlation() {
+    let database = TempDatabase::new("diag-terminal");
+    let mut store = Store::create(&database.path).expect("file-backed store");
+    let _owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let _observer = create_user(&mut store, Actor::Local, "observer", "observer-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+    let observer_token = login(&mut store, "observer", "observer-pass-1");
+    let request = small_request_json("run-term-1");
+    let fixture = RunFixture::prepare(&request);
+    accept_run(&mut store, &token, &request, "run-term-1", T0);
+    claim_expected(&mut store, "run-term-1", T0 + 100);
+    let pair_id = pair_id_for(&fixture.handoff, "a", "b");
+    let mut reversed = fixture.handoff.clone();
+    let left = reversed.pairs[0].left_submission_id.clone();
+    let right = reversed.pairs[0].right_submission_id.clone();
+    reversed.pairs[0].left_submission_id = right;
+    reversed.pairs[0].right_submission_id = left;
+
+    let synchronous = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-term-1",
+            &fixture.prepared,
+            &reversed,
+            T0 + 200,
+        ),
+        "run-term-1",
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(pair_id.as_str()),
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-term-1",
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(pair_id.as_str()),
+        &synchronous,
+        T0 + 300,
+    );
+
+    let connection = rusqlite::Connection::open(&database.path).expect("row connection");
+    let row: (String, String, String, Option<String>, Option<String>, i64, String) = connection
+        .query_row(
+            "SELECT failure_code, failure_stage, failure_cause, failure_invariant, \
+                    failure_pair_id, failure_retryable, failure_request_id \
+             FROM queue_runs WHERE run_id = 'run-term-1'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .expect("stored failed run row");
+    assert_eq!(row.0, "core_output_invalid");
+    assert_eq!(row.1, "core_output_validation");
+    assert_eq!(row.2, "core_output_invariant_failed");
+    assert_eq!(row.3.as_deref(), Some("pair_orientation"));
+    assert_eq!(row.4.as_deref(), Some(pair_id.as_str()));
+    assert_eq!(row.5, 0);
+    assert_eq!(row.6, synchronous.request_id.0);
+    let partial_pairs: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM run_pairs WHERE run_id = 'run-term-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("pair rows");
+    let partial_results: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM run_results WHERE run_id = 'run-term-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("result rows");
+    assert_eq!(partial_pairs, 0);
+    assert_eq!(partial_results, 0);
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "run_failed",
+            &synchronous.request_id.0,
+            Some("run-term-1"),
+            Some(pair_id.as_str()),
+            "core_output_invalid",
+            "core_output_validation",
+            "core_output_invariant_failed",
+            Some("pair_orientation"),
+        ),
+        1
+    );
+    drop(connection);
+
+    // The stored ErrorResponse round-trips unchanged on every read and the
+    // top-level success RunDetail omits diagnostic.
+    let first = runs::get_run(&mut store, &token, "run-term-1", "req-get-1", T0 + 400)
+        .expect("first read");
+    let second = runs::get_run(&mut store, &token, "run-term-1", "req-get-2", T0 + 500)
+        .expect("second read");
+    let first_failure = first.failure.as_ref().expect("persisted failure");
+    assert_eq!(first_failure.error.request_id, synchronous.request_id);
+    assert_eq!(first_failure.error.diagnostic, synchronous.diagnostic);
+    assert_eq!(
+        serde_json::to_value(first_failure).expect("failure json"),
+        serde_json::to_value(&second.failure.expect("second failure")).expect("failure json")
+    );
+    let detail_json = serde_json::to_value(&first).expect("run detail json");
+    assert!(detail_json.get("diagnostic").is_none());
+
+    assert_denied(
+        runs::get_run(
+            &mut store,
+            &observer_token,
+            "run-term-1",
+            "req-other",
+            T0 + 600,
+        ),
+        Rejection::NotFound,
+    );
+    assert_denied(
+        results::get_run_pair(
+            &mut store,
+            &token,
+            "run-term-1",
+            &pair_id,
+            "req-pair",
+            T0 + 600,
+        ),
+        Rejection::RunNotReady,
+    );
+}
+
+#[test]
+fn detection_success_responses_and_denials_omit_diagnostic() {
+    let mut store = Store::create(Path::new(":memory:")).expect("in-memory store");
+    let _owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+    let request = small_request_json("run-omit-1");
+    let fixture = complete_run(
+        &mut store,
+        &token,
+        &request,
+        "run-omit-1",
+        T0,
+        T0 + 100,
+        T0 + 200,
+    );
+    let pair_id = pair_id_for(&fixture.handoff, "a", "b");
+
+    for value in [
+        serde_json::to_value(
+            runs::get_run(&mut store, &token, "run-omit-1", "req-get", T0 + 300)
+                .expect("run detail"),
+        )
+        .expect("run detail json"),
+        serde_json::to_value(
+            results::get_run_coverage(&mut store, &token, "run-omit-1", "req-cov", T0 + 300)
+                .expect("coverage"),
+        )
+        .expect("coverage json"),
+        serde_json::to_value(
+            results::list_run_pairs(
+                &mut store,
+                &token,
+                "run-omit-1",
+                &results::ListPairsQuery::default(),
+                "req-list",
+                T0 + 300,
+            )
+            .expect("pair page"),
+        )
+        .expect("pair page json"),
+        serde_json::to_value(
+            results::get_run_pair(
+                &mut store,
+                &token,
+                "run-omit-1",
+                &pair_id,
+                "req-pair",
+                T0 + 300,
+            )
+            .expect("pair detail"),
+        )
+        .expect("pair detail json"),
+    ] {
+        assert_no_diagnostic_key(&value);
+    }
+
+    let invalid_request: dto::RunCreateRequest = parse_request(&json!({
+        "manifest": {
+            "run_id": "run-omit-invalid",
+            "mode": "exhaustive",
+            "candidate_policy": null,
+        },
+        "submissions": [],
+    }));
+    assert_denied(
+        runs::create_run(
+            &mut store,
+            &token,
+            invalid_request,
+            deployment(),
+            "req-invalid",
+            T0 + 400,
+        ),
+        Rejection::ValidationFailed,
+    );
+    assert_denied(
+        runs::get_run(&mut store, &token, "missing-run", "req-missing", T0 + 400),
+        Rejection::NotFound,
+    );
+    assert_denied(
+        results::list_run_pairs(
+            &mut store,
+            &token,
+            "run-omit-1",
+            &list_query(dto::View::All, None, None, 0, 50),
+            "req-bad-page",
+            T0 + 400,
+        ),
+        Rejection::MalformedRequest,
+    );
+    assert_denied(
+        reviews::create_pair_review(
+            &mut store,
+            &token,
+            "run-omit-1",
+            &pair_id,
+            review_request(
+                "uncertain",
+                "wrong definition version",
+                &[],
+                "homework-ontology/2",
+            ),
+            "req-bad-review",
+            T0 + 400,
+        ),
+        Rejection::DefinitionVersionMismatch,
+    );
+}
+
+#[test]
+fn duplicate_pair_handoffs_preserve_confirmed_pair_and_omit_unconfirmed_ids() {
+    let database = TempDatabase::new("diag-duplicate-handoff");
+    let mut store = Store::create(&database.path).expect("file-backed store");
+    let _owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+
+    let request = small_request_json("run-dup-confirmed");
+    let fixture = RunFixture::prepare(&request);
+    accept_run(&mut store, &token, &request, "run-dup-confirmed", T0);
+    claim_expected(&mut store, "run-dup-confirmed", T0 + 100);
+    let confirmed_pair_id = pair_id_for(&fixture.handoff, "a", "b");
+    let mut confirmed = fixture.handoff.clone();
+    let confirmed_entry = confirmed
+        .pair_handoffs
+        .iter()
+        .find(|entry| entry.pair_id.as_str() == confirmed_pair_id.as_str())
+        .expect("canonical pair handoff")
+        .clone();
+    assert!(confirmed
+        .pairs
+        .iter()
+        .any(|pair| pair.pair_id.as_str() == confirmed_pair_id.as_str()));
+    confirmed.pair_handoffs.push(confirmed_entry);
+    let synchronous = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-dup-confirmed",
+            &fixture.prepared,
+            &confirmed,
+            T0 + 200,
+        ),
+        "run-dup-confirmed",
+        dto::DiagnosticInvariant::PairIdentity,
+        Some(confirmed_pair_id.as_str()),
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-dup-confirmed",
+        dto::DiagnosticInvariant::PairIdentity,
+        Some(confirmed_pair_id.as_str()),
+        &synchronous,
+        T0 + 300,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "run_failed",
+            &synchronous.request_id.0,
+            Some("run-dup-confirmed"),
+            Some(confirmed_pair_id.as_str()),
+            "core_output_invalid",
+            "core_output_validation",
+            "core_output_invariant_failed",
+            Some(dto::DiagnosticInvariant::PairIdentity.as_str()),
+        ),
+        1
+    );
+
+    let forged_request = small_request_json("run-dup-forged");
+    let forged_fixture = RunFixture::prepare(&forged_request);
+    accept_run(&mut store, &token, &forged_request, "run-dup-forged", T0 + 1_000);
+    claim_expected(&mut store, "run-dup-forged", T0 + 1_100);
+    let forged_pair_id = "pair-unconfirmed-000000";
+    assert!(forged_fixture
+        .handoff
+        .pairs
+        .iter()
+        .all(|pair| pair.pair_id.as_str() != forged_pair_id));
+    let mut forged = forged_fixture.handoff.clone();
+    let mut forged_entry = forged.pair_handoffs[0].clone();
+    forged_entry.pair_id = forged_pair_id.to_owned();
+    forged.pair_handoffs.push(forged_entry.clone());
+    forged.pair_handoffs.push(forged_entry);
+    let forged_sync = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-dup-forged",
+            &forged_fixture.prepared,
+            &forged,
+            T0 + 1_200,
+        ),
+        "run-dup-forged",
+        dto::DiagnosticInvariant::PairIdentity,
+        None,
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-dup-forged",
+        dto::DiagnosticInvariant::PairIdentity,
+        None,
+        &forged_sync,
+        T0 + 1_300,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "run_failed",
+            &forged_sync.request_id.0,
+            Some("run-dup-forged"),
+            None,
+            "core_output_invalid",
+            "core_output_validation",
+            "core_output_invariant_failed",
+            Some(dto::DiagnosticInvariant::PairIdentity.as_str()),
+        ),
+        1
+    );
+    let connection = rusqlite::Connection::open(&database.path).expect("forged row connection");
+    let stored_pair: Option<String> = connection
+        .query_row(
+            "SELECT failure_pair_id FROM queue_runs WHERE run_id = 'run-dup-forged'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("forged failure pair");
+    assert_eq!(stored_pair, None);
+}
+
+#[test]
+fn terminal_commit_failure_preserves_confirmed_pair_correlation_and_rolls_back() {
+    let database = TempDatabase::new("diag-terminal-commit");
+    let mut store = Store::create(&database.path).expect("file-backed store");
+    let _owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+    let request = small_request_json("run-term-commit");
+    let fixture = RunFixture::prepare(&request);
+    accept_run(&mut store, &token, &request, "run-term-commit", T0);
+    claim_expected(&mut store, "run-term-commit", T0 + 100);
+    let pair_id = pair_id_for(&fixture.handoff, "a", "b");
+    let mut reversed = fixture.handoff.clone();
+    let left = reversed.pairs[0].left_submission_id.clone();
+    let right = reversed.pairs[0].right_submission_id.clone();
+    reversed.pairs[0].left_submission_id = right;
+    reversed.pairs[0].right_submission_id = left;
+
+    let reader = rusqlite::Connection::open(&database.path).expect("reader connection");
+    reader.execute_batch("BEGIN;").expect("begin reader snapshot");
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM queue_runs", [], |row| row.get(0))
+        .expect("hold read lock");
+    let synchronous = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-term-commit",
+            &fixture.prepared,
+            &reversed,
+            T0 + 200,
+        ),
+        "run-term-commit",
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(pair_id.as_str()),
+    );
+    assert_eq!(synchronous.message, "core output invalid");
+    reader.execute_batch("ROLLBACK;").expect("release reader");
+    drop(reader);
+
+    let connection = rusqlite::Connection::open(&database.path).expect("row connection");
+    let row: (String, Option<String>, Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT state, failure_code, failure_pair_id, failure_request_id \
+             FROM queue_runs WHERE run_id = 'run-term-commit'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("rolled back failure row");
+    assert_eq!(row.0, "running");
+    assert_eq!(row.1, None);
+    assert_eq!(row.2, None);
+    assert_eq!(row.3, None);
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "run_failed",
+            &synchronous.request_id.0,
+            Some("run-term-commit"),
+            Some(pair_id.as_str()),
+            "core_output_invalid",
+            "core_output_validation",
+            "core_output_invariant_failed",
+            Some(dto::DiagnosticInvariant::PairOrientation.as_str()),
+        ),
+        0
+    );
+    drop(connection);
+
+    let retried = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-term-commit",
+            &fixture.prepared,
+            &reversed,
+            T0 + 300,
+        ),
+        "run-term-commit",
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(pair_id.as_str()),
+    );
+    assert_failed_core_output_run(
+        &mut store,
+        &token,
+        "run-term-commit",
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(pair_id.as_str()),
+        &retried,
+        T0 + 400,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "run_failed",
+            &retried.request_id.0,
+            Some("run-term-commit"),
+            Some(pair_id.as_str()),
+            "core_output_invalid",
+            "core_output_validation",
+            "core_output_invariant_failed",
+            Some(dto::DiagnosticInvariant::PairOrientation.as_str()),
+        ),
+        1
+    );
+}
+
+#[test]
+fn get_run_corruption_keeps_failure_redacts_authorized_and_conceals_observer() {
+    let database = TempDatabase::new("diag-get-run-corrupt");
+    let mut store = Store::create(&database.path).expect("file-backed store");
+    let owner = create_user(&mut store, Actor::Local, "owner", "owner-pass-1", "member");
+    let _observer = create_user(&mut store, Actor::Local, "observer", "observer-pass-1", "member");
+    let token = login(&mut store, "owner", "owner-pass-1");
+    let observer_token = login(&mut store, "observer", "observer-pass-1");
+    let request = small_request_json("run-get-corrupt");
+    let fixture = RunFixture::prepare(&request);
+    accept_run(&mut store, &token, &request, "run-get-corrupt", T0);
+    claim_expected(&mut store, "run-get-corrupt", T0 + 100);
+    let pair_id = pair_id_for(&fixture.handoff, "a", "b");
+    let mut reversed = fixture.handoff.clone();
+    let left = reversed.pairs[0].left_submission_id.clone();
+    let right = reversed.pairs[0].right_submission_id.clone();
+    reversed.pairs[0].left_submission_id = right;
+    reversed.pairs[0].right_submission_id = left;
+    let synchronous = assert_core_output_detection(
+        results::commit_results(
+            &mut store,
+            "run-get-corrupt",
+            &fixture.prepared,
+            &reversed,
+            T0 + 200,
+        ),
+        "run-get-corrupt",
+        dto::DiagnosticInvariant::PairOrientation,
+        Some(pair_id.as_str()),
+    );
+    let before = failed_run_snapshot(&database.path, "run-get-corrupt");
+
+    let connection = rusqlite::Connection::open(&database.path).expect("corruption connection");
+    connection
+        .execute_batch("DROP TRIGGER IF EXISTS queue_runs_preserve_immutable")
+        .expect("drop immutable trigger");
+    connection
+        .execute(
+            "UPDATE queue_runs SET payload = ?1 WHERE run_id = 'run-get-corrupt'",
+            rusqlite::params![b"{bad payload".as_slice()],
+        )
+        .expect("corrupt payload only");
+    drop(connection);
+
+    let payload_detail = runs::get_run(
+        &mut store,
+        &token,
+        "run-get-corrupt",
+        "req-get-payload",
+        T0 + 300,
+    )
+    .expect("payload-only corruption keeps RunDetail readable");
+    assert_eq!(payload_detail.state, dto::RunState::Failed);
+    let payload_failure = payload_detail.failure.as_ref().expect("stored failure");
+    assert_eq!(payload_failure.error.request_id, synchronous.request_id);
+    assert_eq!(payload_failure.error.diagnostic, synchronous.diagnostic);
+    assert_eq!(
+        failed_run_snapshot(&database.path, "run-get-corrupt"),
+        before
+    );
+
+    let connection = rusqlite::Connection::open(&database.path).expect("metadata connection");
+    connection
+        .execute(
+            "UPDATE queue_runs SET manifest = ?1 WHERE run_id = 'run-get-corrupt'",
+            rusqlite::params![b"{bad manifest".as_slice()],
+        )
+        .expect("corrupt required manifest metadata");
+    drop(connection);
+
+    let metadata_detail = expect_detection(runs::get_run(
+        &mut store,
+        &token,
+        "run-get-corrupt",
+        "req-get-meta",
+        T0 + 400,
+    ));
+    assert_detection_fields(
+        &metadata_detail,
+        "internal_error",
+        dto::DiagnosticStage::Persistence,
+        dto::DiagnosticCause::StorageCorrupt,
+        None,
+        false,
+        Some("run-get-corrupt"),
+        None,
+    );
+    assert_eq!(metadata_detail.message, "internal error");
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            "req-get-meta",
+            Some("run-get-corrupt"),
+            None,
+            "internal_error",
+            "persistence",
+            "storage_corrupt",
+            None,
+        ),
+        1
+    );
+    assert_eq!(
+        audit_principal_count(
+            &database.path,
+            "detection_failed",
+            "req-get-meta",
+            Some(owner.user_id.as_str()),
+        ),
+        1
+    );
+    assert_eq!(
+        failed_run_snapshot(&database.path, "run-get-corrupt"),
+        before
+    );
+
+    assert_denied(
+        runs::get_run(
+            &mut store,
+            &observer_token,
+            "run-get-corrupt",
+            "req-get-observer",
+            T0 + 500,
+        ),
+        Rejection::NotFound,
+    );
+    assert_eq!(
+        audit_row_count(
+            &database.path,
+            "detection_failed",
+            "req-get-observer",
+            Some("run-get-corrupt"),
+            None,
+            "internal_error",
+            "persistence",
+            "storage_corrupt",
+            None,
+        ),
+        0
+    );
+    assert_eq!(
+        audit_principal_count(
+            &database.path,
+            "detection_failed",
+            "req-get-observer",
+            Some(owner.user_id.as_str()),
+        ),
+        0
+    );
+    assert_eq!(
+        failed_run_snapshot(&database.path, "run-get-corrupt"),
+        before
     );
 }

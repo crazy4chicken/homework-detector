@@ -81,6 +81,7 @@ impl Failure {
             Error::CoreOutputInvalid => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "core_output_invalid")
             }
+            Error::Detection(_) => Self::internal(),
             Error::Denied(rejection) => {
                 let status = StatusCode::from_u16(rejection.status())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -138,6 +139,7 @@ fn error_response(failure: Failure, request_id: &str) -> Response {
             message: message_for(failure.code).to_owned(),
             request_id: Id(request_id.to_owned()),
             field_errors: None,
+            diagnostic: None,
         },
     };
     let mut response = (failure.status, Json(body)).into_response();
@@ -981,5 +983,75 @@ pub(crate) async fn route_reset_password(
     }
     let (path_user_id, request) = split_user_path(&state, request).await;
     reset_password(state, path_user_id, request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::dto::{DiagnosticCause, ErrorDiagnostic};
+
+    async fn body_json(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error response body");
+        serde_json::from_slice(&bytes).expect("error response JSON")
+    }
+
+    #[tokio::test]
+    async fn account_errors_never_emit_diagnostic() {
+        let response = error_response(Failure::internal(), "req-1");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(response).await;
+        let error = body
+            .get("error")
+            .and_then(Value::as_object)
+            .expect("error object");
+        assert_eq!(
+            error.get("code").and_then(Value::as_str),
+            Some("internal_error")
+        );
+        assert_eq!(
+            error.get("request_id").and_then(Value::as_str),
+            Some("req-1")
+        );
+        assert!(error.get("diagnostic").is_none());
+        assert!(error.get("field_errors").is_none());
+    }
+
+    #[tokio::test]
+    async fn detection_errors_project_to_account_internal_error_without_diagnostic() {
+        let diagnostic = ErrorDiagnostic::new(
+            DiagnosticCause::StorageUnavailable,
+            None,
+            Some("run-1".to_owned()),
+            None,
+        );
+        let failure = Failure::from(Error::Detection(ErrorDetail {
+            code: Code("internal_error".to_owned()),
+            message: "脱敏错误。".to_owned(),
+            request_id: Id("req-2".to_owned()),
+            field_errors: None,
+            diagnostic: Some(diagnostic),
+        }));
+        let response = error_response(failure, "req-2");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(response).await;
+        let error = body
+            .get("error")
+            .and_then(Value::as_object)
+            .expect("error object");
+        assert_eq!(
+            error.get("code").and_then(Value::as_str),
+            Some("internal_error")
+        );
+        assert_eq!(
+            error.get("request_id").and_then(Value::as_str),
+            Some("req-2")
+        );
+        assert!(error.get("diagnostic").is_none());
+    }
 }
 

@@ -15,9 +15,9 @@ use axum::{
 use utoipa::OpenApi;
 
 use crate::dto::{
-    ChangePasswordRequest, ErrorResponse, HealthResponse, LoginRequest, LoginResponse,
-    OpenApiDocument, ResetPasswordRequest, Role, User, UserCreateRequest, UserListResponse,
-    UserUpdateRequest,
+    ChangePasswordRequest, DiagnosticCause, DiagnosticInvariant, DiagnosticStage, ErrorDiagnostic,
+    ErrorResponse, HealthResponse, LoginRequest, LoginResponse, OpenApiDocument,
+    ResetPasswordRequest, Role, User, UserCreateRequest, UserListResponse, UserUpdateRequest,
 };
 
 pub mod accounts_api;
@@ -51,7 +51,7 @@ pub fn openapi_json() -> String {
 #[openapi(
     info(
         title = "作业相似性检测服务",
-        version = "0.2.0",
+        version = "0.3.0",
         description = "文本与代码作业相似性检测系统的后端 HTTP 服务接口，定义健康检查、接口契约、账号管理与检测工作流接口。"
     ),
     paths(
@@ -80,7 +80,11 @@ pub fn openapi_json() -> String {
         UserUpdateRequest,
         UserListResponse,
         ResetPasswordRequest,
-        ErrorResponse
+        ErrorResponse,
+        ErrorDiagnostic,
+        DiagnosticStage,
+        DiagnosticCause,
+        DiagnosticInvariant
     ))
 )]
 struct LiveApi;

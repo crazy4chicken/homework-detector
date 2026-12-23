@@ -384,6 +384,14 @@ async fn openapi_route_matches_generator_and_export_stdout() {
     let export_json: Value =
         serde_json::from_str(&export_stdout).expect("export stdout must contain only JSON");
     assert_eq!(
+        export_json
+            .get("info")
+            .and_then(|info| info.get("version"))
+            .and_then(Value::as_str),
+        Some("0.3.0"),
+        "export and HTTP contract version must be 0.3.0"
+    );
+    assert_eq!(
         serde_json::from_str::<Value>(&generated).expect("generator JSON"),
         export_json
     );
@@ -716,6 +724,14 @@ fn export_cli_writes_only_generated_openapi_json_to_stdout() {
     assert!(
         parsed.get("openapi").and_then(Value::as_str).is_some(),
         "OpenAPI document must declare its version"
+    );
+    assert_eq!(
+        parsed
+            .get("info")
+            .and_then(|info| info.get("version"))
+            .and_then(Value::as_str),
+        Some("0.3.0"),
+        "exported contract version must be 0.3.0"
     );
 }
 

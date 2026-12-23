@@ -130,7 +130,10 @@ fn create_run() -> Operation {
                     error("请求级校验失败、标识符超过 128 UTF-8 字节或超出运行上限，已在评分前拒绝"),
                 )
                 .response("429", error("运行队列已满，请求被拒绝且未创建运行"))
-                .response("500", error("服务器发生意外故障；错误消息已脱敏"))
+                .response(
+                    "500",
+                    error("服务器发生意外故障；错误消息已脱敏，`internal_error` 与 `core_output_invalid` 携带允许列表诊断信息"),
+                )
                 .build(),
         )
         .extensions(Some(contract_only()))
@@ -142,7 +145,7 @@ fn get_run() -> Operation {
         .operation_id(Some("getRun"))
         .summary(Some("获取异步运行详情"))
         .description(Some(
-            "返回运行生命周期状态、清单摘要、覆盖情况、排除清单与版本清单。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。",
+            "返回运行生命周期状态、清单摘要、覆盖情况、排除清单与版本清单。请求中由客户端提供的标识符值在展开前按 UTF-8 字节测量，最多 128 字节，超出时返回 `422` `validation_failed`；响应标识符值保留完整输出，不截断或改写。必需的存储运行详情元数据损坏且无法从已校验的存储状态重建时，向已授权调用方返回脱敏的 `500` `internal_error`，携带 `persistence`/`storage_corrupt`、`retryable` 为 false 的诊断信息，并保留既有终态失败与运行状态不变；仅作业负载损坏而运行详情字段可重建时仍返回 `200` `RunDetail` 与存储的失败信息及嵌套诊断。",
         ))
         .security(bearer_requirement())
         .parameters(Some([run_id_path_param()]))
@@ -155,7 +158,10 @@ fn get_run() -> Operation {
                     "422",
                     error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
                 )
-                .response("500", error("服务器发生意外故障；错误消息已脱敏"))
+                .response(
+                    "500",
+                    error("服务器发生意外故障；错误消息已脱敏，`internal_error` 与 `core_output_invalid` 携带允许列表诊断信息"),
+                )
                 .build(),
         )
         .extensions(Some(contract_only()))
@@ -181,7 +187,10 @@ fn get_run_coverage() -> Operation {
                     "422",
                     error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
                 )
-                .response("500", error("服务器发生意外故障；错误消息已脱敏"))
+                .response(
+                    "500",
+                    error("服务器发生意外故障；错误消息已脱敏，`internal_error` 与 `core_output_invalid` 携带允许列表诊断信息"),
+                )
                 .build(),
         )
         .extensions(Some(contract_only()))
@@ -227,7 +236,10 @@ fn list_run_pairs() -> Operation {
                     "422",
                     error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
                 )
-                .response("500", error("服务器发生意外故障；错误消息已脱敏"))
+                .response(
+                    "500",
+                    error("服务器发生意外故障；错误消息已脱敏，`internal_error` 与 `core_output_invalid` 携带允许列表诊断信息"),
+                )
                 .build(),
         )
         .extensions(Some(contract_only()))
@@ -253,7 +265,10 @@ fn get_run_pair() -> Operation {
                     "422",
                     error("请求标识符超过 128 UTF-8 字节上限，或请求校验失败"),
                 )
-                .response("500", error("服务器发生意外故障；错误消息已脱敏"))
+                .response(
+                    "500",
+                    error("服务器发生意外故障；错误消息已脱敏，`internal_error` 与 `core_output_invalid` 携带允许列表诊断信息"),
+                )
                 .build(),
         )
         .extensions(Some(contract_only()))
@@ -291,7 +306,10 @@ fn create_pair_review() -> Operation {
                     "422",
                     error("处置、理由、证据引用、标识符长度或标签定义版本无效，已在评分前拒绝"),
                 )
-                .response("500", error("服务器发生意外故障；错误消息已脱敏"))
+                .response(
+                    "500",
+                    error("服务器发生意外故障；错误消息已脱敏，`internal_error` 与 `core_output_invalid` 携带允许列表诊断信息"),
+                )
                 .build(),
         )
         .extensions(Some(contract_only()))
