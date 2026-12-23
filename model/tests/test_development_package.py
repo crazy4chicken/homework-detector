@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from _markdown_free import run_markdown_free
 from homework_model import (
     CALIBRATION_REPORT_SCHEMA,
     ArtifactError,
@@ -962,6 +963,77 @@ class DevelopmentPackageTests(unittest.TestCase):
                     with self.assertRaises(ArtifactError) as context:
                         verify_frozen_package(out)
                     self.assertEqual(context.exception.code, code)
+
+    def test_development_export_does_not_read_markdown(self) -> None:
+        result = run_markdown_free(
+            """
+import io
+import tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from homework_model.debug import main as debug_main
+from homework_model.handoff import verify_frozen_package
+
+with tempfile.TemporaryDirectory() as directory:
+    out = Path(directory) / "artifacts"
+    output = io.StringIO()
+    with redirect_stdout(output):
+        code = debug_main(
+            [
+                "train-development-package",
+                "--package",
+                sys.argv[1],
+                "--artifacts",
+                str(out),
+            ]
+        )
+    if code != 0:
+        raise AssertionError("development export failed: " + output.getvalue())
+    cli_result = json.loads(output.getvalue())
+    if not cli_result.get("ok"):
+        raise AssertionError("development export was not ok: " + output.getvalue())
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    expected_files = {
+        "encoder.json",
+        "scorer.json",
+        "calibrator.json",
+        "calibration_report.json",
+        "manifest.json",
+    }
+    actual_files = {path.name for path in out.iterdir()}
+    if actual_files != expected_files:
+        raise AssertionError("unexpected exported files: " + str(sorted(actual_files)))
+    if "protocol_sha256" in manifest:
+        raise AssertionError("obsolete protocol_sha256 field was emitted")
+    verification = verify_frozen_package(out)
+    if not verification["ok"] or not all(
+        check["passed"] for check in verification["checks"]
+    ):
+        raise AssertionError("handoff verification failed")
+    if "protocol_sha256" in verification["manifest"]:
+        raise AssertionError("obsolete protocol_sha256 field remains in manifest")
+    print(json.dumps({"cli": cli_result, "manifest": manifest, "verification": verification}))
+""",
+            self.root,
+        )
+        self.assertTrue(result["cli"]["ok"])
+        self.assertNotIn("protocol_sha256", result["manifest"])
+        self.assertTrue(result["verification"]["ok"])
+        self.assertNotIn("protocol_sha256", result["verification"]["manifest"])
+
+    def test_development_handoff_rejects_obsolete_protocol_sha256_field(self) -> None:
+        built = build_development_artifacts(self.root)
+        with tempfile.TemporaryDirectory() as directory:
+            out = write_artifacts(built, Path(directory))
+            result = verify_frozen_package(out)
+            self.assertTrue(result["ok"])
+            path = out / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["protocol_sha256"] = "unavailable"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(ArtifactError) as context:
+                verify_frozen_package(out)
+            self.assertEqual(context.exception.code, "obsolete_manifest_field")
 
     def test_development_scorer_contract_rejects_mismatched_explicit_config(self) -> None:
         with self.assertRaises(TrainingError) as context:

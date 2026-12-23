@@ -52,6 +52,11 @@ def _load_manifest(directory: Path) -> Mapping[str, Any]:
         raise ArtifactError("frozen manifest must be a JSON object", code="invalid_manifest")
     if manifest.get("schema") != MANIFEST_SCHEMA:
         raise ArtifactError("unsupported frozen manifest schema", code="invalid_manifest_schema")
+    if "protocol_sha256" in manifest:
+        raise ArtifactError(
+            "manifest contains obsolete protocol_sha256 field",
+            code="obsolete_manifest_field",
+        )
     return manifest
 
 
@@ -120,13 +125,6 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
         lock_path = _package_root() / "uv.lock"
         if not lock_path.is_file() or normalized_text_sha256(lock_path.read_bytes()) != lock_hash:
             raise ArtifactError("uv.lock hash does not match frozen manifest", code="lockfile_hash_mismatch")
-    protocol_hash = manifest.get("protocol_sha256")
-    if not isinstance(protocol_hash, str) or not protocol_hash:
-        raise ArtifactError("manifest is missing protocol_sha256", code="missing_protocol_hash")
-    if protocol_hash != "unavailable":
-        protocol_path = _package_root() / "evaluation-protocol.md"
-        if not protocol_path.is_file() or normalized_text_sha256(protocol_path.read_bytes()) != protocol_hash:
-            raise ArtifactError("evaluation protocol hash does not match manifest", code="protocol_hash_mismatch")
     ablation_families = manifest.get("ablation_families")
     if (
         not isinstance(ablation_families, list)
@@ -171,7 +169,6 @@ def verify_frozen_package(artifact_dir: str | Path | None = None) -> dict[str, A
             "name": "uv_lock.hash_matches" if lock_hash != "unavailable" else "uv_lock.unavailable",
             "passed": True,
         },
-        {"name": "protocol.hash_matches", "passed": True},
         {"name": "ablation_registry.matches", "passed": True},
         {"name": "seeds.recorded", "passed": True},
         {"name": "evaluation_config.matches_defaults", "passed": True},

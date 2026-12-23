@@ -1100,7 +1100,6 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         not_evaluated_reasons=not_evaluated_reasons,
     )
     lock_hash = _debug.normalized_text_sha256((_debug._package_root() / "uv.lock").read_bytes())
-    protocol_hash = _debug.normalized_text_sha256((_debug._package_root() / "evaluation-protocol.md").read_bytes())
     default_config = _debug.EvaluationConfig()
     manifest = {
         "schema": "homework-model.artifact-manifest/1",
@@ -1127,7 +1126,6 @@ def build_development_artifacts(package_dir: str | Path, *, training_config: Any
         "runtime": "python-stdlib-only",
         "uv_lock_sha256": lock_hash,
         "protocol_version": "1.1.0",
-        "protocol_sha256": protocol_hash,
         "ablation_families": list(_debug.REQUIRED_ABLATION_FAMILIES),
         "evaluation_config": {
             "bootstrap_resamples": default_config.bootstrap_resamples,

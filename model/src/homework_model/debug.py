@@ -229,8 +229,6 @@ def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
 
     lock_path = _package_root() / "uv.lock"
     lock_hash = normalized_text_sha256(lock_path.read_bytes()) if lock_path.is_file() else "unavailable"
-    protocol_path = _package_root() / "evaluation-protocol.md"
-    protocol_hash = normalized_text_sha256(protocol_path.read_bytes()) if protocol_path.is_file() else "unavailable"
     default_config = EvaluationConfig()
     manifest = {
         "schema": "homework-model.artifact-manifest/1",
@@ -262,7 +260,6 @@ def build_artifacts_from_fixture(fixture: Mapping[str, Any]) -> _Built:
         "runtime": "python-stdlib-only",
         "uv_lock_sha256": lock_hash,
         "protocol_version": "1.1.0",
-        "protocol_sha256": protocol_hash,
         "ablation_families": list(REQUIRED_ABLATION_FAMILIES),
         "evaluation_config": {
             "bootstrap_resamples": default_config.bootstrap_resamples,

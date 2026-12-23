@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _markdown_free import run_markdown_free
 from homework_model import ArtifactError, Calibrator, LinearScorer
 from homework_model.debug import default_artifact_dir, load_frozen_bundle
 from homework_model.handoff import verify_frozen_package
@@ -23,11 +24,12 @@ class HandoffVerificationTests(unittest.TestCase):
         self.assertIn("evaluator.version_matches", names)
         self.assertIn("tolerance.recorded", names)
         self.assertIn("uv_lock.hash_matches", names)
-        self.assertIn("protocol.hash_matches", names)
+        self.assertNotIn("protocol.hash_matches", names)
         self.assertIn("ablation_registry.matches", names)
         self.assertIn("seeds.recorded", names)
         self.assertIn("evaluation_config.matches_defaults", names)
         self.assertEqual(result["manifest"]["schema"], "homework-model.artifact-manifest/1")
+        self.assertNotIn("protocol_sha256", result["manifest"])
 
     def _copy_and_mutate(self, mutate) -> dict:
         with tempfile.TemporaryDirectory() as directory:
@@ -169,7 +171,10 @@ class HandoffVerificationTests(unittest.TestCase):
             (mutate_manifest(lambda data: data.update(uv_lock_sha256="0" * 64)), "lockfile_hash_mismatch"),
             (mutate_manifest(lambda data: data.update(evaluator_version="0.0.0")), "evaluator_version_mismatch"),
             (mutate_manifest(lambda data: data.pop("tolerance")), "missing_tolerance"),
-            (mutate_manifest(lambda data: data.update(protocol_sha256="0" * 64)), "protocol_hash_mismatch"),
+            (
+                mutate_manifest(lambda data: data["artifacts"]["scorer"].update(sha256="0" * 64)),
+                "artifact_hash_mismatch",
+            ),
             (mutate_manifest(lambda data: data.update(ablation_families=[])), "ablation_registry_mismatch"),
             (
                 mutate_manifest(lambda data: data.update(ablation_families=[[]])),
@@ -192,6 +197,50 @@ class HandoffVerificationTests(unittest.TestCase):
                 with self.assertRaises(ArtifactError) as context:
                     self._copy_and_mutate(mutate)
                 self.assertEqual(context.exception.code, code)
+
+    def test_obsolete_protocol_sha256_field_is_rejected_without_compatibility(self) -> None:
+        def add_field(directory: Path, value: str) -> None:
+            path = directory / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["protocol_sha256"] = value
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+        for value in ("unavailable", "0" * 64):
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as directory:
+                    target = Path(directory) / "artifacts"
+                    shutil.copytree(default_artifact_dir(), target)
+                    add_field(target, value)
+                    for call in (
+                        lambda: verify_frozen_package(target),
+                        lambda: load_frozen_bundle(target),
+                    ):
+                        with self.assertRaises(ArtifactError) as context:
+                            call()
+                        self.assertEqual(context.exception.code, "obsolete_manifest_field")
+                        self.assertEqual(context.exception.category, "artifact")
+
+    def test_handoff_does_not_read_markdown(self) -> None:
+        result = run_markdown_free(
+            """
+from homework_model.handoff import verify_frozen_package
+
+result = verify_frozen_package()
+if not result["ok"] or not all(check["passed"] for check in result["checks"]):
+    raise AssertionError("handoff verification failed")
+names = {check["name"] for check in result["checks"]}
+if "protocol.hash_matches" in names:
+    raise AssertionError("obsolete protocol check remains")
+if "protocol_sha256" in result["manifest"]:
+    raise AssertionError("obsolete protocol_sha256 field remains in manifest")
+print(json.dumps(result, sort_keys=True))
+"""
+        )
+        self.assertTrue(result["ok"])
+        self.assertTrue(all(check["passed"] for check in result["checks"]))
+        names = {check["name"] for check in result["checks"]}
+        self.assertNotIn("protocol.hash_matches", names)
+        self.assertNotIn("protocol_sha256", result["manifest"])
 
 
 if __name__ == "__main__":

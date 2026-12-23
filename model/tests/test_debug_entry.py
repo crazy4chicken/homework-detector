@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from _markdown_free import run_markdown_free
 from homework_model import (
     ArtifactError,
     Encoder,
@@ -290,6 +291,50 @@ class DebugEntryTests(unittest.TestCase):
         self.assertEqual(calibrator.artifact_id, manifest["artifacts"]["calibrator"]["artifact_id"])
         self.assertEqual(manifest["scope"], "synthetic development fixture only; not a locked-test evaluation")
         self.assertEqual(manifest["runtime"], "python-stdlib-only")
+
+    def test_debug_and_freeze_do_not_read_markdown(self) -> None:
+        result = run_markdown_free(
+            """
+import shutil
+import tempfile
+from pathlib import Path
+from homework_model.debug import default_fixture_path, freeze_and_record, run_debug
+
+debug_result = run_debug()
+if not debug_result["ok"]:
+    raise AssertionError(
+        "debug checks failed: "
+        + str([check for check in debug_result["checks"] if not check["passed"]])
+    )
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    fixture_copy = root / "development.json"
+    shutil.copyfile(default_fixture_path(), fixture_copy)
+    manifest = freeze_and_record(fixture_copy, root / "artifacts")
+    written = json.loads(
+        (root / "artifacts" / "manifest.json").read_text(encoding="utf-8")
+    )
+    if written != manifest:
+        raise AssertionError("written manifest does not match returned manifest")
+    if "protocol_sha256" in manifest:
+        raise AssertionError("obsolete protocol_sha256 field was emitted")
+    print(json.dumps({"ok": debug_result["ok"], "manifest": manifest}))
+"""
+        )
+        self.assertTrue(result["ok"])
+        self.assertNotIn("protocol_sha256", result["manifest"])
+
+    def test_debug_rejects_obsolete_protocol_sha256_manifest_field(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "artifacts"
+            shutil.copytree(default_artifact_dir(), target)
+            path = target / "manifest.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["protocol_sha256"] = "unavailable"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ArtifactError) as context:
+                run_debug(artifact_dir=target)
+            self.assertEqual(context.exception.code, "obsolete_manifest_field")
 
     def test_public_boundary_types_conform_to_protocols(self) -> None:
         self.assertIsInstance(simple_encoder(), Encoder)

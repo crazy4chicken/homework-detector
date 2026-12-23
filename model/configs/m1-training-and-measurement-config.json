@@ -1,10 +1,6 @@
 {
   "schema": "homework-model.m1-training-config/1",
   "status": "prepared; M1 inference-only smoke; protocol constants preregistered; no fitting, measurement, selection, or threshold selection before M2 grouped split lock",
-  "protocol_documents": [
-    "evaluation-protocol.md",
-    "decisions/m0-model-decisions.md"
-  ],
   "formal_deployment_requirement": {
     "encoder": "offline shared pretrained neural encoder for text and code",
     "preferred_first_baseline": "Qwen3-Embedding-0.6B; replaceable only through REQ-044 controlled comparison under the same locked split, manifest, label rules, data, evaluation protocol, and scorer recipe",

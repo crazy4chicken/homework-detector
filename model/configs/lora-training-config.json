@@ -65,7 +65,7 @@
   },
   "comparison_control": {
     "matched_frozen_base": "same pinned base model/tokenizer/preprocessing/pooling, same inner-train rows/labels/exclusions, same evaluation protocol, and same fixed symmetric scorer recipe; no adapter",
-    "selection": "validation AP then matched frozen inference cost then stable candidate ID per model/evaluation-protocol.md; calibration and test never used",
+    "selection": "validation AP then matched frozen inference cost then stable candidate ID per the machine selection protocol; calibration and test never used",
     "deployment": "optional; not decided by this file"
   },
   "structural_evidence_only": {

@@ -210,7 +210,11 @@ class SelectionProtocolTests(unittest.TestCase):
                 self.assertEqual(context.exception.code, "invalid_selection_protocol")
 
     def test_prepared_config_records_the_matching_preregistered_protocol_digest(self) -> None:
-        config = json.loads(Path("model/configs/m1-training-and-measurement-config.json").read_text(encoding="utf-8"))
+        config = json.loads(
+            (Path(__file__).resolve().parents[1] / "configs" / "m1-training-and-measurement-config.json").read_text(
+                encoding="utf-8"
+            )
+        )
         protocol = SelectionProtocol()
         body = protocol.to_dict()
         self.assertTrue(config["status"].startswith("prepared;"))
