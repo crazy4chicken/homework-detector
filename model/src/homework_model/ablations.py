@@ -14,9 +14,9 @@ import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 
 from ._canonical import sha256_hex
-from .boundary import Chunk, MediaType
+from .boundary import Chunk, Encoder, MediaType
 from .dataset import DatasetExample
-from .encoders import HashingEncoder, cosine_similarity
+from .encoders import cosine_similarity
 from .features import (
     extract_pair_features,
     extract_pair_features_for_submissions,
@@ -55,7 +55,7 @@ def _chunks(text: str, size: int, overlap: int, *, side: str, casefold: bool = T
 
 
 def _chunk_similarity(
-    encoder: HashingEncoder,
+    encoder: Encoder,
     left: str,
     right: str,
     *,
@@ -76,7 +76,7 @@ def _chunk_similarity(
     )
 
 
-def _whole_document_cosine(encoder: HashingEncoder, left: str, right: str) -> float:
+def _whole_document_cosine(encoder: Encoder, left: str, right: str) -> float:
     normalized_left = normalize_for_features(left)
     normalized_right = normalize_for_features(right)
     if not normalized_left or not normalized_right:
@@ -113,7 +113,7 @@ def _bilateral_coverage(left: str, right: str) -> float:
 def content_only_ablation_scores(
     examples: Sequence[DatasetExample],
     resolver: Resolver,
-    encoder: HashingEncoder,
+    encoder: Encoder,
     *,
     scorer: LinearScorer | None = None,
     cohort_references: Mapping[str, Sequence[float]] | None = None,

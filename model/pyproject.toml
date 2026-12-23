@@ -6,6 +6,14 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+# Optional offline neural encoder runtime; the default dependency-free
+# synthetic debug/test workflow does not install these packages.
+pretrained = [
+    "torch==2.16.0",
+    "transformers==5.27.1",
+]
+
 [project.scripts]
 homework-model = "homework_model.debug:main"
 

@@ -16,8 +16,9 @@ import tracemalloc
 from pathlib import Path
 from typing import Any
 
-from .boundary import Chunk, MediaType
-from .encoders import HashingEncoder, load_encoder
+from .boundary import Chunk, Encoder, MediaType
+from .encoders import load_encoder
+from .errors import ArtifactError, ValidationError
 from .pilot_package import PilotPackageResolver
 
 __all__ = ["chunk_scalars", "run_encoder_smoke"]
@@ -58,19 +59,33 @@ def run_encoder_smoke(
     resolver: PilotPackageResolver,
     *,
     artifact_dir: str | Path | None = None,
-    encoder: HashingEncoder | None = None,
+    encoder: Encoder | None = None,
+    pretrained_encoder: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run structural encoder smoke on pilot files; return structural summary."""
     from .development_package import preflight_development_subset
 
     preflight = preflight_development_subset(resolver)
+    if pretrained_encoder is not None and (artifact_dir is not None or encoder is not None):
+        raise ValidationError(
+            "select at most one encoder source for smoke", code="conflicting_encoder_selection"
+        )
     if encoder is None:
-        directory = Path(artifact_dir) if artifact_dir is not None else None
-        if directory is None:
+        if pretrained_encoder is not None:
+            from .pretrained import load_pretrained_encoder
+
+            encoder = load_pretrained_encoder(pretrained_encoder)
+        elif artifact_dir is not None:
+            directory = Path(artifact_dir)
+            if not directory.is_dir():
+                raise ArtifactError(
+                    "synthetic encoder artifact directory does not exist", code="missing_artifact"
+                )
+            encoder = load_encoder(directory / "encoder.json")
+        else:
             from .debug import default_artifact_dir
 
-            directory = default_artifact_dir()
-        encoder = load_encoder(directory / "encoder.json")
+            encoder = load_encoder(default_artifact_dir() / "encoder.json")
     file_ids = preflight.visible_file_ids
     chunks: list[Chunk] = []
     files_read = 0
