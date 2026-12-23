@@ -65,7 +65,7 @@ from homework_model.formal_selection import (
     InferenceCostMeasurement,
     measure_inference_cost,
 )
-from homework_model.lora import LoraEncoder, LoraTrainingConfig
+from homework_model.lora import LoraEncoder, LoraTrainingConfig, LoraTrainingResult
 from homework_model.scoring import V1_FEATURE_SCHEMA_VERSION, V1_MISSINGNESS_RULE
 from homework_model.training import TrainingConfig
 
@@ -190,10 +190,12 @@ class _ToyEncoder:
         *,
         adapted: bool = False,
         fail_texts: tuple[str, ...] = (),
+        device: str | None = None,
     ) -> None:
         self.mapping = mapping
         self.fail_texts = set(fail_texts)
         self.batch_sizes: list[int] = []
+        self.device = device
         self.base_artifact_id = _BASE_ID
         self.base_artifact_sha256 = _BASE_SHA
         if adapted:
@@ -992,6 +994,226 @@ class CandidateOrchestrationCostAndSelectionTests(unittest.TestCase):
         for value in features.values():
             self.assertTrue(math.isfinite(value))
 
+    def test_resolved_runtime_device_is_evidence_not_an_artifact_identity(self) -> None:
+        mapping = _vector_map()
+        base = _ToyEncoder(mapping, device="cpu")
+        same_device = _ToyEncoder(_inverted_validation_map(), adapted=True, device="cpu")
+        base_on_mps = _ToyEncoder(mapping, device="mps")
+        other_device = _ToyEncoder(_inverted_validation_map(), adapted=True, device="mps")
+
+        def adapted_identity(encoder: _ToyEncoder) -> tuple[object, ...]:
+            return (
+                encoder.artifact_id,
+                encoder.artifact_sha256,
+                encoder.base_artifact_id,
+                encoder.base_artifact_sha256,
+                encoder.adapter_artifact_id,
+                encoder.adapter_sha256,
+            )
+
+        self.assertEqual(adapted_identity(same_device), adapted_identity(other_device))
+        plan = plan_candidate_experiment(_toy_data())
+        on_cpu = run_candidate_experiment(
+            plan,
+            trained_encoders=orchestrator.TrainedCandidateEncoders(base_encoder=base, lora_encoder=same_device),
+        ).to_dict()
+        mps_run = run_candidate_experiment(
+            plan,
+            trained_encoders=orchestrator.TrainedCandidateEncoders(
+                base_encoder=base_on_mps,
+                lora_encoder=other_device,
+            ),
+        ).to_dict()
+        # Runtime device is separate evidence: all artifact, metric and
+        # selection identities stay identical on CPU and MPS synthetic runs.
+        comparable_on_cpu = copy.deepcopy(on_cpu)
+        comparable_on_mps = copy.deepcopy(mps_run)
+        self.assertNotEqual(
+            comparable_on_cpu["matched_comparison"]["runtime_device_evidence"],
+            comparable_on_mps["matched_comparison"]["runtime_device_evidence"],
+        )
+        del comparable_on_cpu["matched_comparison"]["runtime_device_evidence"]
+        del comparable_on_mps["matched_comparison"]["runtime_device_evidence"]
+        self.assertEqual(canonical_json(comparable_on_cpu), canonical_json(comparable_on_mps))
+        mps_evidence = mps_run["matched_comparison"]["runtime_device_evidence"]
+        self.assertEqual((mps_evidence["base_encoder_device"], mps_evidence["lora_encoder_device"]), ("mps", "mps"))
+        evidence = on_cpu["matched_comparison"]["runtime_device_evidence"]
+        self.assertEqual(evidence["base_encoder_device"], "cpu")
+        self.assertEqual(evidence["lora_encoder_device"], "cpu")
+        self.assertFalse(evidence["included_in_artifact_identities_or_content_hashes"])
+        with self.assertRaises(ValidationError) as context:
+            run_candidate_experiment(
+                plan,
+                trained_encoders=orchestrator.TrainedCandidateEncoders(base_encoder=base, lora_encoder=other_device),
+            )
+        self.assertEqual(context.exception.code, "experiment_device_mismatch")
+        without_device = _ToyEncoder(mapping, adapted=True)
+        with self.assertRaises(ValidationError) as context:
+            run_candidate_experiment(
+                plan,
+                trained_encoders=orchestrator.TrainedCandidateEncoders(base_encoder=base, lora_encoder=without_device),
+            )
+        self.assertEqual(context.exception.code, "experiment_device_mismatch")
+
+    def test_encoder_loader_device_failure_is_not_retried_on_another_device(self) -> None:
+        plan = plan_candidate_experiment(_toy_data())
+        unavailable = ArtifactError("unavailable synthetic device", code="pretrained_device_unavailable")
+        with (
+            mock.patch.object(orchestrator, "load_pretrained_encoder", side_effect=unavailable) as loader,
+            mock.patch.object(
+                orchestrator, "train_lora_adapter", side_effect=AssertionError("must not train after unavailable device")
+            ),
+        ):
+            with self.assertRaises(ArtifactError) as context:
+                train_candidate_encoders(plan, "unused-synthetic-snapshot", device="cuda")
+        self.assertEqual(context.exception.code, "pretrained_device_unavailable")
+        self.assertEqual(loader.call_count, 1)
+        self.assertEqual(loader.call_args.kwargs["device"], "cuda")
+        with self.assertRaises(ValidationError) as invalid:
+            train_candidate_encoders(plan, "unused-synthetic-snapshot", device="unsupported")
+        self.assertEqual(invalid.exception.code, "invalid_device")
+
+    def test_base_load_resolves_once_then_lora_trains_on_the_same_device(self) -> None:
+        plan = plan_candidate_experiment(_toy_data())
+        events: list[tuple[str, str]] = []
+        mapping = _vector_map()
+        base = _ToyEncoder(mapping, device="mps")
+
+        class _ResultEncoder(_ToyEncoder):
+            @property
+            def provenance(self) -> dict[str, str]:
+                return {"model_id": "unit-toy", "model_revision": "synthetic"}
+
+        lora = _ResultEncoder(mapping, adapted=True, device="mps")
+        result = LoraTrainingResult(
+            encoder=lora,
+            adapter_id=lora.adapter_artifact_id,
+            adapter_sha256=lora.adapter_sha256,
+            encoder_artifact_id=lora.artifact_id,
+            encoder_artifact_sha256=lora.artifact_sha256,
+            training_data_sha256=plan.data.training_data_sha256,
+            included_example_ids=(),
+            exclusions={},
+            counts={},
+            compute_cost={"device": "mps"},
+            epoch_mean_losses=(),
+            adapter_dir=None,
+        )
+
+        def load(snapshot: object, **kwargs: object) -> _ToyEncoder:
+            events.append(("load", str(kwargs["device"])))
+            return base
+
+        def train(snapshot: object, rows: object, partition: object, **kwargs: object) -> object:
+            events.append(("train", str(kwargs["device"])))
+            return result
+
+        with (
+            mock.patch.object(orchestrator, "load_pretrained_encoder", side_effect=load),
+            mock.patch.object(orchestrator, "train_lora_adapter", side_effect=train),
+        ):
+            trained = train_candidate_encoders(plan, "unused-synthetic-snapshot")
+        # Default selector is auto; the shared loader resolves it once and the
+        # adapter training receives only the concrete resolved device.
+        self.assertEqual(events, [("load", "auto"), ("train", "mps")])
+        self.assertIs(trained.base_encoder, base)
+        self.assertIs(trained.lora_encoder, lora)
+
+    def test_trained_device_must_match_loaded_base_and_training_evidence(self) -> None:
+        plan = plan_candidate_experiment(_toy_data())
+        mapping = _vector_map()
+        base = _ToyEncoder(mapping, device="cpu")
+
+        class _ResultEncoder(_ToyEncoder):
+            @property
+            def provenance(self) -> dict[str, object]:
+                return {
+                    "training_partition_sha256": plan.partition.partition_sha256,
+                    "training_protocol_sha256": plan.protocol.protocol_sha256,
+                    "training_config": {"rank": 4},
+                }
+
+        def train_result(
+            lora: _ResultEncoder,
+            device: object,
+            *,
+            exclusions: dict[str, tuple[str, ...]] | None = None,
+            included: tuple[str, ...] = (),
+        ) -> LoraTrainingResult:
+            return LoraTrainingResult(
+                encoder=lora,
+                encoder_artifact_id=lora.artifact_id,
+                encoder_artifact_sha256=lora.artifact_sha256,
+                adapter_id=lora.adapter_artifact_id,
+                adapter_sha256=lora.adapter_sha256,
+                training_data_sha256=plan.data.training_data_sha256,
+                included_example_ids=included,
+                exclusions=exclusions or {},
+                counts={},
+                compute_cost={"device": device},
+                epoch_mean_losses=(0.25,),
+                adapter_dir=None,
+            )
+
+        wrong_device = _ResultEncoder(mapping, adapted=True, device="mps")
+        with (
+            mock.patch.object(orchestrator, "load_pretrained_encoder", return_value=base),
+            mock.patch.object(orchestrator, "train_lora_adapter", return_value=train_result(wrong_device, "cpu")),
+            self.assertRaises(ArtifactError) as train_context,
+        ):
+            train_candidate_encoders(plan, "unused-synthetic-snapshot")
+        self.assertEqual(train_context.exception.code, "experiment_device_mismatch")
+        lora = _ResultEncoder(_inverted_validation_map(), adapted=True, device="cpu")
+        forged_result = train_result(lora, "cuda")
+        with self.assertRaises(ValidationError) as context:
+            run_candidate_experiment(
+                plan,
+                trained_encoders=orchestrator.TrainedCandidateEncoders(
+                    base_encoder=base,
+                    lora_encoder=lora,
+                    lora_training=forged_result,
+                ),
+            )
+        self.assertEqual(context.exception.code, "experiment_device_mismatch")
+        matched = run_candidate_experiment(
+            plan,
+            trained_encoders=orchestrator.TrainedCandidateEncoders(base_encoder=base, lora_encoder=lora),
+        )
+        fitted = matched.report["arms"][1]["training_exclusion_ids"]
+        missing = tuple(sorted([*fitted.get("missing_required_signal", []), *fitted.get("not_evaluated", [])]))
+        component_ids = set(plan.partition.inner_train_component_ids)
+        included = tuple(
+            sorted(
+                example.example_id
+                for example in plan.data.examples
+                if plan.data.companion_metadata[example.example_id].component_id in component_ids
+                and example.label != Label.UNCERTAIN
+                and example.example_id not in missing
+            )
+        )
+        matched_training = train_result(
+            lora,
+            "cpu",
+            exclusions={
+                "uncertain": tuple(fitted.get("uncertain", [])),
+                "invalid_missing_text": missing,
+            },
+            included=included,
+        )
+        honest = run_candidate_experiment(
+            plan,
+            trained_encoders=orchestrator.TrainedCandidateEncoders(
+                base_encoder=base,
+                lora_encoder=lora,
+                lora_training=matched_training,
+            ),
+        ).to_dict()
+        evidence = honest["matched_comparison"]["runtime_device_evidence"]
+        self.assertEqual(
+            (evidence["base_encoder_device"], evidence["lora_encoder_device"], evidence["training_compute_cost_device"]),
+            ("cpu", "cpu", "cpu"),
+        )
+
 
 _HAS_TINY_RUNTIME = _HAS_RUNTIME and _SNAPSHOT.is_dir()
 
@@ -1117,6 +1339,17 @@ class TinyLocalCandidateOrchestrationRuntimeTests(unittest.TestCase):
         self.assertEqual(lora_report["training_config"]["seed"], 11)
         self.assertTrue(lora_report["training_config"]["task_type"] == "FEATURE_EXTRACTION")
         self.assertFalse(report["matched_comparison"]["lora_training"]["wall_clock_seconds_included"])
+        runtime_evidence = report["matched_comparison"]["runtime_device_evidence"]
+        self.assertIn(runtime_evidence["base_encoder_device"], ("cpu", "cuda", "mps"))
+        self.assertEqual(runtime_evidence["base_encoder_device"], runtime_evidence["lora_encoder_device"])
+        self.assertEqual(runtime_evidence["training_compute_cost_device"], result.compute_cost["device"])
+        self.assertEqual(runtime_evidence["base_encoder_device"], self.trained.base_encoder.device)
+        self.assertEqual(runtime_evidence["lora_encoder_device"], self.trained.lora_encoder.device)
+        self.assertEqual(
+            lora_report["training_summary"]["device"], runtime_evidence["training_compute_cost_device"]
+        )
+        self.assertEqual(runtime_evidence["status"], "resolved encoders on the same device")
+        self.assertFalse(runtime_evidence["included_in_artifact_identities_or_content_hashes"])
         serialized = canonical_json(report).decode("utf-8")
         self.assertNotIn("training_wall_seconds", serialized)
         self.assertNotIn("raw_repeat_elapsed_ns", serialized)

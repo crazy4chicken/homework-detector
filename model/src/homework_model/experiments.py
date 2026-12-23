@@ -325,9 +325,9 @@ def train_candidate_encoders(
     model_id: str | None = None,
     revision: str | None = None,
     expected_base_sha256: str | None = None,
-    device: str = "cpu",
+    device: str = "auto",
 ) -> TrainedCandidateEncoders:
-    """Load the pinned offline base and fit the mandatory LoRA arm on inner train."""
+    """Load the base using the shared device policy, then train LoRA on that resolved device."""
     if not isinstance(plan, CandidateExperimentPlan):
         raise ValidationError("plan must be a CandidateExperimentPlan", code="invalid_candidate_experiment_plan")
     cfg = lora_config if lora_config is not None else LoraTrainingConfig()
@@ -369,13 +369,20 @@ def train_candidate_encoders(
         model_id=model_id,
         revision=revision,
         expected_base_sha256=base.artifact_sha256,
-        device=device,
+        # Resolve once when loading the control, then train the treatment on
+        # that same concrete device; no second auto selection or fallback.
+        device=base.device,
     )
     if (
         result.encoder.base_artifact_id != base.artifact_id
         or result.encoder.base_artifact_sha256 != base.artifact_sha256
     ):
         raise ArtifactError("LoRA arm does not share the frozen base identity", code="experiment_base_encoder_mismatch")
+    if result.encoder.device != base.device:
+        raise ArtifactError(
+            "LoRA training resolved a different device than the frozen-base control",
+            code="experiment_device_mismatch",
+        )
     return TrainedCandidateEncoders(base_encoder=base, lora_encoder=result.encoder, lora_training=result)
 
 
@@ -717,6 +724,15 @@ def run_candidate_experiment(
         raise ValidationError("LoRA composed identity does not bind base and adapter", code="invalid_experiment_lora_identity")
     if composed_sha == base_sha:
         raise ValidationError("LoRA composed digest must differ from the base digest", code="invalid_experiment_lora_identity")
+    base_device = getattr(base, "device", None)
+    lora_device = getattr(lora, "device", None)
+    if (base_device is None) != (lora_device is None) or (
+        base_device is not None and base_device != lora_device
+    ):
+        raise ValidationError(
+            "frozen-base and LoRA encoders are not on the same resolved runtime device",
+            code="experiment_device_mismatch",
+        )
 
     data = plan.data
     # Fit both arms with the same recipe and the same locked inner-train rows.
@@ -759,6 +775,11 @@ def run_candidate_experiment(
             raise ValidationError(
                 "LoRA training provenance belongs to a different locked partition or protocol",
                 code="invalid_experiment_lora_partition",
+            )
+        if lora_training.compute_cost.get("device") != lora_device:
+            raise ValidationError(
+                "LoRA training compute cost does not record the adapted encoder's resolved device",
+                code="experiment_device_mismatch",
             )
         base_uncertain = tuple(base_exclusions.get("uncertain", []))
         base_missing = tuple(
@@ -1014,6 +1035,21 @@ def run_candidate_experiment(
                 if isinstance(getattr(base, "provenance", None), Mapping)
                 else {"base_artifact_id": base_id, "base_artifact_sha256": base_sha}
             ),
+            "runtime_device_evidence": {
+                "base_encoder_device": base_device,
+                "lora_encoder_device": lora_device,
+                "training_compute_cost_device": (
+                    lora_training.compute_cost.get("device")
+                    if isinstance(lora_training, LoraTrainingResult)
+                    else None
+                ),
+                "included_in_artifact_identities_or_content_hashes": False,
+                "status": (
+                    "resolved encoders on the same device"
+                    if base_device is not None
+                    else "injected structural encoders expose no resolved runtime device"
+                ),
+            },
             "selection_identity_rule": (
                 "encoder_artifact_id/encoder_sha256 bind the base encoder for both arms; a LoRA arm also binds "
                 "adapter_artifact_id/adapter_sha256. The combined LoRA encoder identity (base + adapter + training "
