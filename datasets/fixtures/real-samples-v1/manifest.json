@@ -1,0 +1,11 @@
+{
+  "schema_version": "2",
+  "fixture_version": "2.0.0",
+  "ontology_version": "homework-ontology/1",
+  "artifact_sha256": {
+    "adjudications.json": "1b4e5a3301633444d9c9a332ff19922acad9beb5d966c829c214be378f8cf0e3",
+    "companion_metadata.json": "2ab87a17bfda7590593fe56afe6c5bd2248b7c558e0f19eb3c9f9d98ee0820fd",
+    "content_manifest.json": "df6ef998f07d8fca169a8e4f8586967c943a36859287ef36147b66f6b2778cc8",
+    "exchange.json": "5e622a8acf3ab6adde5dcef6c80346a4627ad54c3212fc55194a1891e8060d0c"
+  }
+}

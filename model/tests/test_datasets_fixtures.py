@@ -1,4 +1,4 @@
-"""Structural consumption of B's synthetic development fixtures (development-only)."""
+"""Structural consumption of B's new-format synthetic and real-content development fixtures."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import unittest
+from collections import Counter
 from pathlib import Path
 
 from homework_model import (
@@ -226,6 +227,140 @@ class DatasetsSyntheticDevelopmentFixtureTests(unittest.TestCase):
 
     def test_v2_synthetic_development_fixture_is_loadable_structurally(self) -> None:
         self._check_fixture("m1-synthetic-v2", expected_examples=22, expected_files=44)
+
+
+class DatasetsRealAnswerSampleFixtureTests(unittest.TestCase):
+    """Real answer content in the unified new fixture format, with human-confirmed labels."""
+
+    ARTIFACTS = {
+        "adjudications.json",
+        "companion_metadata.json",
+        "content_manifest.json",
+        "exchange.json",
+    }
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _load_fixture("real-samples-v1")
+        cls.root = cls.fixture["root"]
+        cls.manifest = cls.fixture["manifest"]
+        cls.files = {
+            entry["file_id"]: entry for entry in cls.fixture["content_manifest"]["files"]
+        }
+
+    def test_real_fixture_is_strict_new_format_only(self) -> None:
+        root = self.root
+        manifest = self.manifest
+        self.assertEqual(list(manifest), _MANIFEST_FIELDS)
+        self.assertEqual(manifest["schema_version"], "2")
+        self.assertEqual(manifest["fixture_version"], "2.0.0")
+        self.assertEqual(manifest["ontology_version"], "homework-ontology/1")
+        self.assertEqual(list(manifest["artifact_sha256"]), sorted(self.ARTIFACTS))
+        for name in sorted(self.ARTIFACTS):
+            raw = (root / name).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), manifest["artifact_sha256"][name], name)
+
+        # The new fixture has only new-format JSON artifacts and sliced content.
+        actual = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
+        allowed = self.ARTIFACTS | {"manifest.json"} | {entry["path"] for entry in self.files.values()}
+        self.assertEqual(actual, allowed)
+        directories = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_dir()}
+        self.assertEqual(directories, {"content"} | {path.rsplit("/", 1)[0] for path in allowed if path.startswith("content/")})
+        self.assertFalse((root / "source").exists())
+        self.assertFalse((root / "strata.json").exists())
+        self.assertFalse((root / "README.md").exists())
+        for forbidden in ("annotations.json", "split_proof.json", "digests.json", "source/original-answer.txt", "source/comparison-answer.txt"):
+            self.assertFalse((root / forbidden).exists())
+
+        self.assertEqual(list(self.fixture["exchange"]), ["examples"])
+        self.assertEqual(len(self.fixture["adjudications"]), 19)
+        for record in self.fixture["raw_meta"].values():
+            self.assertEqual(set(record), _COMPANION_FIELDS)
+            self.assertIs(record["synthetic"], False)
+        for adjudication_id, record in self.fixture["adjudications"].items():
+            self.assertEqual(set(record), _ADJUDICATION_FIELDS, adjudication_id)
+            self.assertEqual(record["adjudication_id"], adjudication_id)
+            self.assertEqual(record["definition_version"], manifest["ontology_version"])
+            self.assertIsNone(record["group_id"])
+            self.assertIn("ai-assisted initial comparison", record["rationale"].lower())
+            self.assertIn("human adjudicator majunshiwoer reviewed and confirmed", record["rationale"])
+        # Old manifest/schema fields and source-snapshot claims must not be present.
+        for obsolete in ("generation_provenance", "annotation_provenance", "source_provenance", "usage_restrictions", "counts", "similarity_analysis", "status", "real_content", "synthetic"):
+            self.assertNotIn(obsolete, manifest)
+
+    def test_real_fixture_contains_nineteen_pairs_and_byte_exact_content(self) -> None:
+        root = self.root
+        examples = self.fixture["examples"]
+        companion = self.fixture["companion"]
+        self.assertEqual(len(examples), 19)
+        self.assertEqual(len(self.files), 26)
+        self.assertEqual(
+            Counter(example.label.value for example in examples),
+            {"uncertain": 11, "unrelated_negative": 6, "shared_source_negative": 2},
+        )
+        self.assertEqual(set(companion), {example.example_id for example in examples})
+        self.assertTrue(all(not entry.synthetic for entry in companion.values()))
+        self.assertTrue(all(entry.adjudication_id for entry in companion.values()))
+        for example in examples:
+            self.assertEqual(example.split, Split.TRAIN)
+            self.assertTrue(example.left_id.startswith("ref-q"))
+            self.assertTrue(example.right_id.startswith("cmp-"))
+            self.assertEqual(example.left_id.split("-")[1], example.right_id.split("-")[1])
+            self.assertEqual(example.left_id.split("-")[2], example.right_id.split("-")[2])
+            self.assertTrue(example.source_group_id.startswith("real-group-"))
+        for entry in self.files.values():
+            raw = (root / entry["path"]).read_bytes()
+            self.assertEqual(len(raw), entry["byte_length"])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), entry["content_sha256"])
+            raw.decode("utf-8")
+            self.assertFalse(entry["synthetic"])
+            self.assertEqual(entry["language"], "zh-CN")
+            self.assertEqual(entry["path"].split("/")[1], entry["submission_id"])
+            if entry["media_type"] == "text":
+                self.assertTrue(entry["path"].endswith(".txt"))
+            else:
+                self.assertEqual(entry["media_type"], "code")
+                self.assertTrue(entry["path"].endswith(".cpp"))
+            if entry["submission_id"].startswith("cmp-"):
+                self.assertIn(b"\r\n", raw)
+                self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+            else:
+                self.assertNotIn(b"\r\n", raw)
+        self.assertEqual(Counter(entry["media_type"] for entry in self.files.values()), {"text": 12, "code": 14})
+        self.assertEqual(len({entry["submission_id"] for entry in self.files.values()}), 26)
+        # Canonical extracted answer bytes stay pinned through the content manifest hashes.
+        self.assertEqual(
+            self.files["real-file-001"]["content_sha256"],
+            "ceffcd72cfed1d3c8b7915d364b47d641deb9edb63b0caba6d5120eebaf4ebb4",
+        )
+        self.assertEqual(self.files["real-file-026"]["content_sha256"], "b2e183afd1670c2c3467f1115cf485d22c4103084b0a4e896ac8af48587d276b")
+
+    def test_real_fixture_labels_spans_and_annotations_resolve(self) -> None:
+        root = self.root
+        annotations = self.fixture["adjudications"]
+        self.assertEqual(set(annotations), {record["adjudication_id"] for record in self.fixture["raw_meta"].values()})
+        for example in self.fixture["examples"]:
+            annotation = annotations[self.fixture["companion"][example.example_id].adjudication_id]
+            self.assertEqual([span["side"] for span in annotation["supporting_spans"]], ["left", "right"])
+            for side, submission_id in (("left", example.left_id), ("right", example.right_id)):
+                span = next(s for s in annotation["supporting_spans"] if s["side"] == side)
+                entry = self.files[span["file_id"]]
+                self.assertEqual(set(span), _SPAN_FIELDS)
+                self.assertEqual(entry["submission_id"], submission_id)
+                raw = (root / entry["path"]).read_bytes()
+                self.assertEqual(span["content_sha256"], entry["content_sha256"])
+                self.assertEqual(span["start_byte"], 0)
+                self.assertEqual(span["end_byte"], len(raw))
+                raw[span["start_byte"] : span["end_byte"]].decode("utf-8")
+            hard = self.fixture["companion"][example.example_id].hard_negative_class
+            if example.label == Label.SHARED_SOURCE_NEGATIVE:
+                self.assertEqual(hard, HardNegativeClass.COMMON_LIBRARY_OR_BOILERPLATE)
+                self.assertTrue(example.right_id.startswith("cmp-q2-"))
+                self.assertIn("hard class CommonLibraryOrBoilerplate", annotation["rationale"])
+            else:
+                self.assertIsNone(hard)
+                self.assertNotIn("hard class ", annotation["rationale"])
+        self.assertEqual({example.left_id for example in self.fixture["examples"]}, {f"ref-q{i}-{j}" for i in (1, 2) for j in range(1, (4 if i == 1 else 5))})
 
 
 if __name__ == "__main__":
