@@ -67,6 +67,13 @@ pub struct ModelIdentity {
     pub encoder_id: String,
     pub encoder_sha256: String,
     pub encoder_version: String,
+    /// Verified pretrained snapshot model revision when the encoder's
+    /// tokenizer files are co-versioned with that snapshot; `None` otherwise.
+    pub model_revision: Option<String>,
+    /// Verified encoder preprocessing metadata for a pretrained snapshot.
+    pub preprocessing: Option<String>,
+    /// Verified encoder pooling metadata for a pretrained snapshot.
+    pub pooling: Option<String>,
     /// Loaded scorer `(artifact_id, artifact_sha256, version)` when present.
     pub scorer: Option<(String, String, String)>,
     /// True only when the loaded scorer is verified v1 compatible.

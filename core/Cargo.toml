@@ -23,6 +23,11 @@ path = "tests/embedding.rs"
 required-features = ["python"]
 
 [[test]]
+name = "pretrained"
+path = "tests/pretrained.rs"
+required-features = ["python"]
+
+[[test]]
 name = "evaluation"
 path = "tests/evaluation.rs"
 required-features = ["evaluation"]

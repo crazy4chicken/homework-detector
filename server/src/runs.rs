@@ -13,13 +13,185 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::dto::{
-    CandidateIndexSpec, CandidatePolicy, CandidateSignal, CoverageLedger, ExclusionLedger, Id,
-    ManifestSummary, Mode, RunAccepted, RunAcceptedStatus, RunCreateRequest, RunDetail,
-    RunManifest, ScalarMap, ScalarValue, SharedSourceProvenance, SharedSourceSummary,
-    SubmissionFile, Timestamp, VersionManifest,
+    CandidateIndexSpec, CandidatePolicy, CandidateSignal, CoverageLedger, DiagnosticCause,
+    DiagnosticInvariant, ErrorDiagnostic, ExclusionLedger, Id, ManifestSummary, Mode, RunAccepted,
+    RunAcceptedStatus, RunCreateRequest, RunDetail, RunManifest, ScalarMap, ScalarValue,
+    SharedSourceProvenance, SharedSourceSummary, SubmissionFile, Timestamp, VersionManifest,
 };
-use crate::foundation::{Error, Store};
+use crate::foundation::{self, Error, Store};
 use crate::policy::{Rejection, RunLimitAccount};
+
+/// Internal failure outcome of a detection service call before projection.
+#[derive(Debug)]
+pub(crate) enum ServiceFailure {
+    Denied(Rejection),
+    Detection {
+        diagnostic: ErrorDiagnostic,
+        actor: Option<String>,
+    },
+}
+
+fn owned(value: Option<&str>) -> Option<String> {
+    value.map(str::to_owned)
+}
+
+impl ServiceFailure {
+    pub(crate) fn detection(
+        cause: DiagnosticCause,
+        invariant: Option<DiagnosticInvariant>,
+        run_id: Option<&str>,
+        pair_id: Option<&str>,
+    ) -> Self {
+        Self::Detection {
+            diagnostic: ErrorDiagnostic::new(cause, invariant, owned(run_id), owned(pair_id)),
+            actor: None,
+        }
+    }
+
+    pub(crate) fn with_actor(mut self, actor: Option<&str>) -> Self {
+        let Some(actor) = actor else {
+            return self;
+        };
+        if let Self::Detection { actor: slot, .. } = &mut self {
+            if slot.is_none() {
+                *slot = Some(actor.to_owned());
+            }
+        }
+        self
+    }
+}
+
+/// Project a detection service outcome, auditing synchronous internal failures
+/// once through the store after any transaction has been rolled back.
+pub(crate) fn finish<T>(
+    store: &Store,
+    request_id: &str,
+    result: Result<T, ServiceFailure>,
+) -> Result<T, Error> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ServiceFailure::Denied(rejection)) => Err(Error::Denied(rejection)),
+        Err(ServiceFailure::Detection { diagnostic, actor }) => Err(store.detection_failure(
+            request_id,
+            actor.as_deref(),
+            diagnostic,
+        )),
+    }
+}
+
+pub(crate) fn storage_failure(
+    error: rusqlite::Error,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> ServiceFailure {
+    let cause = match foundation::classify_storage_error(&error) {
+        DiagnosticCause::StorageCorrupt => DiagnosticCause::StorageCorrupt,
+        _ => DiagnosticCause::StorageUnavailable,
+    };
+    ServiceFailure::detection(cause, None, run_id, pair_id)
+}
+
+pub(crate) fn transaction_failure(
+    error: rusqlite::Error,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> ServiceFailure {
+    let cause = match foundation::classify_storage_error(&error) {
+        DiagnosticCause::StorageCorrupt => DiagnosticCause::StorageCorrupt,
+        _ => DiagnosticCause::TransactionFailed,
+    };
+    ServiceFailure::detection(cause, None, run_id, pair_id)
+}
+
+pub(crate) fn corrupt_failure(run_id: Option<&str>, pair_id: Option<&str>) -> ServiceFailure {
+    ServiceFailure::detection(DiagnosticCause::StorageCorrupt, None, run_id, pair_id)
+}
+
+pub(crate) fn serialization_failure(run_id: Option<&str>, pair_id: Option<&str>) -> ServiceFailure {
+    ServiceFailure::detection(
+        DiagnosticCause::SerializationFailed,
+        None,
+        run_id,
+        pair_id,
+    )
+}
+
+pub(crate) fn unexpected_failure(run_id: Option<&str>, pair_id: Option<&str>) -> ServiceFailure {
+    ServiceFailure::detection(
+        DiagnosticCause::UnexpectedFailure,
+        None,
+        run_id,
+        pair_id,
+    )
+}
+
+pub(crate) fn core_output_failure(
+    invariant: DiagnosticInvariant,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> ServiceFailure {
+    ServiceFailure::detection(
+        DiagnosticCause::CoreOutputInvariantFailed,
+        Some(invariant),
+        run_id,
+        pair_id,
+    )
+}
+
+pub(crate) fn mapping_failure(
+    failure: crate::mapping::MappingFailure,
+    run_id: Option<&str>,
+) -> ServiceFailure {
+    core_output_failure(failure.invariant, run_id, failure.pair_id.as_deref())
+}
+
+pub(crate) fn transaction_error_failure(
+    error: Error,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> ServiceFailure {
+    match error {
+        Error::Denied(rejection) => ServiceFailure::Denied(rejection),
+        Error::Detection(detail) => match detail.diagnostic {
+            Some(diagnostic) => ServiceFailure::Detection {
+                diagnostic,
+                actor: None,
+            },
+            None => unexpected_failure(run_id, pair_id),
+        },
+        Error::Storage | Error::InternalError | Error::CoreOutputInvalid | Error::InvalidInput => {
+            ServiceFailure::detection(DiagnosticCause::TransactionFailed, None, run_id, pair_id)
+        }
+    }
+}
+
+pub(crate) fn error_failure(
+    error: Error,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> ServiceFailure {
+    match error {
+        Error::Denied(rejection) => ServiceFailure::Denied(rejection),
+        Error::Detection(detail) => match detail.diagnostic {
+            Some(diagnostic) => ServiceFailure::Detection {
+                diagnostic,
+                actor: None,
+            },
+            None => unexpected_failure(run_id, pair_id),
+        },
+        Error::Storage => ServiceFailure::detection(
+            DiagnosticCause::StorageUnavailable,
+            None,
+            run_id,
+            pair_id,
+        ),
+        Error::InternalError => unexpected_failure(run_id, pair_id),
+        Error::CoreOutputInvalid => {
+            core_output_failure(DiagnosticInvariant::ModelOutputInvalid, run_id, pair_id)
+        }
+        Error::InvalidInput => unexpected_failure(run_id, pair_id),
+    }
+}
 
 /// Maximum UTF-8 byte length of a client-supplied detection identifier before
 /// any expansion, lookup, or Core call. Response identifiers preserve their
@@ -55,6 +227,13 @@ struct ResultSnapshot {
     exclusions: String,
 }
 
+enum PrepareFailure {
+    Configuration,
+    Denied(Rejection),
+    CoreOutput(DiagnosticInvariant),
+    Unexpected,
+}
+
 /// Validate, limit-check, and prepare one batch request with the native Core
 /// typed boundary, returning both the prepared run and the exact validated
 /// Core manifest used for execution.
@@ -62,20 +241,37 @@ pub fn prepare_with_manifest(
     request: &RunCreateRequest,
     deployment: &Deployment,
 ) -> Result<(homework_core::PreparedRun, homework_core::RunManifest), Error> {
-    validate_deployment(deployment)?;
-    check_request_limits(request)?;
-    validate_request(request)?;
+    prepare_typed(request, deployment).map_err(|failure| match failure {
+        PrepareFailure::Configuration | PrepareFailure::Unexpected => Error::InternalError,
+        PrepareFailure::Denied(rejection) => Error::Denied(rejection),
+        PrepareFailure::CoreOutput(_) => Error::CoreOutputInvalid,
+    })
+}
+
+fn prepare_typed(
+    request: &RunCreateRequest,
+    deployment: &Deployment,
+) -> Result<(homework_core::PreparedRun, homework_core::RunManifest), PrepareFailure> {
+    validate_deployment(deployment).map_err(|_| PrepareFailure::Configuration)?;
+    check_request_limits(request).map_err(|error| match error {
+        Error::Denied(rejection) => PrepareFailure::Denied(rejection),
+        _ => PrepareFailure::Unexpected,
+    })?;
+    validate_request(request).map_err(|error| match error {
+        Error::Denied(rejection) => PrepareFailure::Denied(rejection),
+        _ => PrepareFailure::Unexpected,
+    })?;
 
     let mut input = build_input(request, deployment);
     let digest = input
         .produce_input_snapshot_sha256()
-        .map_err(map_core_error)?;
+        .map_err(map_core_prepare_error)?;
     input.manifest.versions.input_snapshot_sha256 = digest;
     let manifest = input.manifest.clone();
-    let prepared = input.prepare().map_err(map_core_error)?;
+    let prepared = input.prepare().map_err(map_core_prepare_error)?;
     prepared
         .verify_input_snapshot_sha256()
-        .map_err(|_| Error::CoreOutputInvalid)?;
+        .map_err(|_| PrepareFailure::CoreOutput(DiagnosticInvariant::PayloadInvariantInvalid))?;
     Ok((prepared, manifest))
 }
 
@@ -97,61 +293,118 @@ pub fn create_run(
     request_id: &str,
     at: i64,
 ) -> Result<RunAccepted, Error> {
+    let outcome = create_run_inner(store, token, &request, &deployment, request_id, at);
+    finish(store, request_id, outcome)
+}
+
+fn create_run_inner(
+    store: &mut Store,
+    token: &str,
+    request: &RunCreateRequest,
+    deployment: &Deployment,
+    request_id: &str,
+    at: i64,
+) -> Result<RunAccepted, ServiceFailure> {
     let tx = store
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| storage_failure(error, None, None))?;
 
     let user = match crate::queue::authenticate_audited(&tx, token, request_id, at) {
         Ok(user) => user,
         Err(error) => {
-            if matches!(error, Error::Denied(Rejection::Unauthenticated)) {
-                tx.commit()?;
+            if matches!(&error, Error::Denied(Rejection::Unauthenticated)) {
+                tx.commit()
+                    .map_err(|error| transaction_failure(error, None, None))?;
+                return Err(ServiceFailure::Denied(Rejection::Unauthenticated));
             }
-            return Err(error);
+            return Err(error_failure(error, None, None));
         }
     };
 
-    let (prepared, manifest) = prepare_with_manifest(&request, &deployment)?;
-    let accepted_context = build_accepted_context(&request, &prepared, &manifest)?;
-    let summary = manifest_summary(&request.manifest, &deployment)?;
-    let pending_versions = crate::mapping::pending_versions(&prepared)?;
-    let exclusions = crate::mapping::exclusions(&request, &prepared)?;
-    let input_snapshot_sha256 = prepared.versions().input_snapshot_sha256.clone();
+    let actor_id = user.user_id.as_str();
+    let outcome = (|tx: rusqlite::Transaction<'_>| -> Result<RunAccepted, ServiceFailure> {
+        let (prepared, manifest) =
+            prepare_typed(request, deployment).map_err(|failure| match failure {
+                PrepareFailure::Denied(rejection) => ServiceFailure::Denied(rejection),
+                PrepareFailure::Configuration => ServiceFailure::detection(
+                    DiagnosticCause::InvalidConfiguration,
+                    None,
+                    None,
+                    None,
+                ),
+                PrepareFailure::CoreOutput(invariant) => {
+                    core_output_failure(invariant, Some(request.manifest.run_id.0.as_str()), None)
+                }
+                PrepareFailure::Unexpected => {
+                    unexpected_failure(Some(request.manifest.run_id.0.as_str()), None)
+                }
+            })?;
+        let run_id = request.manifest.run_id.0.as_str();
+        let accepted_context = build_accepted_context(request, &prepared, &manifest)
+            .map_err(|invariant| core_output_failure(invariant, Some(run_id), None))?;
+        let summary = manifest_summary(&request.manifest, deployment);
+        let pending_versions = crate::mapping::pending_versions(&prepared)
+            .map_err(|failure| mapping_failure(failure, Some(run_id)))?;
+        let exclusions = crate::mapping::exclusions(request, &prepared)
+            .map_err(|failure| mapping_failure(failure, Some(run_id)))?;
+        let input_snapshot_sha256 = prepared.versions().input_snapshot_sha256.clone();
 
-    let manifest_bytes = serde_json::to_vec(&summary).map_err(|_| Error::Storage)?;
-    let payload_bytes = serde_json::to_vec(&request).map_err(|_| Error::Storage)?;
-    let versions_bytes = serde_json::to_vec(&pending_versions).map_err(|_| Error::Storage)?;
-    let exclusions_bytes = serde_json::to_vec(&exclusions).map_err(|_| Error::Storage)?;
-    let accepted_context_bytes =
-        serde_json::to_vec(&accepted_context).map_err(|_| Error::Storage)?;
+        let manifest_bytes = serde_json::to_vec(&summary)
+            .map_err(|_| serialization_failure(Some(run_id), None))?;
+        let payload_bytes =
+            serde_json::to_vec(request).map_err(|_| serialization_failure(Some(run_id), None))?;
+        let versions_bytes = serde_json::to_vec(&pending_versions)
+            .map_err(|_| serialization_failure(Some(run_id), None))?;
+        let exclusions_bytes = serde_json::to_vec(&exclusions)
+            .map_err(|_| serialization_failure(Some(run_id), None))?;
+        let accepted_context_bytes = serde_json::to_vec(&accepted_context)
+            .map_err(|_| serialization_failure(Some(run_id), None))?;
 
-    let new_run = crate::queue::NewRun {
-        run_id: request.manifest.run_id.0.as_str(),
-        owner_id: user.user_id.as_str(),
-        manifest: &manifest_bytes,
-        payload: &payload_bytes,
-        versions: &versions_bytes,
-        exclusions: &exclusions_bytes,
-        input_snapshot_sha256: &input_snapshot_sha256,
-        accepted_context: &accepted_context_bytes,
-        request_id,
-        at,
-    };
-    match crate::queue::accept_in_tx(&tx, &new_run) {
-        Ok(accepted) => {
-            tx.commit()?;
-            Ok(RunAccepted {
-                run_id: Id(accepted.run_id),
-                status: RunAcceptedStatus::Accepted,
-            })
-        }
-        Err(error) => {
-            if matches!(&error, Error::Denied(Rejection::QueueSaturated)) {
-                tx.commit()?;
+        let new_run = crate::queue::NewRun {
+            run_id,
+            owner_id: user.user_id.as_str(),
+            manifest: &manifest_bytes,
+            payload: &payload_bytes,
+            versions: &versions_bytes,
+            exclusions: &exclusions_bytes,
+            input_snapshot_sha256: &input_snapshot_sha256,
+            accepted_context: &accepted_context_bytes,
+            request_id,
+            at,
+        };
+        match crate::queue::accept_in_tx(&tx, &new_run) {
+            Ok(accepted) => {
+                tx.commit()
+                    .map_err(|error| transaction_failure(error, Some(run_id), None))?;
+                Ok(RunAccepted {
+                    run_id: Id(accepted.run_id),
+                    status: RunAcceptedStatus::Accepted,
+                })
             }
-            Err(error)
+            Err(Error::Denied(rejection @ Rejection::QueueSaturated)) => {
+                tx.commit()
+                    .map_err(|error| transaction_failure(error, Some(run_id), None))?;
+                Err(ServiceFailure::Denied(rejection))
+            }
+            Err(Error::Denied(rejection)) => Err(ServiceFailure::Denied(rejection)),
+            Err(Error::Storage) => Err(ServiceFailure::detection(
+                DiagnosticCause::QueueIoFailed,
+                None,
+                Some(run_id),
+                None,
+            )),
+            Err(Error::Detection(detail)) => Err(match detail.diagnostic {
+                Some(diagnostic) => ServiceFailure::Detection {
+                    diagnostic,
+                    actor: None,
+                },
+                None => unexpected_failure(Some(run_id), None),
+            }),
+            Err(_) => Err(unexpected_failure(Some(run_id), None)),
         }
-    }
+    })(tx);
+    outcome.map_err(|failure| failure.with_actor(Some(actor_id)))
 }
 
 /// Read one run detail for the run owner or an administrator.
@@ -166,92 +419,149 @@ pub fn get_run(
     request_id: &str,
     at: i64,
 ) -> Result<RunDetail, Error> {
+    let outcome = get_run_inner(store, token, run_id, request_id, at);
+    finish(store, request_id, outcome)
+}
+
+fn get_run_inner(
+    store: &mut Store,
+    token: &str,
+    run_id: &str,
+    request_id: &str,
+    at: i64,
+) -> Result<RunDetail, ServiceFailure> {
     let tx = store
         .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match crate::queue::guard_audited(&tx, token, run_id, false, request_id, at) {
-        Ok(_) => {}
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| storage_failure(error, None, None))?;
+    let user = match crate::queue::authenticate_audited(&tx, token, request_id, at) {
+        Ok(user) => user,
         Err(error) => {
-            if matches!(error, Error::Denied(_)) {
-                tx.commit()?;
-            }
-            return Err(error);
+            return match error {
+                Error::Denied(rejection) => {
+                    tx.commit()
+                        .map_err(|error| transaction_failure(error, None, None))?;
+                    Err(ServiceFailure::Denied(rejection))
+                }
+                other => Err(error_failure(other, None, None)),
+            };
         }
-    }
-    let Some(stored) = crate::queue::load_run(&tx, run_id)? else {
-        return Err(Error::Storage);
     };
-    let snapshot = load_result_snapshot(&tx, run_id)?;
-    tx.commit()?;
-
-    let manifest: ManifestSummary =
-        serde_json::from_slice(&stored.manifest).map_err(|_| Error::Storage)?;
-    let pending_versions: VersionManifest =
-        serde_json::from_slice(&stored.versions).map_err(|_| Error::Storage)?;
-    let pending_exclusions: ExclusionLedger =
-        serde_json::from_slice(&stored.exclusions).map_err(|_| Error::Storage)?;
-
-    let (coverage, versions, exclusions) = match stored.state {
-        crate::queue::QueueState::Completed => {
-            let snapshot = snapshot.ok_or(Error::Storage)?;
-            let coverage: CoverageLedger =
-                serde_json::from_str(&snapshot.coverage).map_err(|_| Error::Storage)?;
-            let versions: VersionManifest =
-                serde_json::from_str(&snapshot.versions).map_err(|_| Error::Storage)?;
-            let exclusions: ExclusionLedger =
-                serde_json::from_str(&snapshot.exclusions).map_err(|_| Error::Storage)?;
-            if versions.replay_provenance.is_none() {
-                return Err(Error::Storage);
-            }
-            (Some(coverage), versions, exclusions)
+    let actor_id = user.user_id.as_str();
+    let outcome = (|tx: rusqlite::Transaction<'_>| -> Result<RunDetail, ServiceFailure> {
+        if let Err(error) = ensure_detection_id(run_id) {
+            return match error {
+                Error::Denied(rejection) => {
+                    tx.commit()
+                        .map_err(|error| transaction_failure(error, None, None))?;
+                    Err(ServiceFailure::Denied(rejection))
+                }
+                other => Err(error_failure(other, None, None)),
+            };
         }
-        crate::queue::QueueState::Failed => match snapshot {
-            Some(snapshot) => {
+        if let Err(error) =
+            crate::queue::authorize_run_audited(&tx, &user, run_id, false, request_id, at)
+        {
+            return match error {
+                Error::Denied(rejection) => {
+                    tx.commit()
+                        .map_err(|error| transaction_failure(error, None, None))?;
+                    Err(ServiceFailure::Denied(rejection))
+                }
+                other => Err(error_failure(other, None, None)),
+            };
+        }
+        let Some(stored) = crate::queue::load_run(&tx, run_id)
+            .map_err(|_| corrupt_failure(Some(run_id), None))?
+        else {
+            return Err(corrupt_failure(Some(run_id), None));
+        };
+        let snapshot = load_result_snapshot(&tx, run_id)
+            .map_err(|error| storage_failure(error, Some(run_id), None))?;
+        tx.commit()
+            .map_err(|error| transaction_failure(error, Some(run_id), None))?;
+
+        let corrupt = || corrupt_failure(Some(run_id), None);
+        let manifest: ManifestSummary =
+            serde_json::from_slice(&stored.manifest).map_err(|_| corrupt())?;
+        let failure = match (&stored.state, &stored.failure) {
+            (crate::queue::QueueState::Failed, Some(failure)) => {
+                Some(crate::queue::failure_response(&stored.run_id, failure))
+            }
+            (crate::queue::QueueState::Failed, None) => return Err(corrupt()),
+            (_, None) => None,
+            (_, Some(_)) => return Err(corrupt()),
+        };
+
+        let (coverage, versions, exclusions) = match stored.state {
+            crate::queue::QueueState::Completed => {
+                let snapshot = snapshot.ok_or_else(|| corrupt_failure(Some(run_id), None))?;
                 let coverage: CoverageLedger =
-                    serde_json::from_str(&snapshot.coverage).map_err(|_| Error::Storage)?;
+                    serde_json::from_str(&snapshot.coverage).map_err(|_| corrupt())?;
                 let versions: VersionManifest =
-                    serde_json::from_str(&snapshot.versions).map_err(|_| Error::Storage)?;
+                    serde_json::from_str(&snapshot.versions).map_err(|_| corrupt())?;
                 let exclusions: ExclusionLedger =
-                    serde_json::from_str(&snapshot.exclusions).map_err(|_| Error::Storage)?;
+                    serde_json::from_str(&snapshot.exclusions).map_err(|_| corrupt())?;
+                if versions.replay_provenance.is_none() {
+                    return Err(corrupt());
+                }
                 (Some(coverage), versions, exclusions)
             }
-            None => (None, pending_versions, pending_exclusions),
-        },
-        crate::queue::QueueState::Accepted | crate::queue::QueueState::Running => {
-            if snapshot.is_some() {
-                return Err(Error::Storage);
+            crate::queue::QueueState::Failed => match snapshot {
+                Some(snapshot) => {
+                    let coverage: CoverageLedger =
+                        serde_json::from_str(&snapshot.coverage).map_err(|_| corrupt())?;
+                    let versions: VersionManifest =
+                        serde_json::from_str(&snapshot.versions).map_err(|_| corrupt())?;
+                    let exclusions: ExclusionLedger =
+                        serde_json::from_str(&snapshot.exclusions).map_err(|_| corrupt())?;
+                    (Some(coverage), versions, exclusions)
+                }
+                None => {
+                    let pending_versions: VersionManifest =
+                        serde_json::from_slice(&stored.versions).map_err(|_| corrupt())?;
+                    let pending_exclusions: ExclusionLedger =
+                        serde_json::from_slice(&stored.exclusions).map_err(|_| corrupt())?;
+                    (None, pending_versions, pending_exclusions)
+                }
+            },
+            crate::queue::QueueState::Accepted | crate::queue::QueueState::Running => {
+                if snapshot.is_some() {
+                    return Err(corrupt());
+                }
+                let pending_versions: VersionManifest =
+                    serde_json::from_slice(&stored.versions).map_err(|_| corrupt())?;
+                let pending_exclusions: ExclusionLedger =
+                    serde_json::from_slice(&stored.exclusions).map_err(|_| corrupt())?;
+                (None, pending_versions, pending_exclusions)
             }
-            (None, pending_versions, pending_exclusions)
-        }
-    };
+        };
 
-    let failure = match (&stored.state, &stored.failure) {
-        (crate::queue::QueueState::Failed, Some(failure)) => {
-            Some(crate::queue::failure_response(failure))
-        }
-        (crate::queue::QueueState::Failed, None) => return Err(Error::Storage),
-        (_, None) => None,
-        (_, Some(_)) => return Err(Error::Storage),
-    };
+        let created_at = Timestamp(
+            timestamp(stored.accepted_at)
+                .map_err(|_| serialization_failure(Some(run_id), None))?,
+        );
+        let updated_ms = stored
+            .finished_at
+            .or(stored.started_at)
+            .unwrap_or(stored.accepted_at);
+        let updated_at = Timestamp(
+            timestamp(updated_ms).map_err(|_| serialization_failure(Some(run_id), None))?,
+        );
 
-    let created_at = Timestamp(timestamp(stored.accepted_at)?);
-    let updated_ms = stored
-        .finished_at
-        .or(stored.started_at)
-        .unwrap_or(stored.accepted_at);
-    let updated_at = Timestamp(timestamp(updated_ms)?);
-
-    Ok(RunDetail {
-        run_id: Id(stored.run_id),
-        state: stored.state.wire_state(),
-        manifest,
-        coverage,
-        exclusions,
-        versions,
-        failure,
-        created_at,
-        updated_at,
-    })
+        Ok(RunDetail {
+            run_id: Id(stored.run_id),
+            state: stored.state.wire_state(),
+            manifest,
+            coverage,
+            exclusions,
+            versions,
+            failure,
+            created_at,
+            updated_at,
+        })
+    })(tx);
+    outcome.map_err(|failure| failure.with_actor(Some(actor_id)))
 }
 
 /// Convert Unix milliseconds to an RFC 3339 UTC timestamp string.
@@ -456,16 +766,17 @@ fn validate_files(files: &[SubmissionFile]) -> Result<(), Error> {
     Ok(())
 }
 
-fn map_core_error(error: homework_core::DetectionError) -> Error {
+fn map_core_prepare_error(error: homework_core::DetectionError) -> PrepareFailure {
     match error.code.as_str() {
         "submission_limit_exceeded" | "aggregate_size_limit_exceeded" => {
-            Error::Denied(Rejection::RunLimitsExceeded)
+            PrepareFailure::Denied(Rejection::RunLimitsExceeded)
         }
-        "invalid_version_hash"
-        | "missing_version"
-        | "missing_trusted_membership"
-        | "snapshot_digest_mismatch" => Error::InternalError,
-        _ => Error::Denied(Rejection::ValidationFailed),
+        "invalid_version_hash" | "missing_version" => PrepareFailure::Configuration,
+        "snapshot_digest_mismatch" => {
+            PrepareFailure::CoreOutput(DiagnosticInvariant::PayloadInvariantInvalid)
+        }
+        "missing_trusted_membership" => PrepareFailure::Unexpected,
+        _ => PrepareFailure::Denied(Rejection::ValidationFailed),
     }
 }
 
@@ -543,7 +854,7 @@ fn core_signal(signal: CandidateSignal) -> homework_core::CandidateSignal {
     }
 }
 
-fn core_candidate_policy(policy: &CandidatePolicy) -> homework_core::CandidatePolicy {
+pub(crate) fn core_candidate_policy(policy: &CandidatePolicy) -> homework_core::CandidatePolicy {
     homework_core::CandidatePolicy {
         signals: policy.signals.iter().copied().map(core_signal).collect(),
         budget_pair_ceiling: policy.budget_pair_ceiling,
@@ -619,13 +930,13 @@ fn build_accepted_context(
     request: &RunCreateRequest,
     prepared: &homework_core::PreparedRun,
     manifest: &homework_core::RunManifest,
-) -> Result<crate::queue::AcceptedContext, Error> {
+) -> Result<crate::queue::AcceptedContext, DiagnosticInvariant> {
     let effective = homework_core::replay::EffectiveAnalysisContext::from_prepared(prepared, manifest)
-        .map_err(|_| Error::CoreOutputInvalid)?;
+        .map_err(|_| DiagnosticInvariant::PayloadInvariantInvalid)?;
     let provenance = effective.provenance();
     let input_snapshot_sha256 = prepared
         .verify_input_snapshot_sha256()
-        .map_err(|_| Error::CoreOutputInvalid)?;
+        .map_err(|_| DiagnosticInvariant::PayloadInvariantInvalid)?;
     Ok(crate::queue::AcceptedContext {
         schema_version: effective.schema_version,
         policy_version: effective.policy_version,
@@ -685,11 +996,8 @@ fn dto_mode(mode: homework_core::ComparisonMode) -> Mode {
     }
 }
 
-fn manifest_summary(
-    manifest: &RunManifest,
-    deployment: &Deployment,
-) -> Result<ManifestSummary, Error> {
-    Ok(ManifestSummary {
+fn manifest_summary(manifest: &RunManifest, deployment: &Deployment) -> ManifestSummary {
+    ManifestSummary {
         schema_version: Id(deployment.schema_version.clone()),
         policy_version: Id(deployment.policy_version.clone()),
         run_id: manifest.run_id.clone(),
@@ -706,13 +1014,13 @@ fn manifest_summary(
                 })
                 .collect()
         }),
-    })
+    }
 }
 
 fn load_result_snapshot(
     tx: &rusqlite::Transaction<'_>,
     run_id: &str,
-) -> Result<Option<ResultSnapshot>, Error> {
+) -> rusqlite::Result<Option<ResultSnapshot>> {
     tx.query_row(
         "SELECT coverage, versions, exclusions FROM run_results WHERE run_id = ?1",
         [run_id],
@@ -725,7 +1033,6 @@ fn load_result_snapshot(
         },
     )
     .optional()
-    .map_err(Error::from)
 }
 
 #[cfg(test)]

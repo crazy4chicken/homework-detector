@@ -6,6 +6,12 @@
 //! RPC, subprocess, pipe, JSONL, or serialized bridge; only local artifact file
 //! reads through the Python loaders are allowed.
 //!
+//! Encoder selection is explicit and closed through [`EncoderSpec`]: the
+//! historical synthetic hashing fixture loads through `load_encoder`, and the
+//! offline pretrained snapshot encoder loads through `load_pretrained_encoder`
+//! with its fixed model ID, revision, and expected artifact digest. There is no
+//! implicit default and no fallback between loaders or artifacts.
+//!
 //! Encoder calls are sliced into batches of [`ENCODE_BATCH_SIZE`] chunks (the
 //! final batch holds 1 through 16 chunks; zero chunks returns an empty ordered
 //! result with loaded artifact provenance without calling Python). Returned
@@ -106,6 +112,57 @@ impl ArtifactSpec {
     }
 }
 
+/// Explicit typed encoder selection naming the loader and artifact kind.
+///
+/// Selection is declarative and closed: there is no implicit default encoder
+/// and no fallback between the historical hashing fixture encoder and the
+/// offline pretrained snapshot encoder when loading, verification, or encoding
+/// fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncoderSpec {
+    /// Historical synthetic hashing fixture loaded through
+    /// `homework_model.load_encoder`.
+    Hashing(ArtifactSpec),
+    /// Offline pretrained snapshot loaded through
+    /// `homework_model.load_pretrained_encoder` with the fixed model ID,
+    /// revision, and expected artifact identity/digest.
+    Pretrained {
+        artifact: ArtifactSpec,
+        model_id: String,
+        revision: String,
+    },
+}
+
+impl EncoderSpec {
+    fn validate(&self) -> Result<(), ModelError> {
+        match self {
+            Self::Hashing(artifact) => artifact.validate(),
+            Self::Pretrained {
+                artifact,
+                model_id,
+                revision,
+            } => {
+                artifact.validate()?;
+                if model_id.is_empty() {
+                    return Err(ModelError::new(
+                        "invalid_model_id",
+                        "artifact",
+                        "model identifier is required",
+                    ));
+                }
+                if revision.is_empty() {
+                    return Err(ModelError::new(
+                        "invalid_revision",
+                        "artifact",
+                        "model revision is required",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Loaded and verified encoder artifact identity and parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncoderIdentity {
@@ -115,6 +172,10 @@ pub struct EncoderIdentity {
     pub normalization: String,
     pub pooling: String,
     pub dimension: usize,
+    /// Verified pretrained snapshot model revision when the tokenizer files
+    /// are co-versioned with the snapshot; `None` for the historical hashing
+    /// fixture encoder.
+    pub model_revision: Option<String>,
 }
 
 /// Whether a loaded scorer declares the frozen v1 feature contract.
@@ -199,18 +260,19 @@ impl fmt::Debug for EmbeddedModel {
 }
 
 impl EmbeddedModel {
-    /// Load only the shared encoder artifact from a local file through
-    /// `homework_model.load_encoder`, with expected SHA-256 verification and
-    /// returned identifier/hash checks.
-    pub fn load_encoder(encoder: ArtifactSpec) -> Result<Self, ModelError> {
+    /// Load only the explicitly selected encoder through its declared
+    /// `homework_model` loader, with expected digest and returned
+    /// identity/provenance verification. No scorer is required.
+    pub fn load_encoder(encoder: EncoderSpec) -> Result<Self, ModelError> {
         Self::load(encoder, None)
     }
 
-    /// Load the shared encoder and, when supplied, a scorer through the
-    /// concrete `homework_model` loaders. Interpreter initialization, import,
-    /// artifact hash/id verification, and returned identity checks happen
-    /// before any model call is possible.
-    pub fn load(encoder: ArtifactSpec, scorer: Option<ArtifactSpec>) -> Result<Self, ModelError> {
+    /// Load the explicitly selected encoder and, when supplied, a scorer
+    /// through their concrete `homework_model` loaders. Interpreter
+    /// initialization, import, artifact hash/id verification, returned
+    /// identity/provenance checks, and revision binding happen before any
+    /// model call is possible. There is no fallback between encoder kinds.
+    pub fn load(encoder: EncoderSpec, scorer: Option<ArtifactSpec>) -> Result<Self, ModelError> {
         encoder.validate()?;
         if let Some(spec) = &scorer {
             spec.validate()?;
@@ -341,7 +403,7 @@ impl EmbeddedModel {
 
     fn load_attached(
         py: Python<'_>,
-        encoder_spec: &ArtifactSpec,
+        encoder_spec: &EncoderSpec,
         scorer_spec: Option<&ArtifactSpec>,
     ) -> Result<Self, ModelError> {
         let runtime = read_runtime_identity(py).map_err(|error| map_setup_error(py, error))?;
@@ -354,6 +416,10 @@ impl EmbeddedModel {
                 "runtime",
                 "incompatible Python interpreter",
             ));
+        }
+
+        if matches!(encoder_spec, EncoderSpec::Pretrained { .. }) {
+            configure_pretrained_tqdm_lock(py)?;
         }
 
         let module = import_model(py).map_err(|_| {
@@ -371,8 +437,23 @@ impl EmbeddedModel {
             )
         })?;
 
-        let (encoder, encoder_identity) =
-            load_encoder_attached(py, &module, &model_error_base, encoder_spec)?;
+        let (encoder, encoder_identity) = match encoder_spec {
+            EncoderSpec::Hashing(spec) => {
+                load_encoder_attached(py, &module, &model_error_base, spec)?
+            }
+            EncoderSpec::Pretrained {
+                artifact,
+                model_id,
+                revision,
+            } => load_pretrained_encoder_attached(
+                py,
+                &module,
+                &model_error_base,
+                artifact,
+                model_id,
+                revision,
+            )?,
+        };
         let (scorer, scorer_identity) = match scorer_spec {
             Some(spec) => {
                 let (scorer, identity) =
@@ -526,10 +607,14 @@ impl ModelBoundary for EmbeddedModel {
             .map(|identity| identity.compatibility.is_v1_compatible())
             .unwrap_or(false);
         let runtime = &self.identity.runtime;
+        let pretrained = encoder.model_revision.is_some();
         ModelIdentity {
             encoder_id: encoder.artifact_id.clone(),
             encoder_sha256: encoder.artifact_sha256.clone(),
             encoder_version: encoder.version.clone(),
+            model_revision: encoder.model_revision.clone(),
+            preprocessing: pretrained.then(|| encoder.normalization.clone()),
+            pooling: pretrained.then(|| encoder.pooling.clone()),
             scorer: scorer.map(|identity| {
                 (
                     identity.artifact_id.clone(),
@@ -740,8 +825,195 @@ fn load_encoder_attached(
             normalization,
             pooling,
             dimension,
+            model_revision: None,
         },
     ))
+}
+
+/// Supply tqdm's public `set_lock` with a standard thread `RLock` before the
+/// first implicit default multiprocessing lock is constructed. Embedded
+/// single-process pretrained loading never needs a multiprocessing lock, and
+/// creating one would start a resource tracker backed by this native host
+/// executable.
+///
+/// Runs only for the embedded pretrained path, only when the embedded
+/// executable is this native host binary, and only when tqdm is importable
+/// and has no existing lock, preserving standalone Python and custom locks.
+/// Optional runtime failures remain owned by the subsequent loader call.
+fn configure_pretrained_tqdm_lock(py: Python<'_>) -> Result<(), ModelError> {
+    if !embedded_executable_matches_native(py)? {
+        return Ok(());
+    }
+    let Ok(tqdm_module) = PyModule::import(py, "tqdm") else {
+        return Ok(());
+    };
+    let Ok(tqdm_class) = tqdm_module.getattr("tqdm") else {
+        return Ok(());
+    };
+    let builtins =
+        PyModule::import(py, "builtins").map_err(|error| map_setup_error(py, error))?;
+    let has_existing_lock = builtins
+        .getattr("hasattr")
+        .and_then(|function| function.call1((&tqdm_class, "_lock")))
+        .and_then(|value| value.extract::<bool>())
+        .map_err(|error| map_setup_error(py, error))?;
+    if has_existing_lock {
+        return Ok(());
+    }
+    let Ok(threading) = PyModule::import(py, "threading") else {
+        return Ok(());
+    };
+    let Ok(set_lock) = tqdm_class.getattr("set_lock") else {
+        return Ok(());
+    };
+    let lock = threading
+        .getattr("RLock")
+        .and_then(|class| class.call0())
+        .map_err(|error| map_setup_error(py, error))?;
+    set_lock
+        .call1((lock,))
+        .map_err(|error| map_setup_error(py, error))?;
+    Ok(())
+}
+
+fn embedded_executable_matches_native(py: Python<'_>) -> Result<bool, ModelError> {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return Ok(false);
+    };
+    let sys = PyModule::import(py, "sys").map_err(|error| map_setup_error(py, error))?;
+    let executable = sys
+        .getattr("executable")
+        .ok()
+        .and_then(|value| value.extract::<String>().ok())
+        .filter(|value| !value.is_empty());
+    let Some(executable) = executable else {
+        return Ok(false);
+    };
+    let current = std::fs::canonicalize(&current_exe).unwrap_or(current_exe);
+    let embedded =
+        std::fs::canonicalize(&executable).unwrap_or_else(|_| PathBuf::from(&executable));
+    if cfg!(windows) {
+        Ok(embedded
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&current.to_string_lossy()))
+    } else {
+        Ok(embedded == current)
+    }
+}
+
+fn load_pretrained_encoder_attached(
+    py: Python<'_>,
+    module: &Bound<'_, PyModule>,
+    model_error_base: &Bound<'_, PyAny>,
+    spec: &ArtifactSpec,
+    model_id: &str,
+    revision: &str,
+) -> Result<(Py<PyAny>, EncoderIdentity), ModelError> {
+    let path = artifact_path_str(spec)?;
+    let expected_schema: String = module
+        .getattr("PRETRAINED_ENCODER_SCHEMA")
+        .and_then(|value| value.extract())
+        .map_err(|error| map_python_error(py, error, model_error_base))?;
+    let kwargs = PyDict::new(py);
+    kwargs
+        .set_item("model_id", model_id)
+        .map_err(|error| map_python_error(py, error, model_error_base))?;
+    kwargs
+        .set_item("revision", revision)
+        .map_err(|error| map_python_error(py, error, model_error_base))?;
+    kwargs
+        .set_item(
+            "expected_artifact_sha256",
+            spec.artifact_sha256.as_str(),
+        )
+        .map_err(|error| map_python_error(py, error, model_error_base))?;
+    let loader = module
+        .getattr("load_pretrained_encoder")
+        .map_err(|error| map_python_error(py, error, model_error_base))?;
+    let result = loader
+        .call((path,), Some(&kwargs))
+        .map_err(|error| map_python_error(py, error, model_error_base))?;
+
+    let artifact_id = required_pretrained_string_attr(&result, "artifact_id")?;
+    let artifact_sha256 = required_pretrained_string_attr(&result, "artifact_sha256")?;
+    if artifact_id != spec.artifact_id {
+        return Err(encoder_artifact_id_mismatch());
+    }
+    if artifact_sha256 != spec.artifact_sha256 {
+        return Err(encoder_artifact_hash_mismatch());
+    }
+
+    let returned_dimension = result
+        .getattr("dimension")
+        .ok()
+        .and_then(|value| value.extract::<usize>().ok())
+        .filter(|dimension| *dimension > 0)
+        .ok_or_else(invalid_pretrained_provenance)?;
+    let provenance = result
+        .getattr("provenance")
+        .map_err(|_| invalid_pretrained_provenance())?;
+    let schema = required_provenance_string(&provenance, "schema")?;
+    if schema != expected_schema {
+        return Err(invalid_pretrained_provenance());
+    }
+    let provenance_model_id = required_provenance_string(&provenance, "model_id")?;
+    if provenance_model_id != model_id {
+        return Err(pretrained_model_id_mismatch());
+    }
+    let model_revision = required_provenance_string(&provenance, "model_revision")?;
+    if model_revision != revision {
+        return Err(pretrained_revision_mismatch());
+    }
+    let provenance_dimension = provenance
+        .call_method1("get", ("dimension",))
+        .ok()
+        .and_then(|value| value.extract::<Option<usize>>().ok())
+        .flatten()
+        .filter(|dimension| *dimension > 0)
+        .ok_or_else(invalid_pretrained_provenance)?;
+    if provenance_dimension != returned_dimension {
+        return Err(invalid_pretrained_provenance());
+    }
+    let normalization = required_provenance_string(&provenance, "preprocessing")?;
+    let pooling = required_provenance_string(&provenance, "pooling")?;
+
+    Ok((
+        result.unbind(),
+        EncoderIdentity {
+            artifact_id,
+            artifact_sha256,
+            version: model_revision.clone(),
+            normalization,
+            pooling,
+            dimension: returned_dimension,
+            model_revision: Some(model_revision),
+        },
+    ))
+}
+
+fn required_pretrained_string_attr(
+    object: &Bound<'_, PyAny>,
+    name: &str,
+) -> Result<String, ModelError> {
+    object
+        .getattr(name)
+        .ok()
+        .and_then(|value| value.extract::<String>().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(invalid_pretrained_provenance)
+}
+
+fn required_provenance_string(
+    provenance: &Bound<'_, PyAny>,
+    key: &str,
+) -> Result<String, ModelError> {
+    provenance
+        .call_method1("get", (key,))
+        .ok()
+        .and_then(|value| value.extract::<Option<String>>().ok())
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(invalid_pretrained_provenance)
 }
 
 fn load_scorer_attached(
@@ -1089,6 +1361,30 @@ fn encoder_artifact_hash_mismatch() -> ModelError {
         "artifact_hash_mismatch",
         "artifact",
         "encoder returned a different artifact hash",
+    )
+}
+
+fn invalid_pretrained_provenance() -> ModelError {
+    ModelError::new(
+        "invalid_pretrained_provenance",
+        "artifact",
+        "pretrained encoder provenance is missing or malformed",
+    )
+}
+
+fn pretrained_model_id_mismatch() -> ModelError {
+    ModelError::new(
+        "pretrained_model_id_mismatch",
+        "artifact",
+        "pretrained encoder returned a different model identifier",
+    )
+}
+
+fn pretrained_revision_mismatch() -> ModelError {
+    ModelError::new(
+        "pretrained_revision_mismatch",
+        "artifact",
+        "pretrained encoder returned a different model revision",
     )
 }
 
