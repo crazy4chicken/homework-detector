@@ -39,7 +39,7 @@ flowchart TD
 
 ### 4. 服务契约
 
-- 服务端生成的 OpenAPI 3.1 契约是 HTTP 接口、请求与响应结构、状态码和错误格式的唯一权威，覆盖公开健康检查与契约文档、账号与会话管理以及检测批次操作
+- 服务端生成的 OpenAPI 3.1 契约是 HTTP 接口、请求与响应结构、状态码和错误格式的唯一权威，覆盖公开健康检查与契约文档、账号与会话管理以及检测批次操作；检测错误响应中的可选 `ErrorDiagnostic` 诊断结构及其允许值也以该生成契约中的定义为准
 - `export-openapi` 在内存中重新生成契约并只写入标准输出，不打开或创建数据库；公开 API 参考直接消费该输出，不单独保存 JSON/YAML 契约文件
 - 可选类型生成仅消费服务器端生成的 OpenAPI 3.1 输出
 
@@ -117,7 +117,7 @@ cargo run --quiet --bin server -- --bind 127.0.0.1:8080 --db ./server.sqlite3
 ```
 
 - `--bind` 必须指定回环地址与端口。
-- 数据库默认是启动目录下的 `server.sqlite3`；`--db <path>` 可覆盖。运行时首次启动新数据库会初始化表结构；已有数据库没有迁移，结构不兼容时会直接失败而不是改写。
+- 数据库默认是启动目录下的 `server.sqlite3`；`--db <path>` 可覆盖。契约使用全新且不兼容的 SQLite 结构：首次启动新路径（数据库不存在）时会初始化表结构；没有迁移与向后兼容，已有旧数据库或其他不兼容数据库会在打开时被拒绝并保持原样，服务端不会删除、截断、覆盖或清空它。遇到旧数据库时，请改用新的 `--db <path>` 路径启动。
 - 可选 `--web-dir <path>` 用于同源提供构建后的静态 WebUI 资源，与本地数据库分开，且不会新增或改变任何 API 操作。静态服务不跟随或提供符号链接或硬链接（链接计数大于一），只提供位于配置目录内的普通单链接文件，绝不提供 SQLite 数据库及其 sidecar（如 `-wal`、`-shm`、`-journal`）或任何 `.bootstrap`、归属/待清理文件。数据库初始化或开始服务前，如果数据库路径、SQLite sidecar、相邻 `<db>.bootstrap` 或 bootstrap 归属/待清理文件位于或与 `--web-dir` 重叠，服务端会直接失败，不进行初始化或提供服务。
 - `cargo run --quiet --bin export-openapi` 只向标准输出打印契约 JSON，不打开或创建数据库，也不写入契约文件。
 
@@ -156,14 +156,14 @@ server user delete --db <path> <file|->
   ```
 
 - 成功时 `create`、`get`、`update` 输出单个安全 `User` JSON（只含 `user_id`、`username`、`role`、`enabled`），`list` 输出按用户名稳定升序排列的 `User` 数组，`delete` 输出 `deleted`，`reset-password` 输出 `password reset`；失败时退出码为 1 并在标准错误输出单行脱敏信息（`invalid input`、`storage error` 或策略码如 `last_admin`、`username_taken`、`not_found`），用法错误退出码为 2（`usage error`）。
-- `create` 会在数据库不存在时初始化新数据库（包括用户名为 `admin` 的初始管理员与 `<db>.bootstrap`）；其他子命令需要已有数据库。具体输入字段与 API 语义一致，以服务端契约和[公开 API 参考](/api/)为准。
+- `create` 会在数据库不存在时初始化新数据库（包括用户名为 `admin` 的初始管理员与 `<db>.bootstrap`）；其他子命令需要已有数据库。旧或结构不兼容的数据库同样会被拒绝并保持原样，不会迁移或覆盖；请为 CLI 使用新的 `--db <path>` 路径。具体输入字段与 API 语义一致，以服务端契约和[公开 API 参考](/api/)为准。
 
 ### 角色、访问与错误语义
 
 - 公开角色为 `admin` 与 `member`。账号管理接口仅管理员可用；非管理员的有效会话返回 `403 insufficient_role`。
 - 任何已启用的账号都可以创建运行并成为运行所有者；运行、覆盖范围、配对、证据与审查只对所有者或管理员开放。既非所有者也不是管理员的成员会收到与资源不存在相同的 `404 not_found`，不会得知资源是否存在；失去所有者的历史运行仅管理员可访问。
 - 删除账号是物理删除：`user_id` 永久退役且不再复用，用户名可在删除后重新使用，但历史运行、审查与审计记录保留且不会转移给复用该用户名的新账号。服务端与 CLI 都拒绝删除、降级或禁用最后一个已启用的管理员（`409 last_admin`），并拒绝重复用户名（`409 username_taken`）。
-- 所有接口使用统一的脱敏 `ErrorResponse` 信封，包含错误码、`request_id` 与可选字段错误，不暴露密码、令牌、SQL、异常文本或文件或数据库路径。`401 unauthenticated` 用于缺少、过期、无效或已失效的会话，登录时在有效值域内但凭据不匹配也返回同一响应；用户名或密码不符合值域时为 `422 validation_failed`。`400 malformed_request`、`404 not_found`、`413 request_too_large` 与 `422 validation_failed` 分别表示请求语法或结构错误、目标不存在或不可见、请求体超过限制（64 MiB）以及值域或语义校验失败；`500 internal_error` 只返回脱敏信息与关联 ID。逐操作状态码以[公开 API 参考](/api/)为准。
+- 所有接口使用统一的脱敏 `ErrorResponse` 信封，包含错误码、`request_id` 与可选字段错误，不暴露密码、令牌、SQL、异常文本或文件或数据库路径。检测操作的 `500`（`internal_error` 或 `core_output_invalid`）以及持久化的失败运行响应会在 `error.diagnostic` 中携带封闭的 `ErrorDiagnostic` 元数据：只包含允许列表中的 `stage`、`cause`、`invariant`（仅 `core_output_invalid` 时存在）、`retryable` 以及已知时的 `run_id`、`pair_id` 关联标识，不包含提交内容、异常文本、SQL、文件路径或凭据；`retryable` 仅表示该失败是否可重试，不授权自动重试。所有 `4xx`、账号操作、非检测操作及其他成功响应都不包含 `diagnostic`；失败运行的 `200` `RunDetail` 仅在其嵌套 `failure` 错误响应中携带该字段。`401 unauthenticated` 用于缺少、过期、无效或已失效的会话，登录时在有效值域内但凭据不匹配也返回同一响应；用户名或密码不符合值域时为 `422 validation_failed`。`400 malformed_request`、`404 not_found`、`413 request_too_large` 与 `422 validation_failed` 分别表示请求语法或结构错误、目标不存在或不可见、请求体超过限制（64 MiB）以及值域或语义校验失败。逐操作状态码、错误字段与诊断允许值以[公开 API 参考](/api/)中的生成契约为准。
 
 ### 批次与分页约定
 
