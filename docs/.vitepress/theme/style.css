@@ -1,0 +1,501 @@
+/* Global brand palette: teal to azure, readable on white and dark. */
+:root {
+  --vp-c-brand-1: #095c6b;
+  --vp-c-brand-2: #0b6a79;
+  --vp-c-brand-3: #0c7a88;
+  --vp-c-brand-soft: rgba(12, 122, 136, 0.13);
+
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-bg: #0c7a88;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: #0a6976;
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: #ffffff;
+  --vp-button-brand-active-bg: #085963;
+
+  --vp-button-alt-border: rgba(12, 122, 136, 0.26);
+  --vp-button-alt-text: #094e5b;
+  --vp-button-alt-bg: rgba(12, 122, 136, 0.08);
+  --vp-button-alt-hover-border: rgba(12, 122, 136, 0.42);
+  --vp-button-alt-hover-text: #073c46;
+  --vp-button-alt-hover-bg: rgba(12, 122, 136, 0.14);
+  --vp-button-alt-active-border: rgba(12, 122, 136, 0.52);
+  --vp-button-alt-active-text: #062f37;
+  --vp-button-alt-active-bg: rgba(12, 122, 136, 0.19);
+}
+
+.dark {
+  --vp-c-brand-1: #5eead4;
+  --vp-c-brand-2: #2dd4bf;
+  --vp-c-brand-3: #0e7490;
+  --vp-c-brand-soft: rgba(45, 212, 191, 0.14);
+
+  --vp-button-brand-border: rgba(94, 234, 212, 0.26);
+  --vp-button-brand-text: #f0fdfa;
+  --vp-button-brand-bg: #0e7490;
+  --vp-button-brand-hover-border: rgba(94, 234, 212, 0.42);
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: #0c677f;
+  --vp-button-brand-active-border: rgba(94, 234, 212, 0.5);
+  --vp-button-brand-active-text: #ffffff;
+  --vp-button-brand-active-bg: #0a596e;
+
+  --vp-button-alt-border: rgba(94, 234, 212, 0.24);
+  --vp-button-alt-text: #ccfbf1;
+  --vp-button-alt-bg: rgba(45, 212, 191, 0.08);
+  --vp-button-alt-hover-border: rgba(94, 234, 212, 0.42);
+  --vp-button-alt-hover-text: #f0fdfa;
+  --vp-button-alt-hover-bg: rgba(45, 212, 191, 0.14);
+  --vp-button-alt-active-border: rgba(94, 234, 212, 0.52);
+  --vp-button-alt-active-text: #ffffff;
+  --vp-button-alt-active-bg: rgba(45, 212, 191, 0.2);
+}
+
+/* Home hero: gradient title, layered blooms and soft wash behind the illustration. */
+.review-home {
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(
+    112deg,
+    #0a6b6e 0%,
+    #0c7a88 34%,
+    #1e63c6 72%,
+    #2563eb 100%
+  );
+  --vp-home-hero-image-background-image:
+    radial-gradient(circle at 32% 30%, rgba(20, 184, 166, 0.55), transparent 62%),
+    radial-gradient(circle at 68% 66%, rgba(59, 130, 246, 0.5), transparent 64%);
+  --vp-home-hero-image-filter: blur(44px);
+}
+
+.dark .review-home {
+  --vp-home-hero-name-background: linear-gradient(
+    112deg,
+    #5eead4 0%,
+    #38bdf8 50%,
+    #60a5fa 100%
+  );
+  --vp-home-hero-image-background-image:
+    radial-gradient(circle at 32% 30%, rgba(45, 212, 191, 0.42), transparent 62%),
+    radial-gradient(circle at 68% 66%, rgba(96, 165, 250, 0.4), transparent 64%);
+  --vp-home-hero-image-filter: blur(48px);
+}
+
+.review-home .VPHome {
+  overflow-x: clip;
+}
+
+.review-home .VPHomeHero {
+  position: relative;
+  isolation: isolate;
+}
+
+.review-home .VPHomeHero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(48rem 26rem at 14% 12%, rgba(20, 184, 166, 0.12), transparent 68%),
+    radial-gradient(44rem 24rem at 86% 20%, rgba(59, 130, 246, 0.12), transparent 70%),
+    linear-gradient(180deg, rgba(240, 253, 250, 0.5), transparent 78%);
+}
+
+.dark .review-home .VPHomeHero::before {
+  background:
+    radial-gradient(48rem 26rem at 14% 12%, rgba(45, 212, 191, 0.13), transparent 68%),
+    radial-gradient(44rem 24rem at 86% 20%, rgba(96, 165, 250, 0.14), transparent 70%),
+    linear-gradient(180deg, rgba(15, 23, 42, 0.32), transparent 78%);
+}
+
+.review-home .VPHomeHero > .container {
+  position: relative;
+  z-index: 1;
+}
+
+.review-home .VPHomeHero .image-container::before,
+.review-home .VPHomeHero .image-container::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 0;
+  width: clamp(220px, 62vw, 340px);
+  height: clamp(220px, 62vw, 340px);
+  border-radius: 50%;
+  filter: blur(38px);
+  pointer-events: none;
+}
+
+.review-home .VPHomeHero .image-container::before {
+  background: radial-gradient(circle, rgba(20, 184, 166, 0.4), transparent 68%);
+  animation: review-bloom-a 16s ease-in-out infinite;
+}
+
+.review-home .VPHomeHero .image-container::after {
+  background: radial-gradient(circle, rgba(59, 130, 246, 0.36), transparent 68%);
+  animation: review-bloom-b 19s ease-in-out infinite;
+}
+
+.dark .review-home .VPHomeHero .image-container::before {
+  background: radial-gradient(circle, rgba(45, 212, 191, 0.3), transparent 68%);
+}
+
+.dark .review-home .VPHomeHero .image-container::after {
+  background: radial-gradient(circle, rgba(96, 165, 250, 0.3), transparent 68%);
+}
+
+@keyframes review-bloom-a {
+  0%,
+  100% {
+    transform: translate(-76%, -64%) scale(0.96);
+  }
+  50% {
+    transform: translate(-76%, -64%) scale(1.06);
+  }
+}
+
+@keyframes review-bloom-b {
+  0%,
+  100% {
+    transform: translate(-24%, -36%) scale(1.04);
+  }
+  50% {
+    transform: translate(-24%, -36%) scale(0.94);
+  }
+}
+
+.review-home .VPHomeHero .image-container .image-bg {
+  z-index: 1;
+}
+
+.review-home .VPHomeHero .image-src {
+  z-index: 2;
+  filter: drop-shadow(0 18px 28px rgba(10, 87, 105, 0.16));
+}
+
+.dark .review-home .VPHomeHero .image-src {
+  filter: drop-shadow(0 20px 30px rgba(0, 0, 0, 0.5));
+}
+
+.review-home .VPHomeHero .VPButton {
+  transition:
+    transform 0.2s ease,
+    color 0.25s,
+    border-color 0.25s,
+    background-color 0.25s,
+    box-shadow 0.25s;
+}
+
+.review-home .VPHomeHero .VPButton.brand {
+  box-shadow:
+    0 10px 24px -14px rgba(12, 122, 136, 0.7),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.review-home .VPHomeHero .VPButton.brand:hover {
+  transform: translateY(-1px);
+  box-shadow:
+    0 14px 30px -14px rgba(12, 122, 136, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.review-home .VPHomeHero .VPButton.brand:active {
+  transform: translateY(0);
+}
+
+.dark .review-home .VPHomeHero .VPButton.brand {
+  box-shadow:
+    0 12px 26px -16px rgba(45, 212, 191, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+@media (max-width: 959px) {
+  .review-home .VPHomeHero .image {
+    margin: -24px 0 4px;
+  }
+
+  .review-home .VPHomeHero .image-container {
+    width: clamp(14rem, 68vw, 20rem);
+    height: clamp(14rem, 68vw, 20rem);
+  }
+
+  .review-home .VPHomeHero .image-bg {
+    width: 72%;
+    height: 72%;
+  }
+
+  .review-home .VPHomeHero .image-src {
+    max-width: 78%;
+    max-height: 78%;
+  }
+
+  .review-home .VPHomeHero .image-container::before,
+  .review-home .VPHomeHero .image-container::after {
+    filter: blur(30px);
+  }
+}
+
+/* Home feature cards: three glass panels with thin illuminated borders and teal/blue accents. */
+.review-home .VPHomeFeatures {
+  position: relative;
+  isolation: isolate;
+}
+
+.review-home .VPHomeFeatures::before {
+  content: '';
+  position: absolute;
+  inset: -28px 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(34rem 18rem at 18% 34%, rgba(20, 184, 166, 0.1), transparent 70%),
+    radial-gradient(34rem 18rem at 82% 66%, rgba(59, 130, 246, 0.1), transparent 72%);
+}
+
+.dark .review-home .VPHomeFeatures::before {
+  background:
+    radial-gradient(34rem 18rem at 18% 34%, rgba(45, 212, 191, 0.11), transparent 70%),
+    radial-gradient(34rem 18rem at 82% 66%, rgba(96, 165, 250, 0.13), transparent 72%);
+}
+
+.review-home .VPHomeFeatures > .container {
+  position: relative;
+  z-index: 1;
+}
+
+.review-home .VPHomeFeatures .VPFeature {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid rgba(12, 122, 136, 0.22);
+  border-radius: 16px;
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.88),
+    rgba(238, 250, 250, 0.72) 56%,
+    rgba(240, 247, 255, 0.78)
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 14px 34px -28px rgba(10, 87, 105, 0.45);
+  backdrop-filter: blur(16px) saturate(1.15);
+  -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  transition:
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.28s ease,
+    box-shadow 0.28s ease;
+}
+
+.review-home .VPHomeFeatures .VPFeature::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--review-accent-from, #14b8a6) 18%,
+    var(--review-accent-to, #3b82f6) 82%,
+    transparent
+  );
+  opacity: 0.78;
+  transition: opacity 0.28s ease;
+}
+
+.review-home .VPHomeFeatures .item:nth-child(1) .VPFeature {
+  --review-accent-from: #14b8a6;
+  --review-accent-to: #0ea5e9;
+}
+
+.review-home .VPHomeFeatures .item:nth-child(2) .VPFeature {
+  --review-accent-from: #0ea5e9;
+  --review-accent-to: #3b82f6;
+}
+
+.review-home .VPHomeFeatures .item:nth-child(3) .VPFeature {
+  --review-accent-from: #2dd4bf;
+  --review-accent-to: #2563eb;
+}
+
+.dark .review-home .VPHomeFeatures .VPFeature {
+  border-color: rgba(94, 234, 212, 0.18);
+  background: linear-gradient(
+    155deg,
+    rgba(28, 46, 52, 0.78),
+    rgba(22, 32, 42, 0.66) 56%,
+    rgba(22, 35, 54, 0.72)
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 18px 40px -28px rgba(0, 0, 0, 0.8);
+}
+
+.review-home .VPHomeFeatures .VPFeature.link:hover {
+  transform: translateY(-4px);
+  border-color: rgba(12, 122, 136, 0.44);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 18px 38px -24px rgba(10, 87, 105, 0.5),
+    0 4px 18px -10px rgba(37, 99, 235, 0.22);
+}
+
+.review-home .VPHomeFeatures .VPFeature.link:hover::before {
+  opacity: 1;
+}
+
+.dark .review-home .VPHomeFeatures .VPFeature.link:hover {
+  border-color: rgba(94, 234, 212, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 20px 42px -26px rgba(0, 0, 0, 0.85),
+    0 0 26px -12px rgba(45, 212, 191, 0.32);
+}
+
+.review-home .VPHomeFeatures .VPFeature .box {
+  padding: 26px 24px 24px;
+}
+
+.review-home .VPHomeFeatures .VPFeature .title {
+  font-size: 17px;
+  line-height: 1.5;
+}
+
+.review-home .VPHomeFeatures .VPFeature .details {
+  line-height: 1.75;
+  font-weight: 400;
+}
+
+/* Home introduction and guide links: match the feature cards' 1152px content box and outer gutters. */
+.review-home .VPHome > .vp-doc.container {
+  max-width: calc(1152px + 48px);
+  margin: 24px auto 0;
+  padding: 0 24px;
+}
+
+@media (min-width: 640px) {
+  .review-home .VPHome > .vp-doc.container {
+    max-width: calc(1152px + 96px);
+    padding: 0 48px;
+  }
+}
+
+@media (min-width: 960px) {
+  .review-home .VPHome > .vp-doc.container {
+    max-width: calc(1152px + 128px);
+    padding: 0 64px;
+  }
+}
+
+.review-home .VPHome > .vp-doc.container h2 {
+  border-top-color: transparent;
+  font-size: 22px;
+  line-height: 1.5;
+}
+
+.review-home .VPHome > .vp-doc.container h2::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(20, 184, 166, 0.5),
+    rgba(59, 130, 246, 0.35) 55%,
+    transparent 92%
+  );
+}
+
+.dark .review-home .VPHome > .vp-doc.container h2::before {
+  background: linear-gradient(
+    90deg,
+    rgba(94, 234, 212, 0.4),
+    rgba(96, 165, 250, 0.32) 55%,
+    transparent 92%
+  );
+}
+
+.review-home .VPHome > .vp-doc.container p {
+  line-height: 1.85;
+}
+
+.review-home .VPHome > .vp-doc.container > ul {
+  margin: 18px 0;
+  padding-left: 0;
+  list-style: none;
+}
+
+.review-home .VPHome > .vp-doc.container > ul > li {
+  position: relative;
+  margin: 0;
+  padding: 11px 0 11px 20px;
+  line-height: 1.75;
+  border-bottom: 1px solid rgba(12, 122, 136, 0.12);
+}
+
+.dark .review-home .VPHome > .vp-doc.container > ul > li {
+  border-bottom-color: rgba(94, 234, 212, 0.13);
+}
+
+.review-home .VPHome > .vp-doc.container > ul > li:last-child {
+  border-bottom-color: transparent;
+}
+
+.review-home .VPHome > .vp-doc.container > ul > li::before {
+  content: '';
+  position: absolute;
+  top: calc(11px + 0.875em);
+  left: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #14b8a6, #3b82f6);
+  transform: translateY(-50%);
+  opacity: 0.8;
+}
+
+.review-home .VPHome > .vp-doc.container a:not(.header-anchor) {
+  color: var(--vp-c-brand-1);
+  text-decoration-color: rgba(12, 122, 136, 0.35);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition:
+    color 0.2s ease,
+    text-decoration-color 0.2s ease;
+}
+
+.dark .review-home .VPHome > .vp-doc.container a:not(.header-anchor) {
+  text-decoration-color: rgba(94, 234, 212, 0.4);
+}
+
+.review-home .VPHome > .vp-doc.container a:not(.header-anchor):hover {
+  color: var(--vp-c-brand-2);
+  text-decoration-color: currentColor;
+}
+
+.review-home .VPHome > .vp-doc.container > ul > li > a {
+  font-weight: 600;
+}
+
+/* Focus visibility and reduced motion for home interactivity. */
+.review-home .VPHome :is(a, button):focus-visible {
+  outline: 2px solid var(--vp-c-brand-2);
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .review-home .VPHomeHero .image-container::before,
+  .review-home .VPHomeHero .image-container::after {
+    animation: none;
+  }
+
+  .review-home .VPHomeHero .VPButton.brand:hover,
+  .review-home .VPHomeFeatures .VPFeature.link:hover {
+    transform: none;
+  }
+}
