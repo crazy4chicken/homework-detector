@@ -1,0 +1,75 @@
+{
+  "schema": "homework-model.lora-training-config-registration/1",
+  "status": "proposed; structural synthetic tests only; awaiting maintainer confirmation and M2 grouped split lock before any real formal LoRA run",
+  "owner": "A (model)",
+  "requirement": "REQ-044",
+  "scope": "candidate comparison arm qwen3-embedding-0.6b+lora; not a deployment decision or effectiveness claim",
+  "base": {
+    "model_id": "Qwen/Qwen3-Embedding-0.6B",
+    "snapshot_revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "tokenizer": "pinned in the same local snapshot; left padding",
+    "max_tokens": 32768,
+    "pooling": "l2-normalized-last-token-left-padding-v1",
+    "preprocessing": "frozen-nfkc-casefold-whitespace-v1-no-instruction",
+    "weights": "frozen float32 base; only PEFT LoRA parameters trainable"
+  },
+  "training_data": {
+    "split": "inner-train partition of the locked train split only; component-disjoint inner validation never used for fitting",
+    "eligible_labels": "copying_positive = 1; shared_source_negative, permitted_collaboration_negative, unrelated_negative = 0; uncertain excluded",
+    "exclusions": "uncertain, empty normalized content, synthetic in inner-validation component; the same training data version, labels, and exclusions must be recorded for the frozen-base control and LoRA arm",
+    "calibration_and_test": "never used for training, validation, or selection",
+    "recorded_version": "training_data_sha256, inner-validation partition_sha256, and protocol_sha256 in the frozen adapter provenance"
+  },
+  "training": {
+    "schema": "homework-model.lora-training-config/1",
+    "peft_task_type": "FEATURE_EXTRACTION",
+    "rank": 8,
+    "alpha": 16.0,
+    "dropout": 0.0,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj"
+    ],
+    "bias": "none",
+    "init_lora_weights": true,
+    "optimizer": "AdamW",
+    "optimizer_scheduler": "constant",
+    "learning_rate": 0.0001,
+    "weight_decay": 0.01,
+    "epochs": 3,
+    "batch_size_pairs": 4,
+    "gradient_accumulation_steps": 1,
+    "max_grad_norm": 1.0,
+    "seed": 42,
+    "objective": "symmetric-cosine-bce-v1",
+    "objective_description": "symmetric binary cross-entropy with logits over similarity_scale * max cosine similarity between left/right chunk embeddings; both sides encoded by the same shared adapter",
+    "similarity_scale": 10.0,
+    "torch_dtype": "float32",
+    "compute_cost_recorded": "training_wall_seconds, optimizer_steps, epochs, trainable_parameters, total_parameters, device, torch/transformers/peft versions",
+    "chunk_scalars": 256,
+    "chunk_overlap": 64,
+    "chunk_batch_size": 16,
+    "not_recorded_in_this_file": "no formal training was run; per-run wall time is recorded in the returned LoraTrainingResult compute_cost, not in the deterministic frozen adapter provenance, and is not preregistered as a result"
+  },
+  "encoder_artifact": {
+    "adapter_files": [
+      "adapter_config.json",
+      "adapter_model.safetensors",
+      "homework_model_lora_provenance.json"
+    ],
+    "adapter_id_prefix": "homework-model-lora-adapter@",
+    "adapter_identity": "sha256 of canonical file manifest over adapter_config.json (sorted target_modules) and adapter_model.safetensors; adapter_artifact_id = prefix + adapter_sha256",
+    "composed_identity": "encoder_artifact_id = base_artifact_id + '+' + adapter_artifact_id; encoder_artifact_sha256 hashes schema plus base/adapter/config/training-data provenance"
+  },
+  "comparison_control": {
+    "matched_frozen_base": "same pinned base model/tokenizer/preprocessing/pooling, same inner-train rows/labels/exclusions, same evaluation protocol, and same fixed symmetric scorer recipe; no adapter",
+    "selection": "validation AP then matched frozen inference cost then stable candidate ID per model/evaluation-protocol.md; calibration and test never used",
+    "deployment": "optional; not decided by this file"
+  },
+  "structural_evidence_only": {
+    "tests": "model/tests/test_lora_training.py exercises dependency-free config/boundary checks and, only with the optional lora runtime plus a local tiny or pinned snapshot, LoRA forward/backward, adapter persistence and reload",
+    "not_claimed": "no real-data LoRA formal training, no matched frozen-base comparison, no real AP, no frozen inference-cost measurement, no M3 selection, no calibration or handoff"
+  }
+}

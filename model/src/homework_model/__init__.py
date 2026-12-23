@@ -54,6 +54,17 @@ from .errors import (
 )
 from .exclusions import EXCLUSION_REASONS, empty_exclusion_counts, validate_evaluation_inputs
 from .handoff import verify_frozen_package
+from .lora import (
+    LORA_ADAPTER_ID_PREFIX,
+    LORA_ADAPTER_PROVENANCE_SCHEMA,
+    LORA_TRAINING_CONFIG_SCHEMA,
+    LoraEncoder,
+    LoraTrainingConfig,
+    LoraTrainingExample,
+    LoraTrainingResult,
+    load_lora_encoder,
+    train_lora_adapter,
+)
 from .evaluation import (
     ABLATION_FAMILIES,
     EVALUATOR_VERSION,
@@ -136,6 +147,13 @@ __all__ = [
     "Label",
     "LinearScorer",
     "LinearTrainer",
+    "LORA_ADAPTER_ID_PREFIX",
+    "LORA_ADAPTER_PROVENANCE_SCHEMA",
+    "LORA_TRAINING_CONFIG_SCHEMA",
+    "LoraEncoder",
+    "LoraTrainingConfig",
+    "LoraTrainingExample",
+    "LoraTrainingResult",
     "MIN_GROUPS",
     "MIN_NEGATIVES",
     "MIN_POSITIVES",
@@ -176,12 +194,14 @@ __all__ = [
     "load_calibration_report",
     "load_encoder",
     "load_inference_cost_measurement",
+    "load_lora_encoder",
     "load_pretrained_encoder",
     "load_verified_calibration",
     "simple_encoder",
     "measure_inference_cost",
     "save_inference_cost_measurement",
     "select_deployment_candidate",
+    "train_lora_adapter",
     "verify_frozen_package",
     "verify_frozen_threshold",
     "empty_exclusion_counts",
