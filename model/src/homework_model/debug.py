@@ -971,6 +971,11 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser.add_argument("--artifacts", default=None)
     smoke_parser = subparsers.add_parser("smoke", help="run structural encoder smoke on a pilot package")
     smoke_parser.add_argument("--package", required=True)
+    smoke_parser.add_argument(
+        "--device",
+        default="auto",
+        help="device selector: auto (CUDA > MPS > CPU), cpu, cuda, or mps",
+    )
     smoke_encoder_group = smoke_parser.add_mutually_exclusive_group()
     smoke_encoder_group.add_argument("--artifacts", default=None)
     smoke_encoder_group.add_argument(
@@ -1030,7 +1035,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             resolver = PilotPackageResolver(args.package)
             result = run_encoder_smoke(
-                resolver, artifact_dir=args.artifacts, pretrained_encoder=args.pretrained_encoder
+                resolver,
+                artifact_dir=args.artifacts,
+                pretrained_encoder=args.pretrained_encoder,
+                device=args.device,
             )
         except (OSError, json.JSONDecodeError, ModelError) as exc:
             code = exc.code if isinstance(exc, ModelError) else "invalid_smoke_input"

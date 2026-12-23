@@ -35,7 +35,9 @@ use crate::evidence::{EvidenceSpanPair, Side, validate_evidence_batch};
 use crate::groups::{PairObservation as GroupPairObservation, analyze_groups};
 use crate::input::{CandidateSignal, DetectionScope, Exclusion, RunInput, RunManifest};
 use crate::lexical::{LexicalMatch, PreparedFile, PreparedSubmission, compare_prepared};
-use crate::model::{Chunk, ModelBoundary, ModelError, ModelIdentity};
+use crate::model::{
+    Chunk, ModelBoundary, ModelError, ModelIdentity, is_resolved_runtime_device,
+};
 use crate::pairs;
 use crate::policy::{
     ArtifactProvenance, CalibrationInput, CalibrationStratum, FeatureEvaluation,
@@ -1441,6 +1443,7 @@ fn verified_model_artifacts(
         version: identity.encoder_version.clone(),
         preprocessing: identity.preprocessing.clone(),
         pooling: identity.pooling.clone(),
+        device: identity.device.clone(),
     };
     let scorer = identity
         .scorer
@@ -1452,6 +1455,7 @@ fn verified_model_artifacts(
             version: version.clone(),
             preprocessing: None,
             pooling: None,
+            device: None,
         });
     Ok(Some(VerifiedModel {
         identity,
@@ -1499,6 +1503,14 @@ fn validate_model_identity(
             ));
         }
     }
+    if let Some(device) = &identity.device {
+        if !is_resolved_runtime_device(device) {
+            return Err(pipeline_error(
+                "model_identity_invalid",
+                "loaded encoder resolved runtime device is invalid",
+            ));
+        }
+    }
     if let Some(model_revision) = &identity.model_revision {
         if model_revision.is_empty() {
             return Err(pipeline_error(
@@ -1518,6 +1530,17 @@ fn validate_model_identity(
                 "pretrained encoder identity is missing preprocessing or pooling metadata",
             ));
         }
+        if identity.device.is_none() {
+            return Err(pipeline_error(
+                "model_identity_invalid",
+                "pretrained encoder identity is missing its resolved runtime device",
+            ));
+        }
+    } else if identity.device.is_some() {
+        return Err(pipeline_error(
+            "model_identity_invalid",
+            "non-pretrained encoder identity must not carry a pretrained runtime device",
+        ));
     }
     match &identity.scorer {
         Some((id, sha, version)) => {
@@ -1594,6 +1617,7 @@ fn artifact_from_provenance(
         version: provenance.version.clone(),
         preprocessing: None,
         pooling: None,
+        device: None,
     }
 }
 

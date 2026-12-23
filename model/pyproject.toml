@@ -13,6 +13,13 @@ pretrained = [
     "torch==2.16.0",
     "transformers==5.27.1",
 ]
+lora = [
+    "torch==2.16.0",
+    "transformers==5.27.1",
+    "peft==0.22.0",
+    "accelerate==1.16.0",
+    "safetensors==0.8.0",
+]
 
 [project.scripts]
 homework-model = "homework_model.debug:main"

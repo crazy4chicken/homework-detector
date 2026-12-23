@@ -7,6 +7,7 @@
 - **共享编码器**：正式部署使用离线的共享预训练神经编码器处理文本、代码和混合内容，`Qwen3-Embedding-0.6B` 是首选基线候选，仅经受控对比替换；基座权重、tokenizer、预处理、池化和部署时使用的适配器均以标识与内容哈希固定。同一产物同向编码配对两侧；不部署适配器时仍是合规的版本化预训练编码器。
 - **训练与选型**：LoRA 微调是训练期必经对照臂，与相同基座权重、`train` 数据与排除项、评估协议和 scorer 配方绑定的冻结基座对照比较。选型只使用锁定 `train` 划分上按 `component_id` 互不交叉的内部验证：先取验证 AP 最高者；AP 相同则取预注册匹配协议下冻结记录中的中位端到端推理延迟（`ms/pair`）更低者；仍相同按稳定候选 ID 决定。calibration 和 test 不参与拟合、调参或选型；缺失或不匹配的推理成本记录不能用于打破 AP 平局。
 - **本地选型协议组件**：`SelectionProtocol`、`build_inner_validation_partition`、`measure_inference_cost`/`save_inference_cost_measurement`/`load_inference_cost_measurement` 与 `select_deployment_candidate` 提供可复现的预注册规则、按 `component_id` 分组的内部训练/验证划分、成本测量记录和确定性选型决策。这些接口只在合成数据测试和结构校验中验证；当前没有在真实数据上执行训练、拟合、LoRA 或正式选型。
+- **本地 LoRA 微调训练臂**：`train_lora_adapter`、`load_lora_encoder` 与 `LoraEncoder` 提供可选的离线 PEFT LoRA 微调、标准化适配器溯源与重新加载：基座权重保持冻结，仅 LoRA 参数可训练；只接受属于 `train` 锁定内部训练分区的类型化样本，拒绝内部验证、calibration 与 test 行。保存的适配器以规范化配置与权重文件的内容哈希定址，随 `Qwen3-Embedding-0.6B` 快照一起构成版本化共享编码器，并通过同一编码路径应用于全部内容。训练配置草案见 [configs/lora-training-config.json](configs/lora-training-config.json)，需经维护者确认；仅在微型本地合成快照上验证了前向/反向、确定性重复、保存与离线重载结构，**尚未执行任何真实数据上的 LoRA 训练、matched frozen-base 对比或正式选型**。可选依赖组 `lora` 固定 `torch==2.16.0`、`transformers==5.27.1`、`peft==0.22.0`、`accelerate==1.16.0`、`safetensors==0.8.0`；默认安装与运行不依赖这些包。
 - **校准与评估**：选定模型后，scorer 仅在 `train` 上拟合，Platt 校准仅在 calibration `fit` 上拟合，质量检查与目标精确率阈值仅在互不交叉的 calibration `check` 上完成；评估器只读取冻结模型与显式阈值，不重新拟合、不调阈值。独立 test 评估由评估方在冻结后执行。raw score、校准概率与风险带保持区分，缺失信号不静默补零或判为低风险。
 - **本地命令边界**：下面的离线命令用于合成单元夹具结构验证，或读取只读 `development_subset` 包训练线性 scorer 与 Platt 校准；合成夹具命令与 `train-development-package` 使用固定哈希编码器产物，不训练 LoRA，也不替代使用共享预训练神经编码器的正式训练与选型。
 
@@ -24,6 +25,14 @@ uv sync --locked
 ```bash
 uv sync --locked --extra pretrained
 ```
+
+需要运行可选的 LoRA 微调训练臂与适配器加载测试时，安装锁定的 `lora` 可选依赖组（在 `pretrained` 之上增加 `peft==0.22.0`、`accelerate==1.16.0`、`safetensors==0.8.0`）：
+
+```bash
+uv sync --locked --extra lora
+```
+
+两组的基座、分词器与推理路径共用同一份离线快照；`lora` 组包含 `pretrained` 组所需依赖。
 
 ## 命令示例
 
@@ -54,6 +63,7 @@ uv run --locked python -m homework_model compare
 uv run --locked python -m homework_model verify-handoff --artifacts <out-dir>
 uv run --locked python -m homework_model report
 uv run --locked python -m homework_model smoke --package <package-dir>
+uv run --locked python -m homework_model smoke --package <package-dir> --pretrained-encoder <snapshot-dir> --device auto
 uv run --locked python -m homework_model train-development-package --package <development-subset-dir> --artifacts <out-dir>
 ```
 
@@ -62,6 +72,7 @@ uv run --locked python -m homework_model train-development-package --package <de
 - `report` 仅在合成单元夹具上生成完整 `EvaluationReport` JSON，用于检查评估器输出字段与可序列化性，不是正式评估报告。
 - `smoke` 对供应的只读 `development_subset` 包（`package_kind: "development_subset"`，manifest `schema_version: "2"`）执行结构编码 smoke：预检在读取任何内容前拒绝完整包、`test` 行、`test` 内容引用与 held-out 触发 ID（存在 `held_out_example_ids` 键即拒绝）；按 256 Unicode scalar / overlap 64 分块并截至内容末尾、每批 16 chunks，用编码器产物记录 chunk ID/顺序、有限 f32、维度、provenance、延迟与内存，不运行 scorer/evaluator、拟合或选型。它会通过只读解析器校验包契约与 manifest 声明的全部文件（路径、UTF-8、哈希、长度与 assignment/cohort 分组键）。
 - `smoke` 默认使用仓库附带的合成哈希编码器；`smoke --pretrained-encoder <snapshot-dir>` 可改为加载本地离线预训练快照，记录结构、延迟与峰值内存，仅用于真实编码器推理核验。该可选路径需要上述 `pretrained` 依赖组及通过本地文件准备的快照，不访问网络、不运行评分/评估/拟合/选型；`train-development-package`、默认 `debug`/`report`/`compare` 仍不自动加载该重运行时。
+- `smoke` 的设备选择 `--device` 接受 `auto`（默认）、`cpu`、`cuda`、`mps`：`auto` 按运行时可用性依次解析为 CUDA（含暴露 CUDA API 的 ROCm 构建）→ Apple MPS → CPU，合成哈希编码器只在进程内 CPU 运行并解析为 `cpu`，显式 `cuda`/`mps` 对其报类型化错误。输出中的 `device` 记录实际解析出的具体设备（不会是字面量 `auto`）；非法选择器报 `invalid_device`，显式指定不可用设备报类型化错误（合成哈希编码器为 `device_unavailable`，预训练加载器为 `pretrained_device_unavailable`，放置/执行失败同样报类型化错误），不重试、不回退也不静默改用 CPU。设备只属于运行时证据，不进入编码器或产物标识/哈希；延迟与峰值内存仅是结构 smoke 观察，不是 REQ-044 推理成本，不同硬件或解析设备的结果不可直接比较，也不承诺跨设备逐位一致。
 - `train-development-package` 只接受 `package_kind: "development_subset"`（manifest `schema_version: "2"`）的只读包；预检在任何开发内容读取前拒绝完整包、`test` 行、`test` 内容引用与 held-out 触发 ID。它要求 `split_proof.json` 保留 `held_out_unit_kind` 且完全省略 `held_out_example_ids`，只做可见范围校验（可见组件不交叉、synthetic 仅限 `train`、calibration `fit`/`check` 顺序与分区、可见补充 `leakage_units`，不引用任何 test 行/ID/内容）。它读取 `exchange.json` 的 `train`/`calibration` 行、`companion_metadata.json`（含 `hard_negative_class`、`synthetic`、`adjudication_id`、`component_id`、必需的补充 `leakage_units`、`stratum` 和 `calibration_part`）与 `content_manifest.json` 指向的原始 UTF-8 内容；配对两侧先按不透明 submission ID 升序排列（ID 不进入特征）。它用固定哈希编码器产物提取固定五特征，在 `train` 上训练线性 scorer，并让生成的开发 scorer 显式声明 `feature_schema_version: "v1"` 与 `missingness_rule: "unavailable_anomaly_zero_flag_one_v1"`。训练时 `uncertain`、显式 `not_evaluated` 及缺少必需信号的 `train` 行不计入拟合；calibration 中标记为 `synthetic` 或 `not_evaluated` 的行不评分也不进入校准拟合与分母，`uncertain` 同样排除。Platt 校准仅在 calibration `fit` 上拟合，在互不交叉的 `check` 上评估质量与目标精确率阈值。它拒绝旧版、未知或多余字段及版本（含 `null`），也不读取 test 标签、gold spans 或内容；写出 `encoder.json`、`scorer.json`、`calibrator.json`、`calibration_report.json` 与 `manifest.json` 到 `--artifacts`，清单记录 `train_exclusions` 与 `calibration_exclusions`，stdout 返回 `ok`、`package_id`、`artifacts_dir`、`scorer_artifact_id`、`calibrator_artifact_id`、`calibration_quality_status`、`supported_strata` 与 `unsupported_strata`。该命令使用的仍是合成哈希编码器，只用于本地结构验证；不训练 LoRA 或预训练编码器，开发产物不构成真实数据、正式部署或效果证据。
 - `freeze` 仅在确认合成单元夹具变化需要新版本时使用，重新生成合成夹具期望与 `model/artifacts/`，不读取或写入正式开发包：
 
@@ -74,13 +85,14 @@ uv run --locked python -m homework_model freeze
 - `src/homework_model/`：公开接口与实现
   - `boundary.py`：`Chunk`、`Embedding`、`EncodingResult`、`Encoder`、`Scorer` 等类型化边界
   - `encoders.py`：共享编码器配置与离线固定哈希编码器（用于合成结构验证）
-  - `pretrained.py`：可选的离线共享预训练神经编码器适配器 `PretrainedEncoder`/`load_pretrained_encoder`（本快照已验证 `Qwen3-Embedding-0.6B` 本地快照、固定 NFKC/casefold/空白归一化、左填充 last-token L2 池化、有限 f32 输出与快照 provenance；模型权重需在 `model/data/` 或外部本地目录准备，不提交到仓库）
+  - `pretrained.py`：可选的离线共享预训练神经编码器适配器 `PretrainedEncoder`/`load_pretrained_encoder`（本快照已验证 `Qwen3-Embedding-0.6B` 本地快照、固定 NFKC/casefold/空白归一化、左填充 last-token L2 池化、有限 f32 输出与快照 provenance；模型权重需在 `model/data/` 或外部本地目录准备，不提交到仓库）。设备选择默认 `auto`（CUDA 含 ROCm → MPS → CPU），显式 `cpu`/`cuda`/`mps` 经校验，不可用或放置/执行失败报类型化错误且不回退；解析出的具体设备由 `PretrainedEncoder.device` 与 smoke 等运行时证据记录，不进入产物标识或哈希
   - `features.py`：五个固定对称内容特征：`bilateral_min_coverage`、`max_char5_jaccard`、`max_cosine`、`robust_cohort_anomaly`、`missingness_flag`
   - `scoring.py`、`training.py`：`LinearScorer` 原始浮点打分与仅在 `train` 上拟合的 `LinearTrainer`
   - `calibration.py`：`fit`/`check` 分区的 Platt 校准、分层支持规则与 `Calibrator`
   - `evaluation.py`：`ModelEvaluator`、`EvaluationReport`、指标/切片/聚类 bootstrap/证据/排除与消融注册表
   - `selection.py`：`train` 划分上的确定性候选编码器/基线结构对比
   - `formal_selection.py`：预注册的 `train` 内部组件互斥验证划分、冻结推理成本记录及按验证 AP/冻结成本/稳定 ID 的确定性选型决策（仅合成结构测试）
+  - `lora.py`：可选的离线 PEFT LoRA 微调训练臂（`LoraTrainingConfig`/`train_lora_adapter`）、冻结适配器溯源与版本化共享编码器 `LoraEncoder`/`load_lora_encoder`（仅在微型本地合成快照上验证结构；配置草案位于 `configs/lora-training-config.json`）
   - `pilot_package.py`、`development_package.py`：只读包解析器（完整包 `schema_version: "3"` 与 `development_subset` `schema_version: "2"`）与 `development_subset` 训练/校准入口
   - `smoke.py`、`handoff.py`：结构编码 smoke 与冻结产物清单校验
   - `debug.py`、`__main__.py`：离线命令入口与合成产物重建；`load_frozen_bundle` 对清单、路径、产物 ID 与哈希错误统一报类型化 `ArtifactError`
@@ -104,3 +116,5 @@ uv run --locked python -m homework_model freeze
 - `build_inner_validation_partition(examples, companion_metadata, *, protocol=None)` 仅接受 `train` 行；任何 `calibration`/`test` 行在读取元数据前报 `SplitLeakageError`（`split_lock_violation`）。它以同伴 `component_id` 为单位，按预注册组件哈希排序与比例确定性划分 inner-train/inner-validation，同一组件不跨越分区；排除 `uncertain`、把 `synthetic` 仅保留为 inner-train 开发补充，并在验证侧剔除 synthetic 行。返回记录携带 `protocol_sha256` 与 `partition_sha256`。
 - `measure_inference_cost(...)` 针对给定冻结工作负载回调按预注册协议执行 3 次不计时完整 warm-up 与 7 次完整计时重复（`perf_counter_ns`），记录每次原始纳秒和 `ms/pair`、六位小数中位数与离散摘要；`save_inference_cost_measurement`/`load_inference_cost_measurement` 以规范化 JSON 字节和规范化主体 SHA-256 固定记录并校验摘要，默认拒绝覆盖已有冻结记录。该测量只用于选型平局裁决，不属于编码器/评分器/评估器打分路径。
 - `select_deployment_candidate(candidates, *, expected_workload_digest, eligible_pair_count, expected_environment, cost_measurements=..., protocol=None)` 只读取已记录验证 AP 与冻结成本记录，不读取时钟；验证 AP 唯一最高者直接胜出。AP 平局时每个平局臂必须恰有一个有效、冻结且与协议、候选身份（含可选适配器哈希）、工作负载摘要/对数及预期环境完全匹配的记录，缺少、不完整、未冻结或不匹配时返回 `selection_status="average_precision_tie_unresolved"` 且 `selected_candidate=None`，不使用任何代理指标。只有所有平局记录有效且最低记录中位数相等时才按稳定候选 ID 升序裁决；状态、证据摘要与缺失/不匹配问题列表均记录在返回决策中。
+- `train_lora_adapter(snapshot, examples, partition, *, config=None, protocol=None, adapter_dir=None, model_id=None, revision=None, expected_base_sha256=None, device="auto")`：仅接受属于已验证 `InnerValidationPartition` 的内部训练 `LoraTrainingExample` 行；`SplitLeakageError` 拒绝非 `train` 或内部验证泄漏，排除 `uncertain` 与空归一化文本并记录到结果的 `exclusions`/`counts`。它使用固定的 `LoraTrainingConfig`（默认草案见 `configs/lora-training-config.json`），以 `torch.manual_seed`、确定性算法、AdamW 和对称的余弦相似度二元交叉熵在冻结基座快照上训练 PEFT LoRA；返回 `LoraTrainingResult`，包含基座与适配器身份、规范化的 `encoder_artifact_id`/`encoder_artifact_sha256`、`adapter_id`/`adapter_sha256`、训练数据/分区/协议摘要、每轮平均损失和训练计算摘要（设备、步数、可训练与总参数量、软件版本及真实耗时）。给出 `adapter_dir` 时原子写入冻结目录（已存在则拒绝），仅包含 `adapter_config.json`、`adapter_model.safetensors` 与 `homework_model_lora_provenance.json`。
+- `load_lora_encoder(snapshot, adapter_dir, *, expected_adapter_sha256=None, expected_encoder_sha256=None, model_id=None, revision=None, device="auto")`：仅从本地快照与冻结适配器目录离线加载，校验 PEFT 文件清单、适配器文件摘要、规范化配置、基座快照身份与组合摘要；不匹配时抛出带稳定错误码的 `ArtifactError`。`LoraEncoder` 是继承 `PretrainedEncoder` 的统一编码器；其 `artifact_id`/`artifact_sha256` 对应组合身份，另提供 `base_artifact_id`/`base_artifact_sha256` 与 `adapter_artifact_id`/`adapter_sha256`，使匹配的基座/适配器推理成本记录与选型决策可被直接引用。
