@@ -74,12 +74,22 @@ pub struct ModelIdentity {
     pub preprocessing: Option<String>,
     /// Verified encoder pooling metadata for a pretrained snapshot.
     pub pooling: Option<String>,
+    /// Verified resolved pretrained runtime device (`cpu`, `cuda`, or `mps`)
+    /// carried as runtime provenance; `None` for non-pretrained encoders.
+    pub device: Option<String>,
     /// Loaded scorer `(artifact_id, artifact_sha256, version)` when present.
     pub scorer: Option<(String, String, String)>,
     /// True only when the loaded scorer is verified v1 compatible.
     pub scorer_v1: bool,
     /// Deterministic runtime identity derived from interpreter and model package.
     pub runtime: String,
+}
+
+/// True when `value` is a concrete device resolved by the pretrained runtime
+/// policy (`cpu`, `cuda`, or `mps`). Selector validation and availability
+/// resolution remain owned by the Python model device policy.
+pub fn is_resolved_runtime_device(value: &str) -> bool {
+    matches!(value, "cpu" | "cuda" | "mps")
 }
 
 /// Shared encoder and raw scorer boundary. One encoder version applies to all chunks.

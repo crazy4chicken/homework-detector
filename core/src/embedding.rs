@@ -10,7 +10,10 @@
 //! historical synthetic hashing fixture loads through `load_encoder`, and the
 //! offline pretrained snapshot encoder loads through `load_pretrained_encoder`
 //! with its fixed model ID, revision, and expected artifact digest. There is no
-//! implicit default and no fallback between loaders or artifacts.
+//! implicit default and no fallback between loaders or artifacts. Pretrained
+//! loading carries the device resolved by the shared Python policy as runtime
+//! provenance; omitting the explicit selector delegates the Python default
+//! `auto` unchanged.
 //!
 //! Encoder calls are sliced into batches of [`ENCODE_BATCH_SIZE`] chunks (the
 //! final batch holds 1 through 16 chunks; zero chunks returns an empty ordered
@@ -38,7 +41,10 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::chunks::TextChunk;
 use crate::lexical::{PreparedChunk, PreparedFile, PreparedSubmission};
-use crate::model::{Chunk, Embedding, EncodingResult, ModelBoundary, ModelError, ModelIdentity};
+use crate::model::{
+    Chunk, Embedding, EncodingResult, ModelBoundary, ModelError, ModelIdentity,
+    is_resolved_runtime_device,
+};
 use crate::views::NormalizedView;
 use crate::{MediaType, Sha256};
 
@@ -130,6 +136,10 @@ pub enum EncoderSpec {
         artifact: ArtifactSpec,
         model_id: String,
         revision: String,
+        /// Explicit device selector (`auto`, `cpu`, `cuda`, or `mps`).
+        /// `None` delegates to the Python loader default `auto`; validation
+        /// and resolution stay owned by the Python device policy.
+        device: Option<String>,
     },
 }
 
@@ -141,6 +151,7 @@ impl EncoderSpec {
                 artifact,
                 model_id,
                 revision,
+                device: _,
             } => {
                 artifact.validate()?;
                 if model_id.is_empty() {
@@ -176,6 +187,10 @@ pub struct EncoderIdentity {
     /// are co-versioned with the snapshot; `None` for the historical hashing
     /// fixture encoder.
     pub model_revision: Option<String>,
+    /// Resolved pretrained runtime device returned by Python
+    /// (`cpu`, `cuda`, or `mps`); `None` for the historical hashing fixture
+    /// encoder.
+    pub device: Option<String>,
 }
 
 /// Whether a loaded scorer declares the frozen v1 feature contract.
@@ -445,6 +460,7 @@ impl EmbeddedModel {
                 artifact,
                 model_id,
                 revision,
+                device,
             } => load_pretrained_encoder_attached(
                 py,
                 &module,
@@ -452,6 +468,7 @@ impl EmbeddedModel {
                 artifact,
                 model_id,
                 revision,
+                device.as_deref(),
             )?,
         };
         let (scorer, scorer_identity) = match scorer_spec {
@@ -615,6 +632,7 @@ impl ModelBoundary for EmbeddedModel {
             model_revision: encoder.model_revision.clone(),
             preprocessing: pretrained.then(|| encoder.normalization.clone()),
             pooling: pretrained.then(|| encoder.pooling.clone()),
+            device: encoder.device.clone(),
             scorer: scorer.map(|identity| {
                 (
                     identity.artifact_id.clone(),
@@ -826,6 +844,7 @@ fn load_encoder_attached(
             pooling,
             dimension,
             model_revision: None,
+            device: None,
         },
     ))
 }
@@ -908,6 +927,7 @@ fn load_pretrained_encoder_attached(
     spec: &ArtifactSpec,
     model_id: &str,
     revision: &str,
+    requested_device: Option<&str>,
 ) -> Result<(Py<PyAny>, EncoderIdentity), ModelError> {
     let path = artifact_path_str(spec)?;
     let expected_schema: String = module
@@ -927,6 +947,11 @@ fn load_pretrained_encoder_attached(
             spec.artifact_sha256.as_str(),
         )
         .map_err(|error| map_python_error(py, error, model_error_base))?;
+    if let Some(device) = requested_device {
+        kwargs
+            .set_item("device", device)
+            .map_err(|error| map_python_error(py, error, model_error_base))?;
+    }
     let loader = module
         .getattr("load_pretrained_encoder")
         .map_err(|error| map_python_error(py, error, model_error_base))?;
@@ -976,6 +1001,15 @@ fn load_pretrained_encoder_attached(
     }
     let normalization = required_provenance_string(&provenance, "preprocessing")?;
     let pooling = required_provenance_string(&provenance, "pooling")?;
+    let device = required_pretrained_string_attr(&result, "device")?;
+    if !is_resolved_runtime_device(&device) {
+        return Err(invalid_pretrained_provenance());
+    }
+    if let Some(requested) = requested_device {
+        if requested != "auto" && requested != device {
+            return Err(pretrained_device_mismatch());
+        }
+    }
 
     Ok((
         result.unbind(),
@@ -987,6 +1021,7 @@ fn load_pretrained_encoder_attached(
             pooling,
             dimension: returned_dimension,
             model_revision: Some(model_revision),
+            device: Some(device),
         },
     ))
 }
@@ -1385,6 +1420,14 @@ fn pretrained_revision_mismatch() -> ModelError {
         "pretrained_revision_mismatch",
         "artifact",
         "pretrained encoder returned a different model revision",
+    )
+}
+
+fn pretrained_device_mismatch() -> ModelError {
+    ModelError::new(
+        "pretrained_device_mismatch",
+        "artifact",
+        "pretrained encoder resolved a different runtime device",
     )
 }
 

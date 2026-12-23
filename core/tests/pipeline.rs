@@ -1112,6 +1112,7 @@ fn replay_artifacts(manifest: &RunManifest) -> Vec<LoadedArtifact> {
             version: "scorer-1".to_owned(),
             preprocessing: None,
             pooling: None,
+            device: None,
         },
         LoadedArtifact {
             role: LoadedArtifactRole::Encoder,
@@ -1120,6 +1121,7 @@ fn replay_artifacts(manifest: &RunManifest) -> Vec<LoadedArtifact> {
             version: "encoder-1".to_owned(),
             preprocessing: None,
             pooling: None,
+            device: None,
         },
     ]
 }
@@ -1271,6 +1273,7 @@ fn loaded_policy_artifact(
         version: provenance.version.clone(),
         preprocessing: None,
         pooling: None,
+        device: None,
     }
 }
 
@@ -2349,6 +2352,7 @@ fn embedded_encoder_provenance_derives_artifacts_runtime_and_rejects_conflicts()
         version: model.encoder_identity().version.clone(),
         preprocessing: None,
         pooling: None,
+        device: None,
     };
     let output = run_pipeline(
         &prepared,
@@ -2391,6 +2395,7 @@ fn embedded_encoder_provenance_derives_artifacts_runtime_and_rejects_conflicts()
         version: "scorer-1".to_owned(),
         preprocessing: None,
         pooling: None,
+        device: None,
     };
     let error = run_pipeline(
         &prepared,

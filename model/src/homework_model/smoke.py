@@ -55,12 +55,30 @@ def _is_finite_f32(value: float) -> bool:
         return False
 
 
+_DEVICE_SELECTORS = ("auto", "cpu", "cuda", "mps")
+
+
+def _resolve_synthetic_device(device: str) -> str:
+    """Resolve the in-process hashing encoder device; it has no accelerator path."""
+    if device not in _DEVICE_SELECTORS:
+        raise ValidationError(
+            "device must be one of auto, cpu, cuda, or mps", code="invalid_device"
+        )
+    if device in ("cuda", "mps"):
+        raise ValidationError(
+            f"requested device {device!r} is unavailable for the synthetic encoder",
+            code="device_unavailable",
+        )
+    return "cpu"
+
+
 def run_encoder_smoke(
     resolver: PilotPackageResolver,
     *,
     artifact_dir: str | Path | None = None,
     encoder: Encoder | None = None,
     pretrained_encoder: str | Path | None = None,
+    device: str = "auto",
 ) -> dict[str, Any]:
     """Run structural encoder smoke on pilot files; return structural summary."""
     from .development_package import preflight_development_subset
@@ -70,12 +88,17 @@ def run_encoder_smoke(
         raise ValidationError(
             "select at most one encoder source for smoke", code="conflicting_encoder_selection"
         )
+    if device not in _DEVICE_SELECTORS:
+        raise ValidationError(
+            "device must be one of auto, cpu, cuda, or mps", code="invalid_device"
+        )
     if encoder is None:
         if pretrained_encoder is not None:
             from .pretrained import load_pretrained_encoder
 
-            encoder = load_pretrained_encoder(pretrained_encoder)
+            encoder = load_pretrained_encoder(pretrained_encoder, device=device)
         elif artifact_dir is not None:
+            _resolve_synthetic_device(device)
             directory = Path(artifact_dir)
             if not directory.is_dir():
                 raise ArtifactError(
@@ -83,9 +106,21 @@ def run_encoder_smoke(
                 )
             encoder = load_encoder(directory / "encoder.json")
         else:
+            _resolve_synthetic_device(device)
             from .debug import default_artifact_dir
 
             encoder = load_encoder(default_artifact_dir() / "encoder.json")
+    resolved_device = getattr(encoder, "device", None)
+    if resolved_device is None:
+        resolved_device = "cpu"
+    if not isinstance(resolved_device, str) or not resolved_device or resolved_device == "auto":
+        raise ValidationError(
+            "encoder must report a concrete resolved device", code="unresolved_device"
+        )
+    if device not in ("auto", resolved_device):
+        raise ValidationError(
+            "requested device conflicts with the supplied encoder", code="conflicting_device_selection"
+        )
     file_ids = preflight.visible_file_ids
     chunks: list[Chunk] = []
     files_read = 0
@@ -139,6 +174,7 @@ def run_encoder_smoke(
         "package_id": resolver.manifest.get("package_id"),
         "encoder_artifact_id": encoder.artifact_id,
         "encoder_artifact_sha256": encoder.artifact_sha256,
+        "device": resolved_device,
         "files_read": files_read,
         "chunks_encoded": chunk_count,
         "batches": batch_count,

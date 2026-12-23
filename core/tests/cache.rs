@@ -71,6 +71,7 @@ fn actual_model_identity() -> ModelIdentity {
         model_revision: None,
         preprocessing: None,
         pooling: None,
+        device: None,
         scorer: None,
         scorer_v1: false,
         runtime: "cpython-3.12.16-homework-model".to_owned(),
@@ -218,6 +219,37 @@ fn embedding_key_invalidates_on_preprocessing_model_and_tokenizer() {
     assert_ne!(
         EmbeddingCacheKey::new(&preprocessing_key, &model, "tokenizer-2"),
         base_key
+    );
+}
+
+#[test]
+fn embedding_key_invalidates_on_resolved_device_without_changing_preprocessing_key() {
+    let (prepared, context) = prepare_with(standard_submissions(), |_| {});
+    let identity = CacheIdentity::new(prepared.scope(), &context);
+    let preprocessing_key = identity.preprocessing_key(content_sha(&prepared, "a"));
+    let mut base_model = actual_model_identity();
+    base_model.device = Some("cpu".to_owned());
+    let base_key = EmbeddingCacheKey::new(&preprocessing_key, &base_model, "tokenizer-1");
+
+    for device in [Some("cuda"), Some("mps"), None] {
+        let mut changed = base_model.clone();
+        changed.device = device.map(str::to_owned);
+        assert_ne!(
+            EmbeddingCacheKey::new(&preprocessing_key, &changed, "tokenizer-1"),
+            base_key,
+            "resolved device change must invalidate the embedding cache key"
+        );
+    }
+    assert_eq!(
+        identity.preprocessing_key(content_sha(&prepared, "a")),
+        preprocessing_key,
+        "resolved device must not change the preprocessing cache key"
+    );
+    let repeated_key = CacheIdentity::new(prepared.scope(), &context)
+        .preprocessing_key(content_sha(&prepared, "a"));
+    assert_eq!(
+        repeated_key, preprocessing_key,
+        "resolved device is not part of analysis-context identity"
     );
 }
 

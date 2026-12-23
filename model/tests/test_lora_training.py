@@ -447,6 +447,28 @@ class TinyLocalLoraRuntimeTests(unittest.TestCase):
             del cls.encoder
         cls._temporary.cleanup()
 
+    def _expected_auto_device(self) -> str:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+        backends = getattr(torch, "backends", None)
+        mps = getattr(backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return "mps"
+        return "cpu"
+
+    def _unavailable_device(self) -> str | None:
+        import torch
+
+        if not torch.cuda.is_available():
+            return "cuda"
+        backends = getattr(torch, "backends", None)
+        mps = getattr(backends, "mps", None)
+        if mps is None or not mps.is_available():
+            return "mps"
+        return None
+
     def _trained(self, name: str, config: LoraTrainingConfig | None = None):
         if not hasattr(self, "encoder"):
             cls = type(self)
@@ -482,6 +504,11 @@ class TinyLocalLoraRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(result.compute_cost["epochs"], self.config.epochs)
         self.assertGreater(result.compute_cost["training_wall_seconds"], 0)
+        expected_device = self._expected_auto_device()
+        self.assertEqual(result.compute_cost["device"], expected_device)
+        self.assertEqual(result.compute_cost["precision"], "float32")
+        self.assertEqual(result.encoder.device, expected_device)
+        self.assertEqual(next(result.encoder._model.parameters()).device.type, expected_device)
         self.assertEqual(result.encoder_artifact_id, result.encoder.artifact_id)
         self.assertEqual(result.adapter_dir, self.root / "adapter-base")
         adapter_dir = result.adapter_dir
@@ -489,6 +516,8 @@ class TinyLocalLoraRuntimeTests(unittest.TestCase):
         assert adapter_dir is not None
         self.assertEqual(sorted(p.name for p in adapter_dir.iterdir()), sorted(["adapter_config.json", "adapter_model.safetensors", LORA_PROVENANCE_FILENAME]))
         provenance = result.encoder.provenance
+        self.assertEqual(provenance["training_summary"]["device"], expected_device)
+        self.assertEqual(provenance["training_summary"]["precision"], "float32")
         self.assertEqual(provenance["schema"], LORA_ADAPTER_PROVENANCE_SCHEMA)
         self.assertEqual(provenance["base_encoder_artifact_id"], "tiny-local-qwen3@tiny-synthetic-test")
         self.assertEqual(result.encoder.base_artifact_id, "tiny-local-qwen3@tiny-synthetic-test")
@@ -513,7 +542,10 @@ class TinyLocalLoraRuntimeTests(unittest.TestCase):
             expected_adapter_sha256=result.adapter_sha256,
             expected_encoder_sha256=result.encoder_artifact_sha256,
             model_id="tiny-local-qwen3", revision="tiny-synthetic-test",
+            device="auto",
         )
+        self.assertEqual(reloaded.device, expected_device)
+        self.assertEqual(next(reloaded._model.parameters()).device.type, expected_device)
         from_disk = reloaded.encode(chunks)
         self.assertEqual(in_memory.artifact_id, from_disk.artifact_id)
         self.assertEqual(in_memory.artifact_sha256, from_disk.artifact_sha256)
@@ -587,6 +619,105 @@ class TinyLocalLoraRuntimeTests(unittest.TestCase):
             )
         self.assertEqual(context.exception.code, "adapter_destination_exists")
 
+    def test_explicit_cpu_train_reload_and_encode_preserves_identity(self) -> None:
+        from homework_model import Chunk, MediaType
+
+        adapter_dir = self.root / "adapter-cpu"
+        result = train_lora_adapter(
+            self.snapshot, self.train_examples, self.partition, config=self.config,
+            protocol=self.protocol, adapter_dir=adapter_dir,
+            model_id="tiny-local-qwen3", revision="tiny-synthetic-test", device="cpu",
+        )
+        self.assertEqual(result.compute_cost["device"], "cpu")
+        self.assertEqual(result.compute_cost["precision"], "float32")
+        self.assertEqual(result.encoder.device, "cpu")
+        self.assertEqual(result.encoder.provenance["training_summary"]["device"], "cpu")
+        self.assertEqual(next(result.encoder._model.parameters()).device.type, "cpu")
+        chunks = [
+            Chunk("txt", "alpha beta gamma", MediaType.TEXT),
+            Chunk("code", "def f(x):\n    return x + 1", MediaType.CODE),
+        ]
+        in_memory = result.encoder.encode(chunks)
+        self.assertEqual(in_memory.artifact_id, result.encoder_artifact_id)
+        reloaded = load_lora_encoder(
+            self.snapshot, adapter_dir,
+            expected_adapter_sha256=result.adapter_sha256,
+            expected_encoder_sha256=result.encoder_artifact_sha256,
+            model_id="tiny-local-qwen3", revision="tiny-synthetic-test",
+            device="cpu",
+        )
+        self.assertEqual(reloaded.device, "cpu")
+        self.assertEqual(next(reloaded._model.parameters()).device.type, "cpu")
+        from_disk = reloaded.encode(chunks)
+        self.assertEqual(from_disk.artifact_id, in_memory.artifact_id)
+        self.assertEqual(from_disk.artifact_sha256, in_memory.artifact_sha256)
+        self.assertEqual([e.chunk_id for e in from_disk.embeddings], [c.chunk_id for c in chunks])
+        for embedding in from_disk.embeddings:
+            self.assertEqual(len(embedding.vector), 16)
+            self.assertTrue(all(math.isfinite(value) for value in embedding.vector))
+        # Reloading the same frozen artifact under auto keeps the pinned identity.
+        auto_reloaded = load_lora_encoder(
+            self.snapshot, adapter_dir,
+            model_id="tiny-local-qwen3", revision="tiny-synthetic-test",
+            device="auto",
+        )
+        self.assertEqual(auto_reloaded.device, self._expected_auto_device())
+        self.assertEqual(next(auto_reloaded._model.parameters()).device.type, auto_reloaded.device)
+        self.assertEqual(auto_reloaded.artifact_id, reloaded.artifact_id)
+        self.assertEqual(auto_reloaded.artifact_sha256, reloaded.artifact_sha256)
+        self.assertEqual(auto_reloaded.adapter_artifact_id, reloaded.adapter_artifact_id)
+
+    def test_device_selection_failures_are_typed_without_cpu_fallback(self) -> None:
+        base_result = self._trained("base")
+        adapter_dir = base_result.adapter_dir
+        assert adapter_dir is not None
+        for invalid in ("tpu", "cuda:0", "", None, 1):
+            with self.subTest(selector=invalid):
+                with self.assertRaises(ValidationError) as context:
+                    train_lora_adapter(
+                        self.snapshot, self.train_examples, self.partition, config=self.config,
+                        protocol=self.protocol, model_id="tiny-local-qwen3",
+                        revision="tiny-synthetic-test", device=invalid,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(context.exception.code, "invalid_lora_device")
+                with self.assertRaises(ValidationError) as context:
+                    load_lora_encoder(
+                        self.snapshot, adapter_dir, model_id="tiny-local-qwen3",
+                        revision="tiny-synthetic-test", device=invalid,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(context.exception.code, "invalid_lora_device")
+        with mock.patch("homework_model.lora.resolve_device", side_effect=ValueError("unavailable")):
+            with self.assertRaises(TrainingError) as context:
+                train_lora_adapter(
+                    self.snapshot, self.train_examples, self.partition, config=self.config,
+                    protocol=self.protocol, model_id="tiny-local-qwen3",
+                    revision="tiny-synthetic-test", adapter_dir=self.root / "adapter-unavailable",
+                    device="cuda",
+                )
+            self.assertEqual(context.exception.code, "lora_device_unavailable")
+            with self.assertRaises(ArtifactError) as context:
+                load_lora_encoder(
+                    self.snapshot, adapter_dir, model_id="tiny-local-qwen3",
+                    revision="tiny-synthetic-test", device="cuda",
+                )
+            self.assertEqual(context.exception.code, "lora_device_unavailable")
+        unavailable = self._unavailable_device()
+        if unavailable is not None:
+            with self.assertRaises(TrainingError) as context:
+                train_lora_adapter(
+                    self.snapshot, self.train_examples, self.partition, config=self.config,
+                    protocol=self.protocol, model_id="tiny-local-qwen3",
+                    revision="tiny-synthetic-test",
+                    adapter_dir=self.root / "adapter-unavailable-actual", device=unavailable,
+                )
+            self.assertEqual(context.exception.code, "lora_device_unavailable")
+            with self.assertRaises(ArtifactError) as context:
+                load_lora_encoder(
+                    self.snapshot, adapter_dir, model_id="tiny-local-qwen3",
+                    revision="tiny-synthetic-test", device=unavailable,
+                )
+            self.assertEqual(context.exception.code, "lora_device_unavailable")
+
     def test_same_seed_and_data_reproduce_bytes_and_different_seed_changes_adapter(self) -> None:
         result = self._trained("base")
         again = train_lora_adapter(
@@ -596,6 +727,8 @@ class TinyLocalLoraRuntimeTests(unittest.TestCase):
         self.assertEqual(again.adapter_sha256, result.adapter_sha256)
         self.assertEqual(again.encoder_artifact_sha256, result.encoder_artifact_sha256)
         self.assertEqual(again.epoch_mean_losses, result.epoch_mean_losses)
+        self.assertEqual(again.compute_cost["device"], result.compute_cost["device"])
+        self.assertEqual(again.compute_cost["device"], self._expected_auto_device())
         other_config = replace(self.config, seed=self.config.seed + 1)
         other = train_lora_adapter(
             self.snapshot, self.train_examples, self.partition, config=other_config,

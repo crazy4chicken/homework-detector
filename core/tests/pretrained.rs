@@ -90,6 +90,7 @@ struct DirectProvenance {
 struct DirectReference {
     encoder_id: String,
     encoder_sha256: String,
+    device: String,
     dimension: usize,
     max_tokens: usize,
     provenance: DirectProvenance,
@@ -127,15 +128,16 @@ def _emit(key, value):
 
 def main():
     lines = sys.stdin.read().splitlines()
-    if len(lines) < 6:
+    if len(lines) < 7:
         raise ValueError("reference request is missing header lines")
     snapshot = _decode(lines[0])
     model_id = _decode(lines[1])
     revision = _decode(lines[2])
     expected_artifact_id = _decode(lines[3])
     expected_artifact_sha256 = _decode(lines[4])
-    chunk_count = int(lines[5])
-    if len(lines) != 6 + chunk_count:
+    device = _decode(lines[5])
+    chunk_count = int(lines[6])
+    if len(lines) != 7 + chunk_count:
         raise ValueError("reference request line count mismatch")
     media_types = {
         "text": MediaType.TEXT,
@@ -144,7 +146,7 @@ def main():
     }
     chunks = []
     for index in range(chunk_count):
-        id_b64, text_b64, media_name = lines[6 + index].split(" ", 2)
+        id_b64, text_b64, media_name = lines[7 + index].split(" ", 2)
         chunks.append(
             Chunk(
                 _decode(id_b64),
@@ -158,6 +160,7 @@ def main():
         model_id=model_id,
         revision=revision,
         expected_artifact_sha256=expected_artifact_sha256,
+        device=device,
     )
     encoder_id = encoder.artifact_id
     encoder_sha256 = encoder.artifact_sha256
@@ -165,12 +168,15 @@ def main():
         raise AssertionError("direct Python encoder artifact id mismatch")
     if encoder_sha256 != expected_artifact_sha256:
         raise AssertionError("direct Python encoder artifact sha256 mismatch")
+    if encoder.device != device:
+        raise AssertionError("direct Python encoder resolved device mismatch")
     dimension = int(encoder.dimension)
     max_tokens = encoder.max_tokens
     if max_tokens is None:
         raise AssertionError("direct Python max_tokens is unavailable")
     _emit("artifact_id", _encode(encoder_id))
     _emit("artifact_sha256", _encode(encoder_sha256))
+    _emit("device", _encode(encoder.device))
     _emit("dimension", str(dimension))
     _emit("max_tokens", str(int(max_tokens)))
 
@@ -296,6 +302,22 @@ fn pretrained_spec_at(
         artifact,
         model_id: model_id.to_owned(),
         revision: revision.to_owned(),
+        device: None,
+    }
+}
+
+fn pretrained_spec_on_device(device: &str) -> EncoderSpec {
+    let artifact = ArtifactSpec::new(
+        snapshot_path(),
+        PINNED_ARTIFACT_ID,
+        PINNED_ARTIFACT_SHA256,
+    )
+    .expect("artifact specification shape must be valid");
+    EncoderSpec::Pretrained {
+        artifact,
+        model_id: SNAPSHOT_MODEL_ID.to_owned(),
+        revision: PINNED_REVISION.to_owned(),
+        device: Some(device.to_owned()),
     }
 }
 
@@ -634,7 +656,7 @@ fn required_reference<T>(value: Option<T>, field: &str) -> T {
     value.unwrap_or_else(|| panic!("standalone reference is missing field: {field}"))
 }
 
-fn python_reference(project_python: &Path, chunks: &[Chunk]) -> DirectReference {
+fn python_reference(project_python: &Path, chunks: &[Chunk], device: &str) -> DirectReference {
     let snapshot = snapshot_path();
     let snapshot_str = snapshot
         .to_str()
@@ -646,6 +668,7 @@ fn python_reference(project_python: &Path, chunks: &[Chunk]) -> DirectReference 
         PINNED_REVISION,
         PINNED_ARTIFACT_ID,
         PINNED_ARTIFACT_SHA256,
+        device,
     ] {
         request.push_str(&STANDARD.encode(value.as_bytes()));
         request.push('\n');
@@ -702,6 +725,7 @@ fn python_reference(project_python: &Path, chunks: &[Chunk]) -> DirectReference 
 
     let mut artifact_id = None;
     let mut artifact_sha256 = None;
+    let mut resolved_device = None;
     let mut dimension = None;
     let mut max_tokens = None;
     let mut schema = None;
@@ -727,6 +751,7 @@ fn python_reference(project_python: &Path, chunks: &[Chunk]) -> DirectReference 
         match key {
             "artifact_id" => artifact_id = Some(decode_reference_string(value)),
             "artifact_sha256" => artifact_sha256 = Some(decode_reference_string(value)),
+            "device" => resolved_device = Some(decode_reference_string(value)),
             "dimension" => {
                 dimension = Some(
                     value
@@ -833,6 +858,7 @@ fn python_reference(project_python: &Path, chunks: &[Chunk]) -> DirectReference 
     DirectReference {
         encoder_id: required_reference(artifact_id, "artifact_id"),
         encoder_sha256: required_reference(artifact_sha256, "artifact_sha256"),
+        device: required_reference(resolved_device, "device"),
         dimension: required_reference(dimension, "dimension"),
         max_tokens: required_reference(max_tokens, "max_tokens"),
         provenance: DirectProvenance {
@@ -880,6 +906,8 @@ fn assert_encoder_only_real_pipeline(
         Some(EXPECTED_PREPROCESSING)
     );
     assert_eq!(artifact.pooling.as_deref(), Some(EXPECTED_POOLING));
+    assert_eq!(artifact.device, encoder.device);
+    assert!(artifact.device.is_some());
     assert_eq!(output.handoff.loaded_artifacts, output.loaded_artifacts);
     assert_eq!(
         output.provenance.input_snapshot_sha256,
@@ -945,10 +973,14 @@ fn replay_with_changed_encoder_metadata(
     prepared: &PreparedRun,
     manifest: &RunManifest,
     base: &PipelineOutput,
+    device: Option<&str>,
     preprocessing: Option<&str>,
     pooling: Option<&str>,
 ) -> PipelineOutput {
     let mut changed = base.clone();
+    if let Some(value) = device {
+        changed.loaded_artifacts[0].device = Some(value.to_owned());
+    }
     if let Some(value) = preprocessing {
         changed.loaded_artifacts[0].preprocessing = Some(value.to_owned());
     }
@@ -986,6 +1018,10 @@ fn assert_reference_provenance(reference: &DirectReference) {
     let provenance = &reference.provenance;
     assert_eq!(reference.encoder_id, PINNED_ARTIFACT_ID);
     assert_eq!(reference.encoder_sha256, PINNED_ARTIFACT_SHA256);
+    assert!(
+        matches!(reference.device.as_str(), "cpu" | "cuda" | "mps"),
+        "direct reference must record a concrete resolved device"
+    );
     assert_eq!(reference.dimension, EXPECTED_DIMENSION);
     assert_eq!(reference.max_tokens, EXPECTED_MAX_TOKENS);
     assert_eq!(provenance.schema, EXPECTED_SCHEMA);
@@ -1024,6 +1060,15 @@ fn assert_adapter_identity(
         encoder_identity.model_revision.as_deref(),
         Some(PINNED_REVISION)
     );
+    let device = encoder_identity
+        .device
+        .as_deref()
+        .expect("pretrained encoder identity must carry its resolved device");
+    assert!(
+        matches!(device, "cpu" | "cuda" | "mps"),
+        "resolved device must be a concrete device"
+    );
+    assert_eq!(verified_identity.device.as_deref(), Some(device));
 
     assert_eq!(runtime_identity.implementation, "cpython");
     assert_eq!(
@@ -1160,6 +1205,12 @@ fn real_pretrained_snapshot_matches_direct_python_on_all_real_samples() {
 
     assert_pretrained_selection_errors();
 
+    let invalid_device = EmbeddedModel::load_encoder(pretrained_spec_on_device("tpu"))
+        .expect_err("invalid explicit device selector must be rejected");
+    assert_eq!(invalid_device.code, "invalid_device");
+    assert_eq!(invalid_device.category, "validation");
+    assert!(!invalid_device.message.is_empty());
+
     let spec = pretrained_spec(
         PINNED_ARTIFACT_ID,
         PINNED_ARTIFACT_SHA256,
@@ -1172,6 +1223,10 @@ fn real_pretrained_snapshot_matches_direct_python_on_all_real_samples() {
     let runtime_identity = adapter.runtime_identity().clone();
     let verified_identity = adapter.verified_identity();
     assert_adapter_identity(&encoder_identity, &runtime_identity, &verified_identity);
+    let resolved_device = encoder_identity
+        .device
+        .clone()
+        .expect("pretrained adapter must record its resolved device");
     assert!(adapter.scorer_identity().is_none());
     assert!(adapter.identity().scorer.is_none());
 
@@ -1206,7 +1261,10 @@ fn real_pretrained_snapshot_matches_direct_python_on_all_real_samples() {
     .expect_err("manifest encoder artifact mismatch must be refused before encoding");
     assert_eq!(error.code, "encoder_artifact_mismatch");
 
-    let (subset_prepared, subset_manifest, _subset_chunks) = native_subset_preparation();
+    let (subset_prepared, subset_manifest, subset_chunks) = native_subset_preparation();
+    let default_subset_result = adapter
+        .encode(&subset_chunks)
+        .expect("default adapter must encode fixture subset");
     let real_pipeline = run_pipeline(
         &subset_prepared,
         PipelineOptions::lexical_only(&subset_manifest).with_encoder_only(&adapter),
@@ -1230,14 +1288,17 @@ fn real_pretrained_snapshot_matches_direct_python_on_all_real_samples() {
         "encoder-only real replay mismatches: {:?}",
         comparison.mismatches
     );
-    for (preprocessing, pooling) in [
-        (Some("tampered-preprocessing"), None),
-        (None, Some("tampered-pooling")),
+    let other_device = if resolved_device == "cuda" { "mps" } else { "cuda" };
+    for (device, preprocessing, pooling) in [
+        (Some(other_device), None, None),
+        (None, Some("tampered-preprocessing"), None),
+        (None, None, Some("tampered-pooling")),
     ] {
         let changed = replay_with_changed_encoder_metadata(
             &subset_prepared,
             &subset_manifest,
             &real_pipeline,
+            device,
             preprocessing,
             pooling,
         );
@@ -1247,16 +1308,47 @@ fn real_pretrained_snapshot_matches_direct_python_on_all_real_samples() {
             &subset_prepared,
             &changed,
         )
-        .expect_err("changed encoder preprocessing/pooling must fail replay provenance gate");
+        .expect_err(
+            "changed encoder resolved device/preprocessing/pooling must fail replay provenance gate",
+        );
         assert_eq!(error.code, "replay_provenance_mismatch");
     }
 
     drop(adapter);
 
-    let reference = python_reference(&project_python, &chunks);
+    let cpu_adapter = EmbeddedModel::load_encoder(pretrained_spec_on_device("cpu"))
+        .expect("explicit cpu device must load the pinned snapshot");
+    let cpu_identity = cpu_adapter.verified_identity();
+    assert_eq!(cpu_identity.device.as_deref(), Some("cpu"));
+    assert_eq!(cpu_identity.encoder_id, PINNED_ARTIFACT_ID);
+    assert_eq!(cpu_identity.encoder_sha256, PINNED_ARTIFACT_SHA256);
+    assert_eq!(cpu_identity.encoder_version, verified_identity.encoder_version);
+    assert_eq!(cpu_identity.preprocessing, verified_identity.preprocessing);
+    assert_eq!(cpu_identity.pooling, verified_identity.pooling);
+    assert_eq!(cpu_identity.runtime, verified_identity.runtime);
+    let cpu_result = cpu_adapter
+        .encode(&subset_chunks)
+        .expect("explicit cpu adapter must encode fixture subset");
+    let cpu_empty = cpu_adapter
+        .encode(&[])
+        .expect("explicit cpu empty batch must return empty ordered provenance");
+    drop(cpu_adapter);
+    let cpu_reference = python_reference(&project_python, &subset_chunks, "cpu");
+    assert_eq!(cpu_reference.device, "cpu");
+    assert_parity(&subset_chunks, &cpu_result, &cpu_empty, &cpu_reference);
+    if resolved_device == "cpu" {
+        assert_eq!(
+            cpu_result.embeddings, default_subset_result.embeddings,
+            "explicit cpu must preserve the default cpu path"
+        );
+    }
+
+    let reference = python_reference(&project_python, &chunks, &resolved_device);
     assert_reference_provenance(&reference);
+    assert_eq!(reference.device, resolved_device);
     assert_eq!(encoder_identity.artifact_id, reference.encoder_id);
     assert_eq!(encoder_identity.artifact_sha256, reference.encoder_sha256);
+    assert_eq!(encoder_identity.device.as_deref(), Some(reference.device.as_str()));
     assert_eq!(encoder_identity.dimension, reference.dimension);
     assert_eq!(encoder_identity.version, reference.provenance.model_revision);
     assert_eq!(

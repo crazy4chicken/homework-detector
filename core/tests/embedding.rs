@@ -234,6 +234,7 @@ fn encoder_matches_direct_standalone_reference_and_preserves_order() {
     assert_eq!(encoder.artifact_sha256, ENCODER_SHA);
     assert_eq!(encoder.version, "1.0.0");
     assert_eq!(encoder.model_revision, None);
+    assert_eq!(encoder.device, None);
     assert_eq!(encoder.normalization, "nfkc-casefold-whitespace-v1");
     assert_eq!(encoder.pooling, "l2-normalized-mean");
     assert_eq!(encoder.dimension, 64);
@@ -251,6 +252,7 @@ fn encoder_matches_direct_standalone_reference_and_preserves_order() {
     assert_eq!(identity.encoder_sha256, ENCODER_SHA);
     assert_eq!(identity.encoder_version, "1.0.0");
     assert_eq!(identity.model_revision, None);
+    assert_eq!(identity.device, None);
     assert_eq!(identity.scorer, None);
     assert!(!identity.scorer_v1);
     assert_eq!(
@@ -626,6 +628,7 @@ fn pretrained_selection_is_explicit_validated_and_never_falls_back() {
         artifact: encoder_spec(),
         model_id: String::new(),
         revision: "rev-1".to_owned(),
+        device: None,
     };
     let error = EmbeddedModel::load_encoder(empty_model_id).expect_err("empty model id fails");
     assert_eq!(error.code, "invalid_model_id");
@@ -635,15 +638,39 @@ fn pretrained_selection_is_explicit_validated_and_never_falls_back() {
         artifact: encoder_spec(),
         model_id: "model-1".to_owned(),
         revision: String::new(),
+        device: None,
     };
     let error = EmbeddedModel::load_encoder(empty_revision).expect_err("empty revision fails");
     assert_eq!(error.code, "invalid_revision");
+    assert_eq!(error.category, "artifact");
+
+    let invalid_device = EncoderSpec::Pretrained {
+        artifact: encoder_spec(),
+        model_id: "model-1".to_owned(),
+        revision: "rev-1".to_owned(),
+        device: Some("tpu".to_owned()),
+    };
+    let error = EmbeddedModel::load_encoder(invalid_device)
+        .expect_err("invalid explicit device selector must be rejected");
+    assert_eq!(error.code, "invalid_device");
+    assert_eq!(error.category, "validation");
+
+    let explicit_cpu = EncoderSpec::Pretrained {
+        artifact: encoder_spec(),
+        model_id: "model-1".to_owned(),
+        revision: "rev-1".to_owned(),
+        device: Some("cpu".to_owned()),
+    };
+    let error = EmbeddedModel::load_encoder(explicit_cpu)
+        .expect_err("explicit cpu selection must not fall back to the hashing loader");
+    assert_eq!(error.code, "missing_pretrained_file");
     assert_eq!(error.category, "artifact");
 
     let file_not_snapshot = EncoderSpec::Pretrained {
         artifact: encoder_spec(),
         model_id: "model-1".to_owned(),
         revision: "rev-1".to_owned(),
+        device: None,
     };
     let error = EmbeddedModel::load_encoder(file_not_snapshot)
         .expect_err("pretrained selection must not fall back to the hashing loader");
@@ -662,6 +689,7 @@ fn pretrained_selection_is_explicit_validated_and_never_falls_back() {
         artifact: digest_spec,
         model_id: "model-1".to_owned(),
         revision: "rev-1".to_owned(),
+        device: None,
     })
     .expect_err("validated digest mismatch must fail before runtime load");
     assert_eq!(error.code, "artifact_hash_mismatch");

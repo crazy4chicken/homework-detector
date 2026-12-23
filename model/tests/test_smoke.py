@@ -14,6 +14,7 @@ from unittest import mock
 from homework_model import (
     PackageError,
     PilotPackageResolver,
+    ValidationError,
     chunk_scalars,
     load_encoder,
     run_encoder_smoke,
@@ -21,6 +22,25 @@ from homework_model import (
 from homework_model.debug import default_artifact_dir, main as debug_main
 from test_development_package import build_development_subset_package
 from test_pilot_package import build_package, refresh_digests, reseal_package, write_json
+
+
+class _DeviceEncoder:
+    """Wrap a hashing encoder with a concrete resolved device for smoke tests."""
+
+    def __init__(self, inner: object, device: str) -> None:
+        self._inner = inner
+        self.device = device
+
+    @property
+    def artifact_id(self) -> str:
+        return self._inner.artifact_id  # type: ignore[attr-defined]
+
+    @property
+    def artifact_sha256(self) -> str:
+        return self._inner.artifact_sha256  # type: ignore[attr-defined]
+
+    def encode(self, chunks: object) -> object:
+        return self._inner.encode(chunks)  # type: ignore[attr-defined]
 
 
 class SmokeTests(unittest.TestCase):
@@ -54,6 +74,7 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["files_read"], 2)
         self.assertEqual(result["encoder_artifact_sha256"], encoder.artifact_sha256)
+        self.assertEqual(result["device"], "cpu")
         self.assertEqual(result["dimension"], encoder.artifact.dimension)
         self.assertTrue(all(result["structural_checks"].values()))
         chunks = len(chunk_scalars("hello world\n")) + len(chunk_scalars("word " * 80))
@@ -73,6 +94,7 @@ class SmokeTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertTrue(result["ok"])
         self.assertEqual(result["files_read"], 2)
+        self.assertEqual(result["device"], "cpu")
 
     def test_smoke_cli_returns_typed_error_for_missing_package(self) -> None:
         output = io.StringIO()
@@ -82,6 +104,73 @@ class SmokeTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "missing_manifest")
+
+    def test_smoke_pretrained_records_resolved_device_not_auto(self) -> None:
+        inner = load_encoder(default_artifact_dir() / "encoder.json")
+        resolved = _DeviceEncoder(inner, "mps")
+        package = Path(self._temp.name) / "snapshot"
+        with mock.patch(
+            "homework_model.pretrained.load_pretrained_encoder", return_value=resolved
+        ) as loader:
+            result = run_encoder_smoke(
+                PilotPackageResolver(self.root), pretrained_encoder=package, device="auto"
+            )
+        loader.assert_called_once_with(package, device="auto")
+        self.assertEqual(result["device"], "mps")
+        self.assertTrue(result["ok"])
+
+    def test_smoke_cli_passes_device_to_pretrained_loader(self) -> None:
+        inner = load_encoder(default_artifact_dir() / "encoder.json")
+        resolved = _DeviceEncoder(inner, "cuda")
+        output = io.StringIO()
+        with mock.patch(
+            "homework_model.pretrained.load_pretrained_encoder", return_value=resolved
+        ) as loader, redirect_stdout(output):
+            exit_code = debug_main(
+                [
+                    "smoke",
+                    "--package",
+                    str(self.root),
+                    "--pretrained-encoder",
+                    "snapshot",
+                    "--device",
+                    "cuda",
+                ]
+            )
+        self.assertEqual(exit_code, 0)
+        loader.assert_called_once_with("snapshot", device="cuda")
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["device"], "cuda")
+        self.assertNotEqual(result["device"], "auto")
+
+    def test_smoke_explicit_encoder_reports_device_and_rejects_conflict(self) -> None:
+        inner = load_encoder(default_artifact_dir() / "encoder.json")
+        resolver = PilotPackageResolver(self.root)
+        result = run_encoder_smoke(resolver, encoder=_DeviceEncoder(inner, "mps"))
+        self.assertEqual(result["device"], "mps")
+        with self.assertRaises(ValidationError) as context:
+            run_encoder_smoke(resolver, encoder=_DeviceEncoder(inner, "cpu"), device="mps")
+        self.assertEqual(context.exception.code, "conflicting_device_selection")
+
+    def test_smoke_rejects_invalid_or_unavailable_synthetic_device(self) -> None:
+        resolver = PilotPackageResolver(self.root)
+        with self.assertRaises(ValidationError) as invalid:
+            run_encoder_smoke(resolver, device="tpu")
+        self.assertEqual(invalid.exception.code, "invalid_device")
+        with self.assertRaises(ValidationError) as unavailable:
+            run_encoder_smoke(resolver, device="cuda")
+        self.assertEqual(unavailable.exception.code, "device_unavailable")
+
+    def test_smoke_cli_returns_typed_error_for_invalid_device(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = debug_main(
+                ["smoke", "--package", str(self.root), "--device", "tpu"]
+            )
+        self.assertEqual(exit_code, 1)
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "invalid_device")
 
     def _assert_preflight_rejects(self, root: Path, code: str) -> None:
         resolver = PilotPackageResolver(root)

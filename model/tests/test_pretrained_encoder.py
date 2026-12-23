@@ -7,9 +7,14 @@ import json
 import math
 import os
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 from homework_model import (
     PRETRAINED_ENCODER_SCHEMA,
@@ -23,7 +28,11 @@ from homework_model import (
     run_encoder_smoke,
 )
 from homework_model.debug import default_artifact_dir
-from homework_model.pretrained import _REQUIRED_SNAPSHOT_FILES
+from homework_model.pretrained import (
+    _REQUIRED_SNAPSHOT_FILES,
+    _move_inputs_to_device,
+    resolve_device,
+)
 
 _HAS_RUNTIME = (
     importlib.util.find_spec("torch") is not None
@@ -59,8 +68,121 @@ def _write_fake_snapshot(root: Path, *, architecture: str = "Qwen3ForCausalLM") 
             path.write_text("{}", encoding="utf-8")
 
 
+class _FakeAvailability:
+    def __init__(self, available: bool | Exception) -> None:
+        self._available = available
+
+    def is_available(self) -> bool:
+        if isinstance(self._available, Exception):
+            raise self._available
+        return self._available
+
+
+class _FakeTorch:
+    float32 = "float32"
+
+    def __init__(self, *, cuda: bool | Exception = False, mps: bool | Exception | None = None) -> None:
+        self.cuda = _FakeAvailability(cuda)
+        self.backends = None if mps is None else SimpleNamespace(mps=_FakeAvailability(mps))
+
+
+class _RecordingModel:
+    def __init__(self, *, placement_error: Exception | None = None) -> None:
+        self.to_devices: list[str] = []
+        self._placement_error = placement_error
+
+    def eval(self) -> "_RecordingModel":
+        return self
+
+    def to(self, device: str) -> "_RecordingModel":
+        self.to_devices.append(device)
+        if self._placement_error is not None:
+            raise self._placement_error
+        return self
+
+
+def _fake_transformers(
+    model: _RecordingModel | None = None,
+) -> tuple[Any, list[tuple[str, tuple[Any, ...], dict[str, Any]]], _RecordingModel]:
+    loaded_model = model if model is not None else _RecordingModel()
+    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+    tokenizer = object()
+
+    def load_tokenizer(*args: Any, **kwargs: Any) -> Any:
+        calls.append(("tokenizer", args, kwargs))
+        return tokenizer
+
+    def load_model(*args: Any, **kwargs: Any) -> Any:
+        calls.append(("model", args, kwargs))
+        return loaded_model
+
+    transformers = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=load_tokenizer),
+        AutoModel=SimpleNamespace(from_pretrained=load_model),
+    )
+    return transformers, calls, loaded_model
+
+
+class _RecordingTensor:
+    def __init__(self) -> None:
+        self.moved_to: list[str] = []
+
+    def to(self, device: str) -> "_RecordingTensor":
+        self.moved_to.append(device)
+        return self
+
+
+class DeviceResolutionTests(unittest.TestCase):
+    def test_auto_prefers_cuda_then_mps_then_cpu(self) -> None:
+        cases = [
+            (True, True, "cuda"),
+            (True, False, "cuda"),
+            (False, True, "mps"),
+            (False, False, "cpu"),
+            (False, None, "cpu"),
+        ]
+        for cuda, mps, expected in cases:
+            with self.subTest(cuda=cuda, mps=mps):
+                self.assertEqual(resolve_device(_FakeTorch(cuda=cuda, mps=mps), "auto"), expected)
+
+    def test_explicit_selectors_are_validated(self) -> None:
+        torch = _FakeTorch(cuda=True, mps=True)
+        self.assertEqual(resolve_device(torch, "cpu"), "cpu")
+        self.assertEqual(resolve_device(torch, "cuda"), "cuda")
+        self.assertEqual(resolve_device(torch, "mps"), "mps")
+        self.assertEqual(resolve_device(torch), "cuda")
+        for selector in ("gpu", "CUDA", "", None, 123):
+            with self.subTest(selector=selector):
+                with self.assertRaises(ValueError):
+                    resolve_device(torch, selector)  # type: ignore[arg-type]
+
+    def test_unavailable_explicit_devices_and_availability_errors_do_not_fall_back(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_device(_FakeTorch(cuda=False, mps=True), "cuda")
+        with self.assertRaises(ValueError):
+            resolve_device(_FakeTorch(cuda=True, mps=False), "mps")
+        with self.assertRaises(ValueError):
+            resolve_device(_FakeTorch(cuda=False, mps=None), "mps")
+        with self.assertRaises(ValueError):
+            resolve_device(_FakeTorch(cuda=RuntimeError("cuda probe failed"), mps=True), "auto")
+        with self.assertRaises(ValueError):
+            resolve_device(_FakeTorch(cuda=False, mps=RuntimeError("mps probe failed")), "auto")
+
+    def test_every_tokenizer_tensor_moves_to_the_resolved_device(self) -> None:
+        tensors = {
+            "input_ids": _RecordingTensor(),
+            "attention_mask": _RecordingTensor(),
+            "token_type_ids": _RecordingTensor(),
+        }
+        moved = _move_inputs_to_device({**tensors, "metadata": "unchanged"}, "mps")
+        for name, tensor in tensors.items():
+            self.assertIs(moved[name], tensor)
+            self.assertEqual(tensor.moved_to, ["mps"])
+        self.assertEqual(moved["metadata"], "unchanged")
+
+
 class PretrainedEncoderBoundaryTests(unittest.TestCase):
-    def _stub(self) -> PretrainedEncoder:
+    def _stub(self, *, device: str = "cpu") -> PretrainedEncoder:
         return PretrainedEncoder(
             tokenizer=None,
             model=None,
@@ -69,7 +191,16 @@ class PretrainedEncoderBoundaryTests(unittest.TestCase):
             dimension=4,
             pooling="test",
             max_tokens=8,
+            device=device,
         )
+
+    def test_direct_encoder_defaults_to_cpu_and_rejects_unresolved_selector(self) -> None:
+        self.assertEqual(self._stub().device, "cpu")
+        for selector in ("auto", "gpu", ""):
+            with self.subTest(selector=selector):
+                with self.assertRaises(ValidationError) as context:
+                    self._stub(device=selector)
+                self.assertEqual(context.exception.code, "invalid_device")
 
     def test_schema_is_versioned(self) -> None:
         self.assertEqual(PRETRAINED_ENCODER_SCHEMA, "homework-model.pretrained-encoder-artifact/1")
@@ -156,6 +287,81 @@ class PretrainedEncoderBoundaryTests(unittest.TestCase):
                 load_pretrained_encoder(root, torch_dtype="float16")
             self.assertEqual(dtype.exception.code, "unsupported_pretrained_dtype")
 
+    def test_load_device_validation_and_unavailable_are_typed_before_weight_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "snapshot"
+            _write_fake_snapshot(root)
+            for selector in ("gpu", "CUDA", "", None):
+                with self.subTest(selector=selector):
+                    with patch("homework_model.pretrained._require_runtime") as runtime:
+                        with self.assertRaises(ValidationError) as context:
+                            load_pretrained_encoder(root, device=selector)  # type: ignore[arg-type]
+                        self.assertEqual(context.exception.code, "invalid_device")
+                        runtime.assert_not_called()
+            unavailable = [
+                (_FakeTorch(cuda=False, mps=True), "cuda"),
+                (_FakeTorch(cuda=True, mps=False), "mps"),
+                (_FakeTorch(cuda=RuntimeError("cuda probe failed"), mps=True), "auto"),
+            ]
+            for torch, selector in unavailable:
+                with self.subTest(selector=selector):
+                    transformers, calls, _ = _fake_transformers()
+                    with patch(
+                        "homework_model.pretrained._require_runtime",
+                        return_value=(torch, transformers),
+                    ):
+                        with self.assertRaises(ArtifactError) as context:
+                            load_pretrained_encoder(root, device=selector)
+                    self.assertEqual(context.exception.code, "pretrained_device_unavailable")
+                    self.assertEqual(calls, [])
+
+    def test_load_resolves_device_once_and_keeps_identity_independent_of_device(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "snapshot"
+            _write_fake_snapshot(root)
+            cases = [
+                (True, True, "auto", "cuda"),
+                (False, True, "auto", "mps"),
+                (False, False, "auto", "cpu"),
+                (True, True, "cpu", "cpu"),
+                (True, True, "mps", "mps"),
+            ]
+            baseline: tuple[str, str, dict[str, Any]] | None = None
+            for cuda, mps, selector, expected in cases:
+                with self.subTest(selector=selector, cuda=cuda, mps=mps):
+                    torch = _FakeTorch(cuda=cuda, mps=mps)
+                    transformers, calls, model = _fake_transformers()
+                    with patch(
+                        "homework_model.pretrained._require_runtime",
+                        return_value=(torch, transformers),
+                    ):
+                        encoder = load_pretrained_encoder(root, device=selector)
+                    self.assertEqual(encoder.device, expected)
+                    self.assertEqual(model.to_devices, [expected])
+                    self.assertEqual([name for name, _, _ in calls], ["tokenizer", "model"])
+                    self.assertNotIn("device", encoder.provenance)
+                    identity = (encoder.artifact_id, encoder.artifact_sha256, encoder.provenance)
+                    if baseline is None:
+                        baseline = identity
+                    else:
+                        self.assertEqual(identity, baseline)
+
+    def test_model_placement_failure_is_typed_without_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "snapshot"
+            _write_fake_snapshot(root)
+            model = _RecordingModel(placement_error=RuntimeError("placement failed"))
+            transformers, _, _ = _fake_transformers(model)
+            torch = _FakeTorch(cuda=True, mps=True)
+            with patch(
+                "homework_model.pretrained._require_runtime",
+                return_value=(torch, transformers),
+            ):
+                with self.assertRaises(ArtifactError) as context:
+                    load_pretrained_encoder(root, device="cuda")
+            self.assertEqual(context.exception.code, "pretrained_load_failed")
+            self.assertEqual(model.to_devices, ["cuda"])
+
     def test_smoke_explicit_pretrained_snapshot_does_not_fall_back_to_synthetic(self) -> None:
         from homework_model import PilotPackageResolver
         from test_development_package import build_development_subset_package
@@ -179,6 +385,131 @@ class PretrainedEncoderBoundaryTests(unittest.TestCase):
                     pretrained_encoder=Path(directory) / "absent-snapshot",
                 )
             self.assertEqual(conflict.exception.code, "conflicting_encoder_selection")
+
+
+def _expected_auto_device(torch: Any) -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+@unittest.skipUnless(_HAS_RUNTIME, "optional torch/transformers runtime is not installed")
+class RealRuntimeDeviceTests(unittest.TestCase):
+    def _fake_encoder(self, torch: Any, device: str) -> tuple[PretrainedEncoder, Any]:
+        class FakeTokenizer:
+            def __call__(self, texts: list[str], **kwargs: Any) -> dict[str, Any]:
+                if kwargs.get("return_tensors") != "pt":
+                    return {"input_ids": [[1, 2, 3] for _ in texts]}
+                count = len(texts)
+                return {
+                    "input_ids": torch.tensor([[1, 2, 3]] * count, dtype=torch.long),
+                    "attention_mask": torch.tensor([[1, 1, 1]] * count, dtype=torch.long),
+                    "token_type_ids": torch.tensor([[0, 0, 0]] * count, dtype=torch.long),
+                }
+
+        class FakeModel:
+            def __init__(self) -> None:
+                self.seen: list[dict[str, str]] = []
+
+            def __call__(self, **inputs: Any) -> Any:
+                self.seen.append(
+                    {
+                        name: value.device.type
+                        for name, value in inputs.items()
+                        if hasattr(value, "device")
+                    }
+                )
+                ids = inputs["input_ids"]
+                hidden = torch.ones(
+                    (ids.shape[0], ids.shape[1], 4),
+                    dtype=torch.float32,
+                    device=ids.device,
+                )
+                return SimpleNamespace(last_hidden_state=hidden)
+
+        model = FakeModel()
+        encoder = PretrainedEncoder(
+            tokenizer=FakeTokenizer(),
+            model=model,
+            artifact_id="device-test@1",
+            artifact_sha256="b" * 64,
+            dimension=4,
+            pooling="test",
+            max_tokens=None,
+            device=device,
+        )
+        return encoder, model
+
+    def test_auto_resolution_matches_actual_runtime_and_uses_available_accelerator(self) -> None:
+        import torch
+
+        expected = _expected_auto_device(torch)
+        self.assertEqual(resolve_device(torch, "auto"), expected)
+        self.assertEqual(resolve_device(torch, "cpu"), "cpu")
+        if expected == "cuda":
+            self.assertEqual(resolve_device(torch, "cuda"), "cuda")
+        elif expected == "mps":
+            self.assertEqual(resolve_device(torch, "mps"), "mps")
+        if not torch.cuda.is_available():
+            with self.assertRaises(ValueError):
+                resolve_device(torch, "cuda")
+        mps = getattr(getattr(torch, "backends", None), "mps", None)
+        if mps is None or not mps.is_available():
+            with self.assertRaises(ValueError):
+                resolve_device(torch, "mps")
+
+    def test_encode_moves_all_tokenizer_tensors_and_returns_cpu_vectors(self) -> None:
+        import torch
+
+        import homework_model.pretrained as pretrained_module
+
+        device = _expected_auto_device(torch)
+        encoder, model = self._fake_encoder(torch, device)
+        chunks = [
+            Chunk("a", "alpha", MediaType.TEXT),
+            Chunk("b", "beta", MediaType.CODE),
+        ]
+        with patch.object(pretrained_module, "_require_runtime", return_value=(torch, None)):
+            result = encoder.encode(chunks)
+        self.assertEqual(encoder.device, device)
+        self.assertEqual(
+            model.seen,
+            [
+                {
+                    "input_ids": device,
+                    "attention_mask": device,
+                    "token_type_ids": device,
+                }
+            ],
+        )
+        self.assertEqual([item.chunk_id for item in result.embeddings], ["a", "b"])
+        for item in result.embeddings:
+            self.assertEqual(item.vector, (0.5, 0.5, 0.5, 0.5))
+
+    def test_explicit_cpu_parity_is_only_asserted_on_the_same_resolved_device(self) -> None:
+        import torch
+
+        import homework_model.pretrained as pretrained_module
+
+        auto_device = _expected_auto_device(torch)
+        auto_encoder, _ = self._fake_encoder(torch, auto_device)
+        cpu_encoder, _ = self._fake_encoder(torch, "cpu")
+        chunks = [Chunk("same", "alpha beta", MediaType.TEXT)]
+        with patch.object(pretrained_module, "_require_runtime", return_value=(torch, None)):
+            auto_result = auto_encoder.encode(chunks)
+            cpu_result = cpu_encoder.encode(chunks)
+        self.assertEqual(cpu_encoder.device, "cpu")
+        self.assertEqual(cpu_result.artifact_id, auto_result.artifact_id)
+        self.assertEqual(cpu_result.artifact_sha256, auto_result.artifact_sha256)
+        for item in cpu_result.embeddings:
+            self.assertEqual(item.vector, (0.5, 0.5, 0.5, 0.5))
+        if auto_device == "cpu":
+            self.assertEqual(cpu_result, auto_result)
+        else:
+            self.assertNotEqual(auto_encoder.device, "cpu")
 
 
 @unittest.skipUnless(_HAS_RUNTIME, "optional torch/transformers runtime is not installed")
@@ -209,6 +540,7 @@ class RealPretrainedEncoderTests(unittest.TestCase):
         self.assertIsInstance(self.encoder, Encoder)
         self.assertEqual(self.encoder.dimension, 1024)
         self.assertEqual(self.encoder.max_tokens, 32768)
+        self.assertNotIn("device", self.encoder.provenance)
         self.assertEqual(
             self.encoder.artifact_id,
             "Qwen/Qwen3-Embedding-0.6B@" + _PINNED_REVISION,
@@ -228,6 +560,31 @@ class RealPretrainedEncoderTests(unittest.TestCase):
         self.assertEqual(provenance["model_revision"], _PINNED_REVISION)
         self.assertIn("nfkc", provenance["preprocessing"])
         self.assertIn("l2-normalized-last-token", provenance["pooling"])
+
+    def test_real_auto_uses_the_resolved_runtime_device(self) -> None:
+        import torch
+
+        self.assertEqual(self.encoder.device, _expected_auto_device(torch))
+
+    def test_real_explicit_cpu_matches_auto_only_when_cpu_is_resolved(self) -> None:
+        import torch
+
+        if _expected_auto_device(torch) != "cpu":
+            self.skipTest("auto resolved an accelerator; no cross-device bitwise parity is promised")
+        cpu_encoder = load_pretrained_encoder(
+            _SNAPSHOT,
+            model_id="Qwen/Qwen3-Embedding-0.6B",
+            revision=_PINNED_REVISION,
+            device="cpu",
+        )
+        self.assertEqual(cpu_encoder.device, "cpu")
+        self.assertEqual(cpu_encoder.artifact_id, self.encoder.artifact_id)
+        self.assertEqual(cpu_encoder.artifact_sha256, self.encoder.artifact_sha256)
+        chunks = [Chunk("parity", "alpha beta", MediaType.TEXT)]
+        self.assertEqual(
+            cpu_encoder.encode(chunks).embeddings[0].vector,
+            self.encoder.encode(chunks).embeddings[0].vector,
+        )
 
     def test_real_encoder_applies_approved_normalization_equivalently(self) -> None:
         first = self.encoder.encode([Chunk("a", "ＡＬＰＨＡ\t beta\n", MediaType.TEXT)]).embeddings[0].vector
@@ -301,6 +658,29 @@ class RealPretrainedEncoderTests(unittest.TestCase):
         self.assertEqual(result["batches"], 1)
         self.assertTrue(all(result["structural_checks"].values()))
         self.assertNotIn("metrics", result)
+
+
+class PretrainedImportBoundaryTests(unittest.TestCase):
+    def test_importing_pretrained_does_not_import_optional_runtime(self) -> None:
+        source_dir = Path(__file__).resolve().parents[1] / "src"
+        env = os.environ.copy()
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = str(source_dir) + (os.pathsep + existing if existing else "")
+        script = (
+            "import sys\n"
+            "import homework_model\n"
+            "import homework_model.pretrained as pretrained\n"
+            "assert 'torch' not in sys.modules, 'torch imported at module scope'\n"
+            "assert 'transformers' not in sys.modules, 'transformers imported at module scope'\n"
+            "assert pretrained.resolve_device.__name__ == 'resolve_device'\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

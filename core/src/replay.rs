@@ -915,6 +915,10 @@ pub struct LoadedArtifact {
     /// Explicit verified encoder pooling metadata when declared by a
     /// pretrained snapshot encoder; absent for other encoders and roles.
     pub pooling: Option<String>,
+    /// Resolved pretrained runtime device (`cpu`, `cuda`, or `mps`) carried as
+    /// runtime provenance; absent for non-pretrained encoders and other roles.
+    /// This is not part of the encoder artifact identity or hash.
+    pub device: Option<String>,
 }
 
 fn validate_loaded_artifact_fields(artifact: &LoadedArtifact) -> Result<(), DetectionError> {
@@ -946,6 +950,16 @@ fn validate_loaded_artifact_fields(artifact: &LoadedArtifact) -> Result<(), Dete
             "replay_artifact_invalid",
             "only the encoder artifact may carry preprocessing/pooling metadata",
         ));
+    }
+    if let Some(device) = &artifact.device {
+        if artifact.role != LoadedArtifactRole::Encoder
+            || !crate::model::is_resolved_runtime_device(device)
+        {
+            return Err(replay_error(
+                "replay_artifact_invalid",
+                "resolved pretrained runtime device is invalid for this artifact role",
+            ));
+        }
     }
     Ok(())
 }
@@ -1063,6 +1077,10 @@ fn compute_replay_provenance_sha256(
         if let Some(pooling) = &artifact.pooling {
             update_framed(&mut hash, b"encoder_pooling");
             update_framed(&mut hash, pooling.as_bytes());
+        }
+        if let Some(device) = &artifact.device {
+            update_framed(&mut hash, b"encoder_device");
+            update_framed(&mut hash, device.as_bytes());
         }
     }
     lowercase_hex(hash.finalize().as_slice())
