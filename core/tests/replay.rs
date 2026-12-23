@@ -79,12 +79,18 @@ fn loaded_artifacts(manifest: &VersionManifest) -> Vec<LoadedArtifact> {
             artifact_id: manifest.encoder_artifact_id.clone(),
             artifact_sha256: manifest.encoder_artifact_sha256.clone(),
             version: "encoder-v1".to_owned(),
+            preprocessing: None,
+            pooling: None,
+            device: None,
         },
         LoadedArtifact {
             role: LoadedArtifactRole::Scorer,
             artifact_id: "scorer-1".to_owned(),
             artifact_sha256: sha256_hex(b"scorer"),
             version: "scorer-v1".to_owned(),
+            preprocessing: None,
+            pooling: None,
+            device: None,
         },
     ];
     if let Some(version) = manifest.calibration_version.as_ref() {
@@ -93,6 +99,9 @@ fn loaded_artifacts(manifest: &VersionManifest) -> Vec<LoadedArtifact> {
             artifact_id: "calibration-1".to_owned(),
             artifact_sha256: sha256_hex(b"calibration"),
             version: version.clone(),
+            preprocessing: None,
+            pooling: None,
+            device: None,
         });
     }
     artifacts
@@ -793,6 +802,9 @@ fn replay_provenance_binds_artifacts_and_verifies_manifest_matches() {
         artifact_id: "calibration-1".to_owned(),
         artifact_sha256: sha256_hex(b"calibration"),
         version: "calibration-1".to_owned(),
+        preprocessing: None,
+        pooling: None,
+        device: None,
     });
     expect_error(
         ReplayProvenance::from_prepared(&prepared, &manifest, &undeclared_calibration),
@@ -805,6 +817,9 @@ fn replay_provenance_binds_artifacts_and_verifies_manifest_matches() {
         artifact_id: "threshold-1".to_owned(),
         artifact_sha256: sha256_hex(b"threshold"),
         version: manifest.versions.threshold_policy_version.clone(),
+        preprocessing: None,
+        pooling: None,
+        device: None,
     });
     let threshold_provenance =
         ReplayProvenance::from_prepared(&prepared, &manifest, &with_threshold).expect("threshold");
@@ -855,6 +870,117 @@ fn replay_provenance_binds_artifacts_and_verifies_manifest_matches() {
     assert_ne!(
         encoder_provenance.replay_provenance_sha256,
         provenance.replay_provenance_sha256
+    );
+}
+
+#[test]
+fn replay_provenance_exposes_encoder_preprocessing_and_pooling_metadata() {
+    let (prepared, manifest) = prepare_base();
+    let base_loaded = loaded_artifacts(&manifest.versions);
+    let mut loaded = base_loaded.clone();
+    let encoder = loaded
+        .iter_mut()
+        .find(|artifact| artifact.role == LoadedArtifactRole::Encoder)
+        .expect("fixture has an encoder artifact");
+    encoder.preprocessing =
+        Some("frozen-nfkc-casefold-whitespace-v1-no-instruction".to_owned());
+    encoder.pooling = Some("l2-normalized-last-token-left-padding-v1".to_owned());
+
+    let provenance = ReplayProvenance::from_prepared(&prepared, &manifest, &loaded)
+        .expect("encoder metadata provenance verifies");
+    let encoder_artifact = provenance
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.role == LoadedArtifactRole::Encoder)
+        .expect("encoder artifact retained");
+    assert_eq!(
+        encoder_artifact.preprocessing.as_deref(),
+        Some("frozen-nfkc-casefold-whitespace-v1-no-instruction")
+    );
+    assert_eq!(
+        encoder_artifact.pooling.as_deref(),
+        Some("l2-normalized-last-token-left-padding-v1")
+    );
+    assert_eq!(encoder_artifact.version, "encoder-v1");
+    assert_eq!(
+        encoder_artifact.artifact_sha256,
+        manifest.versions.encoder_artifact_sha256
+    );
+    provenance
+        .verify_for_prepared(&prepared, &manifest, &loaded)
+        .expect("explicit metadata provenance verifies");
+
+    let without_metadata = ReplayProvenance::from_prepared(&prepared, &manifest, &base_loaded)
+        .expect("metadata-free provenance verifies");
+    assert_ne!(
+        provenance.replay_provenance_sha256,
+        without_metadata.replay_provenance_sha256,
+        "encoder preprocessing/pooling metadata must bind into replay provenance"
+    );
+
+    let mut changed_loaded = loaded.clone();
+    for artifact in &mut changed_loaded {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.pooling = Some("other-pooling".to_owned());
+        }
+    }
+    let changed_provenance = ReplayProvenance::from_prepared(&prepared, &manifest, &changed_loaded)
+        .expect("changed metadata provenance verifies against its own digest");
+    assert_ne!(
+        provenance.replay_provenance_sha256,
+        changed_provenance.replay_provenance_sha256
+    );
+    let artifact = artifact_for(&prepared, &manifest);
+    expect_error(
+        compare_run_artifacts(
+            ReplayRunInput {
+                prepared: &prepared,
+                artifact: &artifact,
+                provenance: &provenance,
+                loaded_artifacts: &loaded,
+            },
+            ReplayRunInput {
+                prepared: &prepared,
+                artifact: &artifact,
+                provenance: &changed_provenance,
+                loaded_artifacts: &changed_loaded,
+            },
+        ),
+        "replay_provenance_mismatch",
+    );
+
+    let mut tampered = provenance.clone();
+    for artifact in &mut tampered.artifacts {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.preprocessing = Some("tampered-preprocessing".to_owned());
+        }
+    }
+    expect_error(
+        tampered.verify_for_prepared(&prepared, &manifest, &loaded),
+        "replay_provenance_mismatch",
+    );
+
+    let mut half_metadata = loaded.clone();
+    for artifact in &mut half_metadata {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.pooling = None;
+        }
+    }
+    expect_error(
+        ReplayProvenance::from_prepared(&prepared, &manifest, &half_metadata),
+        "replay_artifact_invalid",
+    );
+
+    let mut non_encoder_metadata = loaded.clone();
+    for artifact in &mut non_encoder_metadata {
+        if artifact.role == LoadedArtifactRole::Scorer {
+            artifact.preprocessing = Some("preprocessing".to_owned());
+            artifact.pooling = Some("pooling".to_owned());
+        }
+    }
+    expect_error(
+        ReplayProvenance::from_prepared(&prepared, &manifest, &non_encoder_metadata),
+        "replay_artifact_invalid",
     );
 }
 
@@ -1318,6 +1444,9 @@ fn replay_comparison_gate_rejects_provenance_and_version_mismatches() {
         artifact_id: "threshold-1".to_owned(),
         artifact_sha256: sha256_hex(b"threshold"),
         version: base.manifest.versions.threshold_policy_version.clone(),
+        preprocessing: None,
+        pooling: None,
+        device: None,
     });
     let threshold_provenance =
         ReplayProvenance::from_prepared(&base.prepared, &base.manifest, &threshold_loaded)
@@ -2307,4 +2436,122 @@ fn dataset_pair_join_rejects_invalid_rows_scope_and_unverified_evidence() {
             &evidence.right.content_sha256,
         )
         .expect("presentation side resolves against reverse submission");
+}
+
+#[test]
+fn replay_provenance_binds_resolved_pretrained_device() {
+    let (prepared, manifest) = prepare_base();
+    let snapshot = prepared
+        .verify_input_snapshot_sha256()
+        .expect("snapshot verification");
+    let context_provenance = EffectiveAnalysisContext::from_prepared(&prepared, &manifest)
+        .expect("analysis context builds")
+        .provenance();
+
+    let mut cpu_loaded = loaded_artifacts(&manifest.versions);
+    for artifact in &mut cpu_loaded {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.device = Some("cpu".to_owned());
+        }
+    }
+    let cpu_provenance =
+        ReplayProvenance::from_prepared(&prepared, &manifest, &cpu_loaded).expect("cpu provenance");
+    assert_lowercase_sha256(&cpu_provenance.replay_provenance_sha256);
+    assert_eq!(
+        cpu_provenance
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.role == LoadedArtifactRole::Encoder)
+            .and_then(|artifact| artifact.device.as_deref()),
+        Some("cpu")
+    );
+    cpu_provenance
+        .verify_for_prepared(&prepared, &manifest, &cpu_loaded)
+        .expect("matching device provenance verifies");
+
+    assert_eq!(
+        prepared
+            .verify_input_snapshot_sha256()
+            .expect("snapshot verification"),
+        snapshot,
+        "resolved device must not change the content snapshot digest"
+    );
+    assert_eq!(
+        EffectiveAnalysisContext::from_prepared(&prepared, &manifest)
+            .expect("analysis context builds")
+            .provenance(),
+        context_provenance,
+        "resolved device must not change the analysis-context digest"
+    );
+
+    let mut no_device_loaded = cpu_loaded.clone();
+    for artifact in &mut no_device_loaded {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.device = None;
+        }
+    }
+    let no_device_provenance =
+        ReplayProvenance::from_prepared(&prepared, &manifest, &no_device_loaded)
+            .expect("device-absent provenance");
+    assert_ne!(
+        cpu_provenance.replay_provenance_sha256,
+        no_device_provenance.replay_provenance_sha256,
+        "resolved device must bind replay provenance"
+    );
+    let mut mps_loaded = cpu_loaded.clone();
+    for artifact in &mut mps_loaded {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.device = Some("mps".to_owned());
+        }
+    }
+    let mps_provenance =
+        ReplayProvenance::from_prepared(&prepared, &manifest, &mps_loaded).expect("mps provenance");
+    assert_ne!(
+        cpu_provenance.replay_provenance_sha256,
+        mps_provenance.replay_provenance_sha256
+    );
+    expect_error(
+        cpu_provenance.verify(&snapshot, &manifest.versions, &mps_loaded),
+        "replay_artifact_mismatch",
+    );
+
+    let artifact = artifact_for(&prepared, &manifest);
+    expect_error(
+        compare_run_artifacts(
+            ReplayRunInput::new(&prepared, &artifact, &cpu_provenance, &cpu_loaded),
+            ReplayRunInput::new(&prepared, &artifact, &mps_provenance, &mps_loaded),
+        ),
+        "replay_provenance_mismatch",
+    );
+
+    let mut invalid_device = cpu_loaded.clone();
+    for artifact in &mut invalid_device {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.device = Some("tpu".to_owned());
+        }
+    }
+    expect_error(
+        ReplayProvenance::from_prepared(&prepared, &manifest, &invalid_device),
+        "replay_artifact_invalid",
+    );
+    let mut empty_device = cpu_loaded.clone();
+    for artifact in &mut empty_device {
+        if artifact.role == LoadedArtifactRole::Encoder {
+            artifact.device = Some(String::new());
+        }
+    }
+    expect_error(
+        ReplayProvenance::from_prepared(&prepared, &manifest, &empty_device),
+        "replay_artifact_invalid",
+    );
+    let mut scorer_device = cpu_loaded.clone();
+    for artifact in &mut scorer_device {
+        if artifact.role == LoadedArtifactRole::Scorer {
+            artifact.device = Some("cpu".to_owned());
+        }
+    }
+    expect_error(
+        ReplayProvenance::from_prepared(&prepared, &manifest, &scorer_device),
+        "replay_artifact_invalid",
+    );
 }

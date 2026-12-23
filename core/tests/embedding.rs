@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use homework_core::embedding::{
-    ArtifactSpec, ENCODE_BATCH_SIZE, EmbeddedModel, V1_SCORING_FEATURE_NAMES,
+    ArtifactSpec, ENCODE_BATCH_SIZE, EmbeddedModel, EncoderSpec, V1_SCORING_FEATURE_NAMES,
     chunks_for_prepared_file, chunks_for_prepared_submission, cosine_similarity,
     encode_prepared_submission,
 };
@@ -41,6 +41,10 @@ fn encoder_spec() -> ArtifactSpec {
         ENCODER_SHA,
     )
     .expect("pinned encoder artifact spec must be valid")
+}
+
+fn hashing_encoder_spec() -> EncoderSpec {
+    EncoderSpec::Hashing(encoder_spec())
 }
 
 fn scorer_spec() -> ArtifactSpec {
@@ -223,11 +227,14 @@ fn python_fixture_reference(
 
 #[test]
 fn encoder_matches_direct_standalone_reference_and_preserves_order() {
-    let adapter = EmbeddedModel::load_encoder(encoder_spec()).expect("encoder artifact loads");
+    let adapter =
+        EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("encoder artifact loads");
     let encoder = adapter.encoder_identity();
     assert_eq!(encoder.artifact_id, ENCODER_ID);
     assert_eq!(encoder.artifact_sha256, ENCODER_SHA);
     assert_eq!(encoder.version, "1.0.0");
+    assert_eq!(encoder.model_revision, None);
+    assert_eq!(encoder.device, None);
     assert_eq!(encoder.normalization, "nfkc-casefold-whitespace-v1");
     assert_eq!(encoder.pooling, "l2-normalized-mean");
     assert_eq!(encoder.dimension, 64);
@@ -244,6 +251,8 @@ fn encoder_matches_direct_standalone_reference_and_preserves_order() {
     assert_eq!(identity.encoder_id, ENCODER_ID);
     assert_eq!(identity.encoder_sha256, ENCODER_SHA);
     assert_eq!(identity.encoder_version, "1.0.0");
+    assert_eq!(identity.model_revision, None);
+    assert_eq!(identity.device, None);
     assert_eq!(identity.scorer, None);
     assert!(!identity.scorer_v1);
     assert_eq!(
@@ -306,7 +315,7 @@ fn encoder_matches_direct_standalone_reference_and_preserves_order() {
 
 #[test]
 fn precomputed_fixture_cosines_and_scores_match_and_synthetic_scorer_is_parity_only() {
-    let adapter = EmbeddedModel::load(encoder_spec(), Some(scorer_spec()))
+    let adapter = EmbeddedModel::load(hashing_encoder_spec(), Some(scorer_spec()))
         .expect("encoder and scorer artifacts load");
     let scorer_identity = adapter.scorer_identity().expect("scorer identity recorded");
     assert_eq!(scorer_identity.artifact_id, SCORER_ID);
@@ -430,7 +439,7 @@ fn precomputed_fixture_cosines_and_scores_match_and_synthetic_scorer_is_parity_o
 
 #[test]
 fn scorer_validation_errors_preserve_code_and_category() {
-    let adapter = EmbeddedModel::load(encoder_spec(), Some(scorer_spec()))
+    let adapter = EmbeddedModel::load(hashing_encoder_spec(), Some(scorer_spec()))
         .expect("encoder and scorer artifacts load");
     let mut features = BTreeMap::new();
     for name in V1_SCORING_FEATURE_NAMES {
@@ -471,7 +480,7 @@ fn scorer_validation_errors_preserve_code_and_category() {
     assert_eq!(error.category, "feature");
 
     let encoder_only =
-        EmbeddedModel::load_encoder(encoder_spec()).expect("encoder-only adapter loads");
+        EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("encoder-only adapter loads");
     let error = encoder_only
         .score(&features)
         .expect_err("missing scorer fails");
@@ -501,7 +510,8 @@ fn artifact_checks_and_encoder_validation_errors_are_typed() {
         ENCODER_SHA,
     )
     .expect("spec shape is valid");
-    let error = EmbeddedModel::load_encoder(missing_path).expect_err("missing artifact fails");
+    let error = EmbeddedModel::load_encoder(EncoderSpec::Hashing(missing_path))
+        .expect_err("missing artifact fails");
     assert_eq!(error.code, "missing_artifact");
     assert_eq!(error.category, "artifact");
     assert!(!error.message.contains("missing-encoder.json"));
@@ -512,7 +522,8 @@ fn artifact_checks_and_encoder_validation_errors_are_typed() {
         "0".repeat(64),
     )
     .expect("spec shape is valid");
-    let error = EmbeddedModel::load_encoder(wrong_hash).expect_err("hash mismatch fails");
+    let error = EmbeddedModel::load_encoder(EncoderSpec::Hashing(wrong_hash))
+        .expect_err("hash mismatch fails");
     assert_eq!(error.code, "artifact_hash_mismatch");
     assert_eq!(error.category, "artifact");
     assert!(!error.message.contains("encoder.json"));
@@ -523,7 +534,8 @@ fn artifact_checks_and_encoder_validation_errors_are_typed() {
         ENCODER_SHA,
     )
     .expect("spec shape is valid");
-    let error = EmbeddedModel::load_encoder(wrong_id).expect_err("artifact id mismatch fails");
+    let error = EmbeddedModel::load_encoder(EncoderSpec::Hashing(wrong_id))
+        .expect_err("artifact id mismatch fails");
     assert_eq!(error.code, "artifact_id_mismatch");
     assert_eq!(error.category, "artifact");
 
@@ -533,12 +545,12 @@ fn artifact_checks_and_encoder_validation_errors_are_typed() {
         "0".repeat(64),
     )
     .expect("spec shape is valid");
-    let error = EmbeddedModel::load(encoder_spec(), Some(wrong_scorer_hash))
+    let error = EmbeddedModel::load(hashing_encoder_spec(), Some(wrong_scorer_hash))
         .expect_err("scorer hash mismatch fails");
     assert_eq!(error.code, "artifact_hash_mismatch");
     assert_eq!(error.category, "artifact");
 
-    let adapter = EmbeddedModel::load_encoder(encoder_spec()).expect("encoder loads");
+    let adapter = EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("encoder loads");
     let error = adapter
         .encode(&[Chunk {
             chunk_id: String::new(),
@@ -569,7 +581,7 @@ fn prepared_submission_helpers_encode_in_order_across_batches() {
         .collect();
     let short_body = "The quick brown fox jumps over the lazy dog";
     let run = common::prepared(&[("s2", long_body.as_str()), ("s1", short_body)]);
-    let adapter = EmbeddedModel::load_encoder(encoder_spec()).expect("encoder loads");
+    let adapter = EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("encoder loads");
     let mut total_chunks = 0usize;
 
     for submission in run.submissions() {
@@ -608,6 +620,106 @@ fn prepared_submission_helpers_encode_in_order_across_batches() {
         total_chunks > ENCODE_BATCH_SIZE,
         "prepared helper test must cross a batch boundary"
     );
+}
+
+#[test]
+fn pretrained_selection_is_explicit_validated_and_never_falls_back() {
+    let empty_model_id = EncoderSpec::Pretrained {
+        artifact: encoder_spec(),
+        model_id: String::new(),
+        revision: "rev-1".to_owned(),
+        device: None,
+    };
+    let error = EmbeddedModel::load_encoder(empty_model_id).expect_err("empty model id fails");
+    assert_eq!(error.code, "invalid_model_id");
+    assert_eq!(error.category, "artifact");
+
+    let empty_revision = EncoderSpec::Pretrained {
+        artifact: encoder_spec(),
+        model_id: "model-1".to_owned(),
+        revision: String::new(),
+        device: None,
+    };
+    let error = EmbeddedModel::load_encoder(empty_revision).expect_err("empty revision fails");
+    assert_eq!(error.code, "invalid_revision");
+    assert_eq!(error.category, "artifact");
+
+    let invalid_device = EncoderSpec::Pretrained {
+        artifact: encoder_spec(),
+        model_id: "model-1".to_owned(),
+        revision: "rev-1".to_owned(),
+        device: Some("tpu".to_owned()),
+    };
+    let error = EmbeddedModel::load_encoder(invalid_device)
+        .expect_err("invalid explicit device selector must be rejected");
+    assert_eq!(error.code, "invalid_device");
+    assert_eq!(error.category, "validation");
+
+    let explicit_cpu = EncoderSpec::Pretrained {
+        artifact: encoder_spec(),
+        model_id: "model-1".to_owned(),
+        revision: "rev-1".to_owned(),
+        device: Some("cpu".to_owned()),
+    };
+    let error = EmbeddedModel::load_encoder(explicit_cpu)
+        .expect_err("explicit cpu selection must not fall back to the hashing loader");
+    assert_eq!(error.code, "missing_pretrained_file");
+    assert_eq!(error.category, "artifact");
+
+    let file_not_snapshot = EncoderSpec::Pretrained {
+        artifact: encoder_spec(),
+        model_id: "model-1".to_owned(),
+        revision: "rev-1".to_owned(),
+        device: None,
+    };
+    let error = EmbeddedModel::load_encoder(file_not_snapshot)
+        .expect_err("pretrained selection must not fall back to the hashing loader");
+    assert_eq!(error.code, "missing_pretrained_file");
+    assert_eq!(error.category, "artifact");
+
+    let root = std::env::temp_dir().join(format!(
+        "homework-core-pretrained-snapshot-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    write_minimal_pretrained_snapshot(&root);
+    let digest_spec = ArtifactSpec::new(root.clone(), "model-1@rev-1", "0".repeat(64))
+        .expect("spec shape is valid");
+    let error = EmbeddedModel::load_encoder(EncoderSpec::Pretrained {
+        artifact: digest_spec,
+        model_id: "model-1".to_owned(),
+        revision: "rev-1".to_owned(),
+        device: None,
+    })
+    .expect_err("validated digest mismatch must fail before runtime load");
+    assert_eq!(error.code, "artifact_hash_mismatch");
+    assert_eq!(error.category, "artifact");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn write_minimal_pretrained_snapshot(root: &Path) {
+    std::fs::create_dir_all(root.join("1_Pooling")).expect("snapshot directory is writable");
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":4,"max_position_embeddings":8}"#,
+    )
+    .expect("model config is writable");
+    std::fs::write(
+        root.join("1_Pooling").join("config.json"),
+        r#"{"word_embedding_dimension":4,"pooling_mode_lasttoken":true}"#,
+    )
+    .expect("pooling config is writable");
+    for relative in [
+        "config_sentence_transformers.json",
+        "modules.json",
+        "model.safetensors",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+    ] {
+        std::fs::write(root.join(relative), "{}").expect("snapshot file is writable");
+    }
 }
 
 #[test]

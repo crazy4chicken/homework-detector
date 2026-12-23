@@ -629,7 +629,7 @@ fn user_error_message(error: &Error) -> &'static str {
     match error {
         Error::InvalidInput => "invalid input",
         Error::Storage => "storage error",
-        Error::InternalError | Error::CoreOutputInvalid => "internal error",
+        Error::InternalError | Error::CoreOutputInvalid | Error::Detection(_) => "internal error",
         Error::Denied(rejection) => match rejection {
             Rejection::MalformedRequest | Rejection::ValidationFailed => "invalid input",
             other => other.code(),

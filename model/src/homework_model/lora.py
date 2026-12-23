@@ -32,7 +32,7 @@ from typing import Any
 
 from ._canonical import canonical_json, round_f32, sha256_hex
 from .dataset import Label, Split
-from .errors import ArtifactError, SplitLeakageError, TrainingError, ValidationError
+from .errors import ArtifactError, ModelError, SplitLeakageError, TrainingError, ValidationError
 from .features import normalize_for_features
 from .formal_selection import InnerValidationPartition, SelectionProtocol
 from .pretrained import PretrainedEncoder
@@ -41,6 +41,7 @@ from .pretrained import (
     _POOLING_NORMALIZATION,
     _require_runtime,
     _snapshot_identity,
+    resolve_device,
 )
 from .smoke import chunk_scalars
 
@@ -67,6 +68,7 @@ _CHUNK_SCALARS = 256
 _CHUNK_OVERLAP = 64
 _CHUNK_BATCH_SIZE = 16
 _TARGET_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DEVICE_SELECTORS = ("auto", "cpu", "cuda", "mps")
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,10 +415,33 @@ def _prepare_pairs(
     return prepared, exclusions, counts, summary
 
 
-def _seed_torch(torch: Any, seed: int) -> None:
+def _validate_device_selector(device: object) -> str:
+    if not isinstance(device, str) or device not in _DEVICE_SELECTORS:
+        raise ValidationError("device must be auto, cpu, cuda, or mps", code="invalid_lora_device")
+    return device
+
+
+def _resolve_lora_device(torch: Any, device: str, *, error_type: type[ModelError]) -> str:
+    selector = _validate_device_selector(device)
+    try:
+        resolved = resolve_device(torch, selector)
+    except Exception as exc:
+        raise error_type(
+            f"requested device {selector!r} is unavailable", code="lora_device_unavailable"
+        ) from exc
+    if resolved not in ("cpu", "cuda", "mps"):
+        raise error_type("resolved device is not supported", code="lora_device_unavailable")
+    return resolved
+
+
+def _seed_torch(torch: Any, seed: int, device: str) -> None:
     torch.manual_seed(seed)
-    if torch.cuda.is_available():  # pragma: no cover - optional accelerator dependent
+    if device == "cuda" and torch.cuda.is_available():  # pragma: no cover - accelerator dependent
         torch.cuda.manual_seed_all(seed)
+    elif device == "mps":  # pragma: no cover - accelerator dependent
+        mps = getattr(torch, "mps", None)
+        if mps is not None and hasattr(mps, "manual_seed"):
+            mps.manual_seed(seed)
 
 
 def _set_deterministic(torch: Any) -> None:
@@ -438,9 +463,12 @@ def _build_peft_config(peft: Any, config: LoraTrainingConfig) -> Any:
     )
 
 
-def _last_token_hidden(peft_model: Any, torch: Any, tokenizer: Any, chunks: Sequence[str]) -> Any:
+def _last_token_hidden(
+    peft_model: Any, torch: Any, tokenizer: Any, chunks: Sequence[str], device: str
+) -> Any:
     """Run the wrapped local feature-extraction model over already-normalized chunks."""
     encoded = tokenizer(list(chunks), padding=True, truncation=False, return_tensors="pt")
+    encoded = {name: tensor.to(device) for name, tensor in encoded.items()}
     output = peft_model(**encoded)
     hidden = output.last_hidden_state
     mask = encoded["attention_mask"]
@@ -460,16 +488,17 @@ def _encode_side_chunks(
     chunks: Sequence[str],
     *,
     with_grad: bool,
+    device: str,
 ) -> Any:
     """Encode one side's chunks through the same shared per-chunk encoder path."""
     vectors = []
     for start in range(0, len(chunks), _CHUNK_BATCH_SIZE):
         batch = chunks[start : start + _CHUNK_BATCH_SIZE]
         if with_grad:
-            vectors.append(_last_token_hidden(peft_model, torch, tokenizer, batch))
+            vectors.append(_last_token_hidden(peft_model, torch, tokenizer, batch, device))
         else:
             with torch.no_grad():
-                vectors.append(_last_token_hidden(peft_model, torch, tokenizer, batch))
+                vectors.append(_last_token_hidden(peft_model, torch, tokenizer, batch, device))
     return torch.cat(vectors, dim=0)
 
 
@@ -520,6 +549,7 @@ def _train_pairs(
     tokenizer: Any,
     pairs: Sequence[_PreparedPair],
     config: LoraTrainingConfig,
+    device: str,
 ) -> tuple[list[float], dict[str, Any]]:
     trainable = [parameter for parameter in peft_model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=config.learning_rate, weight_decay=config.weight_decay)
@@ -539,10 +569,14 @@ def _train_pairs(
                 accumulated_loss = None
                 for pair_index in subgroup:
                     pair = pairs[pair_index]
-                    left_vectors = _encode_side_chunks(peft_model, torch, tokenizer, pair.left_chunks, with_grad=True)
-                    right_vectors = _encode_side_chunks(peft_model, torch, tokenizer, pair.right_chunks, with_grad=True)
+                    left_vectors = _encode_side_chunks(
+                        peft_model, torch, tokenizer, pair.left_chunks, with_grad=True, device=device
+                    )
+                    right_vectors = _encode_side_chunks(
+                        peft_model, torch, tokenizer, pair.right_chunks, with_grad=True, device=device
+                    )
                     similarity = (left_vectors @ right_vectors.transpose(0, 1)).max()
-                    target = torch.tensor(pair.label, dtype=torch.float32)
+                    target = torch.tensor(pair.label, dtype=torch.float32, device=similarity.device)
                     pair_loss = torch.nn.functional.binary_cross_entropy_with_logits(
                         config.similarity_scale * similarity, target
                     )
@@ -612,6 +646,7 @@ class LoraEncoder(PretrainedEncoder):
         adapter_artifact_id: str,
         adapter_sha256: str,
         provenance: Mapping[str, Any],
+        device: str = "cpu",
     ) -> None:
         super().__init__(
             tokenizer=tokenizer,
@@ -623,6 +658,7 @@ class LoraEncoder(PretrainedEncoder):
             max_tokens=max_tokens,
             provenance=provenance,
             torch_dtype="float32",
+            device=device,
         )
         self._adapter_artifact_id = adapter_artifact_id
         self._adapter_sha256 = adapter_sha256
@@ -680,7 +716,7 @@ def train_lora_adapter(
     model_id: str | None = None,
     revision: str | None = None,
     expected_base_sha256: str | None = None,
-    device: str = "cpu",
+    device: str = "auto",
 ) -> LoraTrainingResult:
     """Train a PEFT LoRA arm on explicit inner-train pairs and freeze provenance.
 
@@ -695,8 +731,7 @@ def train_lora_adapter(
         raise ValidationError("config must be a LoraTrainingConfig", code="invalid_lora_config")
     proto = protocol if protocol is not None else SelectionProtocol()
     prepared, exclusions, counts, data_summary = _prepare_pairs(examples, partition, proto)
-    if not isinstance(device, str) or device not in ("cpu", "cuda"):
-        raise ValidationError("device must be cpu or cuda", code="invalid_lora_device")
+    _validate_device_selector(device)
     if adapter_dir is not None and Path(adapter_dir).exists():
         raise ArtifactError("frozen adapter destination already exists", code="adapter_destination_exists")
     torch, transformers, peft = _require_lora_runtime()
@@ -706,8 +741,7 @@ def train_lora_adapter(
     identity = _snapshot_identity(root, model_id=model_id, revision=revision)
     if expected_base_sha256 is not None and expected_base_sha256 != identity.artifact_sha256:
         raise ArtifactError("pretrained encoder artifact digest does not match", code="artifact_hash_mismatch")
-    if device == "cuda" and not torch.cuda.is_available():
-        raise TrainingError("requested CUDA device is unavailable", code="lora_device_unavailable")
+    resolved_device = _resolve_lora_device(torch, device, error_type=TrainingError)
     try:
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             str(root), local_files_only=True, padding_side="left"
@@ -717,15 +751,20 @@ def train_lora_adapter(
         )
     except Exception as exc:
         raise ArtifactError("pretrained snapshot could not be loaded offline", code="pretrained_load_failed") from exc
-    _seed_torch(torch, cfg.seed)
+    _seed_torch(torch, cfg.seed, resolved_device)
     _set_deterministic(torch)
     try:
         lora_config = _build_peft_config(peft, cfg)
         peft_model = peft.get_peft_model(base_model, lora_config)
-        peft_model.to(device)
     except Exception as exc:
         raise TrainingError(
             "LoRA target modules could not be attached to the base model", code="lora_attach_failed"
+        ) from exc
+    try:
+        peft_model.to(resolved_device)
+    except Exception as exc:
+        raise TrainingError(
+            "LoRA model could not be placed on the resolved device", code="lora_device_unavailable"
         ) from exc
     trainable = [(name, parameter) for name, parameter in peft_model.named_parameters() if parameter.requires_grad]
     if not trainable or any("lora_" not in name for name, _ in trainable):
@@ -734,7 +773,7 @@ def train_lora_adapter(
         raise TrainingError("base model weights must remain frozen", code="lora_frozen_base_violation")
     wall_start = time.perf_counter()
     try:
-        epoch_losses, step_info = _train_pairs(peft_model, torch, tokenizer, prepared, cfg)
+        epoch_losses, step_info = _train_pairs(peft_model, torch, tokenizer, prepared, cfg, resolved_device)
     except TrainingError:
         raise
     except Exception as exc:
@@ -782,7 +821,8 @@ def train_lora_adapter(
         "epochs": step_info["epochs"],
         "trainable_parameters": trainable_parameters,
         "total_parameters": total_parameters,
-        "device": device,
+        "device": resolved_device,
+        "precision": "float32",
         "torch_version": str(torch.__version__),
         "transformers_version": str(transformers.__version__),
         "peft_version": str(peft.__version__),
@@ -835,6 +875,7 @@ def train_lora_adapter(
         adapter_artifact_id=adapter_id,
         adapter_sha256=adapter_sha,
         provenance=provenance_body,
+        device=resolved_device,
     )
     return LoraTrainingResult(
         encoder=encoder,
@@ -860,9 +901,10 @@ def load_lora_encoder(
     expected_encoder_sha256: str | None = None,
     model_id: str | None = None,
     revision: str | None = None,
-    device: str = "cpu",
+    device: str = "auto",
 ) -> LoraEncoder:
     """Load a frozen local LoRA adapter over its pinned offline base snapshot."""
+    _validate_device_selector(device)
     torch, transformers, peft = _require_lora_runtime()
     root = Path(snapshot)
     if not root.is_dir():
@@ -931,8 +973,7 @@ def load_lora_encoder(
     # Re-serialize provenance canonically to reject edits that still parse as JSON.
     if canonical_json(provenance) != (directory / LORA_PROVENANCE_FILENAME).read_bytes():
         raise ArtifactError("LoRA provenance file is not canonical frozen JSON", code="invalid_lora_provenance")
-    if device != "cpu" and (device != "cuda" or not torch.cuda.is_available()):
-        raise ArtifactError("requested adapter device is unavailable", code="lora_device_unavailable")
+    resolved_device = _resolve_lora_device(torch, device, error_type=ArtifactError)
     try:
         tokenizer = transformers.AutoTokenizer.from_pretrained(str(root), local_files_only=True, padding_side="left")
         base_model = transformers.AutoModel.from_pretrained(str(root), local_files_only=True, dtype=torch.float32)
@@ -945,9 +986,14 @@ def load_lora_encoder(
         )
         peft_model.eval()
         peft_model.requires_grad_(False)
-        peft_model.to(device)
     except Exception as exc:
         raise ArtifactError("LoRA adapter could not be loaded offline", code="lora_adapter_load_failed") from exc
+    try:
+        peft_model.to(resolved_device)
+    except Exception as exc:
+        raise ArtifactError(
+            "LoRA adapter could not be placed on the resolved device", code="lora_device_unavailable"
+        ) from exc
     return LoraEncoder(
         tokenizer=tokenizer,
         peft_model=peft_model,
@@ -956,4 +1002,5 @@ def load_lora_encoder(
         adapter_artifact_id=adapter_id,
         adapter_sha256=adapter_sha,
         provenance=provenance,
+        device=resolved_device,
     )

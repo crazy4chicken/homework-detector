@@ -16,7 +16,7 @@ use common::{
 use homework_core::coverage::{CoverageReason, PairCoverageObservation, PairStatus, ReasonCount};
 #[cfg(feature = "python")]
 use homework_core::embedding::{
-    ArtifactSpec, EmbeddedModel, cosine_similarity, encode_prepared_submission,
+    ArtifactSpec, EmbeddedModel, EncoderSpec, cosine_similarity, encode_prepared_submission,
 };
 use homework_core::evidence::{RawSpan, Side, validate_evidence_batch};
 #[cfg(feature = "python")]
@@ -1110,12 +1110,18 @@ fn replay_artifacts(manifest: &RunManifest) -> Vec<LoadedArtifact> {
             artifact_id: "scorer-fixture".to_owned(),
             artifact_sha256: sha256_hex(b"scorer-fixture"),
             version: "scorer-1".to_owned(),
+            preprocessing: None,
+            pooling: None,
+            device: None,
         },
         LoadedArtifact {
             role: LoadedArtifactRole::Encoder,
             artifact_id: manifest.versions.encoder_artifact_id.clone(),
             artifact_sha256: manifest.versions.encoder_artifact_sha256.clone(),
             version: "encoder-1".to_owned(),
+            preprocessing: None,
+            pooling: None,
+            device: None,
         },
     ]
 }
@@ -1265,6 +1271,9 @@ fn loaded_policy_artifact(
         artifact_id: provenance.artifact_id.clone(),
         artifact_sha256: provenance.artifact_sha256.clone(),
         version: provenance.version.clone(),
+        preprocessing: None,
+        pooling: None,
+        device: None,
     }
 }
 
@@ -2014,6 +2023,11 @@ fn encoder_spec() -> ArtifactSpec {
 }
 
 #[cfg(feature = "python")]
+fn hashing_encoder_spec() -> EncoderSpec {
+    EncoderSpec::Hashing(encoder_spec())
+}
+
+#[cfg(feature = "python")]
 fn set_real_encoder_manifest(manifest: &mut RunManifest) {
     manifest.versions.encoder_artifact_id = ENCODER_ID.to_owned();
     manifest.versions.encoder_artifact_sha256 = ENCODER_SHA.to_owned();
@@ -2062,7 +2076,7 @@ fn embedded_encoder_helper_reports_real_cosine_without_score_claims() {
     let output = run_pipeline_with_embedded_encoder(
         &prepared,
         &manifest,
-        model_path("artifacts/encoder.json"),
+        hashing_encoder_spec(),
         CalibrationInput::Absent,
         ThresholdPolicyInput::Absent,
         None,
@@ -2101,7 +2115,7 @@ fn embedded_encoder_helper_reports_real_cosine_without_score_claims() {
         "embedded encoder run binds its actual runtime identity"
     );
 
-    let model = EmbeddedModel::load_encoder(encoder_spec()).expect("real encoder loads");
+    let model = EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("real encoder loads");
     let expected = expected_max_cosine(&model, &prepared, "s06", "s07");
     assert!(
         expected > 0.5,
@@ -2168,7 +2182,7 @@ fn candidate_encoder_retrieval_uses_real_encoder_cosines() {
         manifest.versions.candidate_index_version = Some("encoder-retrieval-1".to_owned());
         set_real_encoder_manifest(manifest);
     });
-    let model = EmbeddedModel::load_encoder(encoder_spec()).expect("real encoder loads");
+    let model = EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("real encoder loads");
     let output = run_pipeline(
         &prepared,
         PipelineOptions::lexical_only(&manifest).with_encoder_only(&model),
@@ -2330,12 +2344,15 @@ fn embedded_encoder_provenance_derives_artifacts_runtime_and_rejects_conflicts()
         submission("s01", vec![text_file(DEFAULT_FILE_ID, S01.as_bytes())]),
     ];
     let (prepared, manifest) = prepare_submissions(submissions, set_real_encoder_manifest);
-    let model = EmbeddedModel::load_encoder(encoder_spec()).expect("real encoder loads");
+    let model = EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("real encoder loads");
     let encoder = LoadedArtifact {
         role: LoadedArtifactRole::Encoder,
         artifact_id: ENCODER_ID.to_owned(),
         artifact_sha256: ENCODER_SHA.to_owned(),
         version: model.encoder_identity().version.clone(),
+        preprocessing: None,
+        pooling: None,
+        device: None,
     };
     let output = run_pipeline(
         &prepared,
@@ -2376,6 +2393,9 @@ fn embedded_encoder_provenance_derives_artifacts_runtime_and_rejects_conflicts()
         artifact_id: "unused-scorer".to_owned(),
         artifact_sha256: sha256_hex(b"unused-scorer"),
         version: "scorer-1".to_owned(),
+        preprocessing: None,
+        pooling: None,
+        device: None,
     };
     let error = run_pipeline(
         &prepared,
@@ -2546,7 +2566,7 @@ fn embedded_synthetic_scorer_cannot_claim_v1_compatibility_or_risk() {
         submission("s01", vec![text_file(DEFAULT_FILE_ID, S01.as_bytes())]),
     ];
     let (prepared, manifest) = prepare_submissions(submissions, set_real_encoder_manifest);
-    let model = EmbeddedModel::load(encoder_spec(), Some(scorer_spec()))
+    let model = EmbeddedModel::load(hashing_encoder_spec(), Some(scorer_spec()))
         .expect("real encoder and bundled synthetic scorer load");
     assert!(
         !model
@@ -2630,7 +2650,7 @@ fn embedded_encoder_counts_cosine_only_matches_without_inventing_spans() {
         ),
     ];
     let (prepared, manifest) = prepare_submissions(submissions, set_real_encoder_manifest);
-    let model = EmbeddedModel::load_encoder(encoder_spec()).expect("real encoder loads");
+    let model = EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("real encoder loads");
     let output = run_pipeline(
         &prepared,
         PipelineOptions::lexical_only(&manifest).with_encoder_only(&model),
@@ -2710,7 +2730,7 @@ fn embedded_encoder_preserves_unavailable_coverage_for_empty_files() {
         ),
     ];
     let (prepared, manifest) = prepare_submissions(submissions, set_real_encoder_manifest);
-    let model = EmbeddedModel::load_encoder(encoder_spec()).expect("real encoder loads");
+    let model = EmbeddedModel::load_encoder(hashing_encoder_spec()).expect("real encoder loads");
     let output = run_pipeline(
         &prepared,
         PipelineOptions::lexical_only(&manifest).with_encoder_only(&model),

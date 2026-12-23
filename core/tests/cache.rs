@@ -68,6 +68,10 @@ fn actual_model_identity() -> ModelIdentity {
         encoder_sha256: "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2"
             .to_owned(),
         encoder_version: "1.0.0".to_owned(),
+        model_revision: None,
+        preprocessing: None,
+        pooling: None,
+        device: None,
         scorer: None,
         scorer_v1: false,
         runtime: "cpython-3.12.16-homework-model".to_owned(),
@@ -219,6 +223,37 @@ fn embedding_key_invalidates_on_preprocessing_model_and_tokenizer() {
 }
 
 #[test]
+fn embedding_key_invalidates_on_resolved_device_without_changing_preprocessing_key() {
+    let (prepared, context) = prepare_with(standard_submissions(), |_| {});
+    let identity = CacheIdentity::new(prepared.scope(), &context);
+    let preprocessing_key = identity.preprocessing_key(content_sha(&prepared, "a"));
+    let mut base_model = actual_model_identity();
+    base_model.device = Some("cpu".to_owned());
+    let base_key = EmbeddingCacheKey::new(&preprocessing_key, &base_model, "tokenizer-1");
+
+    for device in [Some("cuda"), Some("mps"), None] {
+        let mut changed = base_model.clone();
+        changed.device = device.map(str::to_owned);
+        assert_ne!(
+            EmbeddingCacheKey::new(&preprocessing_key, &changed, "tokenizer-1"),
+            base_key,
+            "resolved device change must invalidate the embedding cache key"
+        );
+    }
+    assert_eq!(
+        identity.preprocessing_key(content_sha(&prepared, "a")),
+        preprocessing_key,
+        "resolved device must not change the preprocessing cache key"
+    );
+    let repeated_key = CacheIdentity::new(prepared.scope(), &context)
+        .preprocessing_key(content_sha(&prepared, "a"));
+    assert_eq!(
+        repeated_key, preprocessing_key,
+        "resolved device is not part of analysis-context identity"
+    );
+}
+
+#[test]
 fn per_run_caches_reuse_entries_without_cloning_or_global_state() {
     let (prepared, context) = prepare_with(standard_submissions(), |_| {});
     let identity = CacheIdentity::new(prepared.scope(), &context);
@@ -271,7 +306,7 @@ fn per_run_caches_reuse_entries_without_cloning_or_global_state() {
 #[cfg(feature = "python")]
 #[test]
 fn actual_embedded_encoder_identity_is_part_of_embedding_key() {
-    use homework_core::embedding::{ArtifactSpec, EmbeddedModel};
+    use homework_core::embedding::{ArtifactSpec, EmbeddedModel, EncoderSpec};
     use homework_core::model::ModelBoundary;
     use std::path::Path;
 
@@ -286,7 +321,8 @@ fn actual_embedded_encoder_identity_is_part_of_embedding_key() {
         "02122716a4911ea0a8d3482be57588d2793c3983e12f914e9b4e7f4c1be4cbf2",
     )
     .expect("pinned encoder artifact spec is valid");
-    let model = EmbeddedModel::load_encoder(spec).expect("real embedded encoder loads");
+    let model =
+        EmbeddedModel::load_encoder(EncoderSpec::Hashing(spec)).expect("real embedded encoder loads");
     let actual_identity = model.verified_identity();
     let base_key = EmbeddingCacheKey::new(&preprocessing_key, &actual_identity, "tokenizer-1");
 

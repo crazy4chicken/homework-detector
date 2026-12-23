@@ -3,7 +3,7 @@
 //!
 //! This module is pure: it never touches storage, timestamps, or authentication
 //! state. Every missing or inconsistent Core value and every violated DTO
-//! invariant fails closed with [`Error::CoreOutputInvalid`]; no score, span,
+//! invariant fails closed with a typed diagnostic invariant; no score, span,
 //! identifier, hash, or provenance entry is invented, defaulted, or recomputed
 //! by the server.
 
@@ -45,7 +45,30 @@ use homework_core::{
 use sha2::{Digest, Sha256 as Hasher};
 
 use crate::dto::*;
-use crate::foundation::Error;
+
+/// Typed Core-output invariant violation with the canonical pair identifier
+/// when the failure concerns one known pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingFailure {
+    pub invariant: DiagnosticInvariant,
+    pub pair_id: Option<String>,
+}
+
+impl MappingFailure {
+    pub(crate) fn new(invariant: DiagnosticInvariant) -> Self {
+        Self {
+            invariant,
+            pair_id: None,
+        }
+    }
+
+    fn with_pair(mut self, pair_id: Option<&str>) -> Self {
+        if self.pair_id.is_none() {
+            self.pair_id = pair_id.map(str::to_owned);
+        }
+        self
+    }
+}
 
 /// Metadata-only projected pair produced by result ingestion.
 ///
@@ -72,15 +95,16 @@ pub struct ProjectedPair {
 pub fn project(
     prepared: &PreparedRun,
     handoff: &PipelineHandoff,
-) -> Result<(CoverageLedger, Vec<ProjectedPair>), Error> {
+) -> Result<(CoverageLedger, Vec<ProjectedPair>), MappingFailure> {
     let coverage = coverage(prepared, handoff)?;
     let version_manifest = versions(prepared, handoff)?;
     if handoff.exclusions.as_slice() != prepared.exclusions() {
-        return invalid();
+        return invalid(DiagnosticInvariant::ExclusionInvalid);
     }
-    let pair_handoffs = index_pair_handoffs(handoff)?;
     let submissions = prepared.submissions();
     let mut expected_pairs = expected_pair_endpoints(prepared)?;
+    let canonical_pair_ids: BTreeSet<String> = expected_pairs.keys().cloned().collect();
+    let pair_handoffs = index_pair_handoffs(handoff, &canonical_pair_ids)?;
 
     let mut seen_pair_ids: BTreeSet<&str> = BTreeSet::new();
     let mut ranks: BTreeSet<u64> = BTreeSet::new();
@@ -89,75 +113,116 @@ pub fn project(
     let mut not_evaluated_pair_count: u64 = 0;
     let mut pairs = Vec::with_capacity(handoff.pairs.len());
     for pair in &handoff.pairs {
-        if pair.pair_id.is_empty() || !seen_pair_ids.insert(pair.pair_id.as_str()) {
-            return invalid();
+        if pair.pair_id.is_empty() {
+            return invalid(DiagnosticInvariant::PairIdentity);
+        }
+        let known_pair_id = canonical_pair_ids
+            .contains(pair.pair_id.as_str())
+            .then_some(pair.pair_id.as_str());
+        if !seen_pair_ids.insert(pair.pair_id.as_str()) {
+            return Err(
+                MappingFailure::new(DiagnosticInvariant::DuplicatePair).with_pair(known_pair_id)
+            );
         }
         let Some((left_index, right_index)) = expected_pairs.remove(pair.pair_id.as_str()) else {
-            return invalid();
+            return Err(MappingFailure::new(DiagnosticInvariant::PairIdentity));
         };
         let Some(left_submission) = submissions.get(left_index) else {
-            return invalid();
+            return invalid(DiagnosticInvariant::PairIdentity)
+                .map_err(|failure| failure.with_pair(known_pair_id));
         };
         let Some(right_submission) = submissions.get(right_index) else {
-            return invalid();
+            return invalid(DiagnosticInvariant::PairIdentity)
+                .map_err(|failure| failure.with_pair(known_pair_id));
         };
         if pair.left_submission_id.as_str() != left_submission.submission_id()
             || pair.right_submission_id.as_str() != right_submission.submission_id()
         {
-            return invalid();
+            let invariant = if pair.left_submission_id.as_str() == right_submission.submission_id()
+                && pair.right_submission_id.as_str() == left_submission.submission_id()
+            {
+                DiagnosticInvariant::PairOrientation
+            } else {
+                DiagnosticInvariant::PairIdentity
+            };
+            return Err(MappingFailure::new(invariant).with_pair(known_pair_id));
         }
         if pair.tie_breaker != pair.pair_id {
-            return invalid();
+            return Err(MappingFailure::new(DiagnosticInvariant::PairIdentity).with_pair(known_pair_id));
         }
         if pair.status == CorePairStatus::NotEvaluated {
             if pair.rank.is_some() {
-                return invalid();
+                return Err(
+                    MappingFailure::new(DiagnosticInvariant::OrderingInvalid).with_pair(known_pair_id)
+                );
             }
             not_evaluated_pair_count = not_evaluated_pair_count
                 .checked_add(1)
-                .ok_or(Error::CoreOutputInvalid)?;
+                .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::CoverageMismatch))?;
         } else {
             let Some(rank) = pair.rank else {
-                return invalid();
+                return Err(
+                    MappingFailure::new(DiagnosticInvariant::OrderingInvalid).with_pair(known_pair_id)
+                );
             };
             if rank == 0 || !ranks.insert(rank) {
-                return invalid();
+                return Err(
+                    MappingFailure::new(DiagnosticInvariant::OrderingInvalid).with_pair(known_pair_id)
+                );
             }
             evaluated_pair_count = evaluated_pair_count
                 .checked_add(1)
-                .ok_or(Error::CoreOutputInvalid)?;
+                .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::CoverageMismatch))?;
             if pair.status == CorePairStatus::Partial {
                 partial_pair_count = partial_pair_count
                     .checked_add(1)
-                    .ok_or(Error::CoreOutputInvalid)?;
+                    .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::CoverageMismatch))?;
             }
         }
-        pairs.push(project_pair(
-            prepared,
-            handoff,
-            pair,
-            left_submission,
-            right_submission,
-            &pair_handoffs,
-            &version_manifest,
-        )?);
+        pairs.push(
+            project_pair(
+                prepared,
+                handoff,
+                pair,
+                left_submission,
+                right_submission,
+                &pair_handoffs,
+                &version_manifest,
+            )
+            .map_err(|failure| failure.with_pair(known_pair_id))?,
+        );
     }
 
-    if !expected_pairs.is_empty()
-        || pair_handoffs
-            .keys()
-            .any(|pair_id| !seen_pair_ids.contains(pair_id))
-        || u64::try_from(ranks.len()).map_err(|_| Error::CoreOutputInvalid)?
-            != evaluated_pair_count
+    if let Some((missing_pair_id, _)) = expected_pairs.iter().next() {
+        return Err(
+            MappingFailure::new(DiagnosticInvariant::PairIdentity)
+                .with_pair(Some(missing_pair_id.as_str())),
+        );
+    }
+    if let Some(extra_pair_id) = pair_handoffs
+        .keys()
+        .find(|pair_id| !seen_pair_ids.contains(*pair_id))
+    {
+        let known = canonical_pair_ids
+            .contains(*extra_pair_id)
+            .then_some(*extra_pair_id);
+        return Err(MappingFailure::new(DiagnosticInvariant::PairIdentity).with_pair(known));
+    }
+    if u64::try_from(ranks.len()).map_err(|_| MappingFailure::new(DiagnosticInvariant::OrderingInvalid))?
+        != evaluated_pair_count
         || ranks.first().copied() != (evaluated_pair_count > 0).then_some(1)
         || ranks.last().copied() != (evaluated_pair_count > 0).then_some(evaluated_pair_count)
-        || u64::try_from(pairs.len()).map_err(|_| Error::CoreOutputInvalid)?
-            != coverage.eligible_pairs
+    {
+        return invalid(DiagnosticInvariant::OrderingInvalid);
+    }
+    if u64::try_from(pairs.len())
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::CoverageMismatch))?
+        != coverage.eligible_pairs
         || evaluated_pair_count != coverage.evaluated_pairs
         || partial_pair_count != coverage.partial_pairs
         || not_evaluated_pair_count != coverage.not_evaluated_pairs
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::CoverageMismatch);
     }
 
     reconcile_native_coverage(prepared, handoff)?;
@@ -166,22 +231,22 @@ pub fn project(
 
 fn expected_pair_endpoints(
     prepared: &PreparedRun,
-) -> Result<BTreeMap<String, (usize, usize)>, Error> {
+) -> Result<BTreeMap<String, (usize, usize)>, MappingFailure> {
     let submissions = prepared.submissions();
     let mut pair_ids = eligible_pair_ids(prepared);
     let mut expected = BTreeMap::new();
     for left in 0..submissions.len() {
         for right in (left + 1)..submissions.len() {
             let Some(pair_id) = pair_ids.next() else {
-                return invalid();
+                return invalid(DiagnosticInvariant::PairIdentity);
             };
             if expected.insert(pair_id, (left, right)).is_some() {
-                return invalid();
+                return invalid(DiagnosticInvariant::PairIdentity);
             }
         }
     }
     if pair_ids.next().is_some() {
-        return invalid();
+        return invalid(DiagnosticInvariant::PairIdentity);
     }
     Ok(expected)
 }
@@ -189,7 +254,7 @@ fn expected_pair_endpoints(
 fn reconcile_native_coverage(
     prepared: &PreparedRun,
     handoff: &PipelineHandoff,
-) -> Result<(), Error> {
+) -> Result<(), MappingFailure> {
     let observations = handoff
         .pairs
         .iter()
@@ -205,7 +270,7 @@ fn reconcile_native_coverage(
     let recall_reference = match &handoff.recall_reference_binding {
         Some(binding) => {
             if !binding.verify_sha256() {
-                return invalid();
+                return invalid(DiagnosticInvariant::CoverageMismatch);
             }
             Some(ExhaustiveRecallReference {
                 input_snapshot_sha256: binding.input_snapshot_sha256.clone(),
@@ -224,7 +289,7 @@ fn reconcile_native_coverage(
         &observations,
         recall_reference.as_ref(),
     )
-    .map_err(|_| Error::CoreOutputInvalid)
+    .map_err(|_| MappingFailure::new(DiagnosticInvariant::CoverageMismatch))
 }
 
 /// Map and verify a completed handoff's version manifest, including replay
@@ -232,32 +297,37 @@ fn reconcile_native_coverage(
 pub fn versions(
     prepared: &PreparedRun,
     handoff: &PipelineHandoff,
-) -> Result<VersionManifest, Error> {
+) -> Result<VersionManifest, MappingFailure> {
     validate_handoff_identity(prepared, handoff)?;
     let core_versions = &handoff.manifest.versions;
 
-    let pipeline_version = non_empty(&core_versions.pipeline_version)?;
+    let pipeline_version =
+        non_empty(&core_versions.pipeline_version, DiagnosticInvariant::VersionIncomplete)?;
     if !non_empty_value(&handoff.pipeline_version) || handoff.pipeline_version != pipeline_version.0
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::VersionIncomplete);
     }
 
-    let handoff_version = non_empty(&core_versions.handoff_version)?;
+    let handoff_version =
+        non_empty(&core_versions.handoff_version, DiagnosticInvariant::VersionIncomplete)?;
     if !non_empty_value(&handoff.handoff_version) || handoff.handoff_version != handoff_version.0 {
-        return invalid();
+        return invalid(DiagnosticInvariant::VersionIncomplete);
     }
 
-    let replay = handoff.replay_provenance.as_ref().ok_or(Error::CoreOutputInvalid)?;
+    let replay = handoff
+        .replay_provenance
+        .as_ref()
+        .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::VersionIncomplete))?;
     if &replay.context != &handoff.analysis_context
         || &replay.artifacts != &handoff.loaded_artifacts
         || replay.context.version.is_empty()
         || !is_lowercase_sha256(&replay.context.sha256)
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::VersionIncomplete);
     }
     replay
         .verify_for_prepared(prepared, &handoff.manifest, &handoff.loaded_artifacts)
-        .map_err(|_| Error::CoreOutputInvalid)?;
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::VersionIncomplete))?;
 
     let replay_provenance = project_replay_provenance(replay)?;
     project_version_manifest(core_versions, &prepared_snapshot(prepared)?, Some(replay_provenance))
@@ -266,7 +336,7 @@ pub fn versions(
 /// Map the Core-prepared pending version manifest with no replay provenance.
 ///
 /// Pending runs have no handoff yet, so `replay_provenance` is required-null.
-pub fn pending_versions(prepared: &PreparedRun) -> Result<VersionManifest, Error> {
+pub fn pending_versions(prepared: &PreparedRun) -> Result<VersionManifest, MappingFailure> {
     let snapshot = prepared_snapshot(prepared)?;
     project_version_manifest(prepared.versions(), &snapshot, None)
 }
@@ -281,7 +351,7 @@ pub fn pending_versions(prepared: &PreparedRun) -> Result<VersionManifest, Error
 pub fn exclusions(
     request: &RunCreateRequest,
     prepared: &PreparedRun,
-) -> Result<ExclusionLedger, Error> {
+) -> Result<ExclusionLedger, MappingFailure> {
     project_exclusions(prepared.exclusions(), Some(request))
 }
 
@@ -294,9 +364,9 @@ pub fn exclusions(
 pub fn handoff_exclusions(
     prepared: &PreparedRun,
     handoff: &PipelineHandoff,
-) -> Result<ExclusionLedger, Error> {
+) -> Result<ExclusionLedger, MappingFailure> {
     if handoff.exclusions.as_slice() != prepared.exclusions() {
-        return invalid();
+        return invalid(DiagnosticInvariant::ExclusionInvalid);
     }
     project_exclusions(&handoff.exclusions, None)
 }
@@ -305,25 +375,52 @@ pub fn handoff_exclusions(
 /// immutable accepted context recorded when the run was accepted.
 ///
 /// Any mismatch between the accepted context, request, prepared immutable
-/// input, and native handoff fails closed with [`Error::CoreOutputInvalid`].
+/// input, and native handoff fails closed with its typed invariant.
 pub(crate) fn verify_accepted_context(
     prepared: &PreparedRun,
     handoff: &PipelineHandoff,
     request: &RunCreateRequest,
     accepted: &crate::queue::AcceptedContext,
-) -> Result<(), Error> {
+) -> Result<(), MappingFailure> {
+    let expected_mode = accepted.mode;
+    let request_manifest = &request.manifest;
+    let expected_policy = request_manifest
+        .candidate_policy
+        .as_ref()
+        .map(crate::runs::core_candidate_policy);
+    if handoff.manifest.schema_version.as_str() != accepted.schema_version.as_str()
+        || handoff.manifest.policy_version.as_str() != accepted.policy_version.as_str()
+        || handoff.manifest.run_id.as_str() != accepted.run_id.as_str()
+        || project_mode(handoff.manifest.mode) != expected_mode
+        || project_mode(handoff.mode) != expected_mode
+        || request_manifest.run_id.0.as_str() != accepted.run_id.as_str()
+        || request_manifest.mode != expected_mode
+        || request_manifest.candidate_policy != accepted.candidate_policy
+        || handoff.manifest.candidate_policy != expected_policy
+    {
+        return invalid(DiagnosticInvariant::ManifestSummaryInvalid);
+    }
+
+    if !accepted.versions.matches_core(prepared.versions())
+        || !accepted
+            .versions
+            .matches_core(&handoff.manifest.versions)
+    {
+        return invalid(DiagnosticInvariant::VersionIncomplete);
+    }
+
     let provenance = homework_core::replay::EffectiveAnalysisContext::from_prepared(
         prepared,
         &handoff.manifest,
     )
-    .map_err(|_| Error::CoreOutputInvalid)?
+    .map_err(|_| MappingFailure::new(DiagnosticInvariant::PayloadInvariantInvalid))?
     .provenance();
     if provenance.version.as_str() != accepted.analysis_context.version.as_str()
         || provenance.sha256.as_str() != accepted.analysis_context.sha256.as_str()
         || handoff.analysis_context.version.as_str() != accepted.analysis_context.version.as_str()
         || handoff.analysis_context.sha256.as_str() != accepted.analysis_context.sha256.as_str()
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
     let snapshot = prepared_snapshot(prepared)?;
@@ -332,28 +429,14 @@ pub(crate) fn verify_accepted_context(
         || accepted.versions.input_snapshot_sha256.as_str()
             != accepted.input_snapshot_sha256.as_str()
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
-    if !accepted.versions.matches_core(prepared.versions())
-        || !accepted
-            .versions
-            .matches_core(&handoff.manifest.versions)
-    {
-        return invalid();
-    }
-
-    let expected_mode = accepted.mode;
-    if handoff.manifest.schema_version.as_str() != accepted.schema_version.as_str()
-        || handoff.manifest.policy_version.as_str() != accepted.policy_version.as_str()
-        || handoff.manifest.run_id.as_str() != accepted.run_id.as_str()
-        || handoff.manifest.cohort_id.as_str() != accepted.cohort_id.as_str()
+    if handoff.manifest.cohort_id.as_str() != accepted.cohort_id.as_str()
         || handoff.manifest.assignment_id.as_str() != accepted.assignment_id.as_str()
         || handoff.manifest.comparison_scope.cohort_ids.as_slice()
             != accepted.included_cohort_ids.as_slice()
         || handoff.manifest.comparison_scope.cross_cohort_authorized
-        || project_mode(handoff.manifest.mode) != expected_mode
-        || project_mode(handoff.mode) != expected_mode
         || !handoff.manifest.collaboration_groups.is_empty()
         || accepted.cross_cohort_authorization_id.is_some()
         || handoff.scope.cohort_id.as_str() != accepted.cohort_id.as_str()
@@ -367,21 +450,17 @@ pub(crate) fn verify_accepted_context(
             != accepted.included_cohort_ids.as_slice()
         || prepared.scope().cross_cohort_authorization_id.is_some()
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
-    let request_manifest = &request.manifest;
-    if request_manifest.run_id.0.as_str() != accepted.run_id.as_str()
-        || request_manifest.mode != expected_mode
-        || &request_manifest.candidate_policy != &accepted.candidate_policy
-        || !request_languages_match_accepted(&request_manifest.languages, &accepted.languages)
+    if !request_languages_match_accepted(&request_manifest.languages, &accepted.languages)
         || !request_shared_sources_match_accepted(
             &request_manifest.shared_sources,
             &accepted.shared_sources,
         )
         || !request_submissions_match_accepted(&request.submissions, &accepted.submissions)
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
     if !handoff_shared_sources_match_request(
@@ -389,13 +468,13 @@ pub(crate) fn verify_accepted_context(
         request_manifest.shared_sources.as_deref(),
         accepted.run_id.as_str(),
     ) {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
     if !prepared_submissions_match_accepted(prepared, &accepted.submissions)
         || !prepared_sources_match_accepted(prepared, &accepted.shared_sources)
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
     Ok(())
@@ -405,7 +484,7 @@ pub(crate) fn verify_accepted_context(
 pub fn coverage(
     prepared: &PreparedRun,
     handoff: &PipelineHandoff,
-) -> Result<CoverageLedger, Error> {
+) -> Result<CoverageLedger, MappingFailure> {
     validate_handoff_identity(prepared, handoff)?;
     let core = &handoff.coverage;
     if &core.scope != &handoff.scope
@@ -413,7 +492,7 @@ pub fn coverage(
         || core.mode != handoff.mode
         || core.mode != *prepared.mode()
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::CoverageMismatch);
     }
 
     if core.partial_pairs > core.evaluated_pairs
@@ -423,10 +502,10 @@ pub fn coverage(
             != Some(core.eligible_pairs)
         || core.candidate_pairs > core.eligible_pairs
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::CoverageMismatch);
     }
     if core.mode == ComparisonMode::Exhaustive && core.candidate_pairs != core.eligible_pairs {
-        return invalid();
+        return invalid(DiagnosticInvariant::CoverageMismatch);
     }
 
     let expected_complete = core.mode == ComparisonMode::Exhaustive
@@ -434,13 +513,14 @@ pub fn coverage(
         && core.partial_pairs == 0
         && core.approximation.is_none();
     if core.complete != expected_complete {
-        return invalid();
+        return invalid(DiagnosticInvariant::CoverageMismatch);
     }
 
     let breakdown = project_coverage_breakdown(&core.not_evaluated_by_reason, core.not_evaluated_pairs)?;
-    let rule_version = non_empty(&handoff.manifest.policy_version)?;
+    let rule_version =
+        non_empty(&handoff.manifest.policy_version, DiagnosticInvariant::VersionIncomplete)?;
     if core.inclusion_rules.is_empty() {
-        return invalid();
+        return invalid(DiagnosticInvariant::CoverageMismatch);
     }
     let inclusion = CoverageInclusion {
         rule_version,
@@ -457,11 +537,17 @@ pub fn coverage(
     let approximate_index = match &core.approximation {
         Some(approximation) => {
             if core.mode == ComparisonMode::Exhaustive {
-                return invalid();
+                return invalid(DiagnosticInvariant::CoverageMismatch);
             }
             Some(CandidateIndexSpec {
-                version: non_empty(&approximation.index_version)?,
-                parameters: project_parameters(&approximation.parameters)?,
+                version: non_empty(
+                    &approximation.index_version,
+                    DiagnosticInvariant::CoverageMismatch,
+                )?,
+                parameters: project_parameters(
+                    &approximation.parameters,
+                    DiagnosticInvariant::CoverageMismatch,
+                )?,
             })
         }
         None => None,
@@ -491,40 +577,44 @@ pub fn coverage(
 /// half-open byte bounds, lengths, raw excerpt SHA-256, provenance/chunk shape,
 /// and line/column nullability consistency. Standard base64 is produced only
 /// after all checks pass.
-pub fn verify_span(span: &EvidenceSpan, raw: &[u8]) -> Result<VerifiedEvidenceSpan, Error> {
+pub fn verify_span(span: &EvidenceSpan, raw: &[u8]) -> Result<VerifiedEvidenceSpan, MappingFailure> {
     if span.file_id.0.is_empty()
         || span.view_id.0.is_empty()
         || !is_lowercase_sha256(&span.content_sha256.0)
         || !is_lowercase_sha256(&span.excerpt_sha256.0)
-        || span.start_byte >= span.end_byte
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceSpanInvalid);
+    }
+    if span.start_byte >= span.end_byte {
+        return invalid(DiagnosticInvariant::EvidenceSpanBounds);
     }
 
-    let start = usize::try_from(span.start_byte).map_err(|_| Error::CoreOutputInvalid)?;
-    let end = usize::try_from(span.end_byte).map_err(|_| Error::CoreOutputInvalid)?;
+    let start = usize::try_from(span.start_byte)
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::EvidenceSpanBounds))?;
+    let end = usize::try_from(span.end_byte)
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::EvidenceSpanBounds))?;
     if end > raw.len() {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceSpanBounds);
     }
     let byte_length = span
         .end_byte
         .checked_sub(span.start_byte)
-        .ok_or(Error::CoreOutputInvalid)?;
+        .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::EvidenceSpanBounds))?;
     if span.byte_length != byte_length
         || span.excerpt_length != byte_length
         || span.excerpt_length == 0
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceLengthMismatch);
     }
 
     match span.provenance {
         EvidenceProvenance::Chunk => match &span.chunk_id {
             Some(chunk_id) if !chunk_id.0.is_empty() => {}
-            _ => return invalid(),
+            _ => return invalid(DiagnosticInvariant::EvidenceSpanInvalid),
         },
         EvidenceProvenance::ExactFile => {
             if span.chunk_id.is_some() || span.start_byte != 0 || span.end_byte != raw.len() as u64 {
-                return invalid();
+                return invalid(DiagnosticInvariant::EvidenceSpanInvalid);
             }
         }
     }
@@ -538,7 +628,7 @@ pub fn verify_span(span: &EvidenceSpan, raw: &[u8]) -> Result<VerifiedEvidenceSp
                 span.column_end,
             ];
             if values.iter().any(|value| value.is_none_or(|v| v == 0)) {
-                return invalid();
+                return invalid(DiagnosticInvariant::EvidenceLocationInvalid);
             }
         }
         LocationStatus::Unavailable => {
@@ -547,23 +637,29 @@ pub fn verify_span(span: &EvidenceSpan, raw: &[u8]) -> Result<VerifiedEvidenceSp
                 || span.line_end.is_some()
                 || span.column_end.is_some()
             {
-                return invalid();
+                return invalid(DiagnosticInvariant::EvidenceLocationInvalid);
             }
         }
     }
 
     if sha256_hex(raw) != span.content_sha256.0 {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceHashMismatch);
     }
-    let excerpt = raw.get(start..end).ok_or(Error::CoreOutputInvalid)?;
-    if usize::try_from(span.excerpt_length).map_err(|_| Error::CoreOutputInvalid)? != excerpt.len()
-        || sha256_hex(excerpt) != span.excerpt_sha256.0
+    let excerpt = raw
+        .get(start..end)
+        .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::EvidenceSpanBounds))?;
+    if usize::try_from(span.excerpt_length)
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::EvidenceLengthMismatch))?
+        != excerpt.len()
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceLengthMismatch);
+    }
+    if sha256_hex(excerpt) != span.excerpt_sha256.0 {
+        return invalid(DiagnosticInvariant::EvidenceHashMismatch);
     }
     let excerpt_base64 = STANDARD.encode(excerpt);
     if excerpt_base64.is_empty() {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceSpanInvalid);
     }
 
     Ok(VerifiedEvidenceSpan {
@@ -590,77 +686,109 @@ pub fn verify_span(span: &EvidenceSpan, raw: &[u8]) -> Result<VerifiedEvidenceSp
 fn validate_handoff_identity(
     prepared: &PreparedRun,
     handoff: &PipelineHandoff,
-) -> Result<(), Error> {
+) -> Result<(), MappingFailure> {
     let snapshot = prepared_snapshot(prepared)?;
     if handoff.input_snapshot_sha256 != snapshot
         || handoff.manifest.versions.input_snapshot_sha256 != snapshot
-        || &handoff.manifest.versions != prepared.versions()
-        || &handoff.scope != prepared.scope()
+    {
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
+    }
+    if &handoff.manifest.versions != prepared.versions()
         || handoff.mode != *prepared.mode()
         || handoff.manifest.mode != handoff.mode
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::VersionIncomplete);
+    }
+    if &handoff.scope != prepared.scope() {
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
     Ok(())
 }
 
-fn prepared_snapshot(prepared: &PreparedRun) -> Result<String, Error> {
+fn prepared_snapshot(prepared: &PreparedRun) -> Result<String, MappingFailure> {
     prepared
         .verify_input_snapshot_sha256()
-        .map_err(|_| Error::CoreOutputInvalid)
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::PayloadInvariantInvalid))
 }
 
 fn project_version_manifest(
     core: &CoreVersionManifest,
     verified_snapshot_sha256: &str,
     replay_provenance: Option<ReplayProvenance>,
-) -> Result<VersionManifest, Error> {
-    let input_snapshot_sha256 = sha256(&core.input_snapshot_sha256)?;
+) -> Result<VersionManifest, MappingFailure> {
+    let input_snapshot_sha256 =
+        sha256(&core.input_snapshot_sha256, DiagnosticInvariant::VersionIncomplete)?;
     if input_snapshot_sha256.0.as_str() != verified_snapshot_sha256 {
-        return invalid();
+        return invalid(DiagnosticInvariant::VersionIncomplete);
     }
 
     let normalization_versions = core
         .normalization_versions
         .iter()
-        .map(|version| non_empty(version))
+        .map(|version| non_empty(version, DiagnosticInvariant::VersionIncomplete))
         .collect::<Result<Vec<_>, _>>()?;
     if normalization_versions.is_empty() {
-        return invalid();
+        return invalid(DiagnosticInvariant::VersionIncomplete);
     }
 
     let candidate_index_version = match &core.candidate_index_version {
-        Some(version) => Some(non_empty(version)?),
+        Some(version) => Some(non_empty(version, DiagnosticInvariant::VersionIncomplete)?),
         None => None,
     };
     let calibration_version = match &core.calibration_version {
-        Some(version) => Some(non_empty(version)?),
+        Some(version) => Some(non_empty(version, DiagnosticInvariant::VersionIncomplete)?),
         None => None,
     };
 
     Ok(VersionManifest {
         input_snapshot_sha256,
-        pipeline_version: non_empty(&core.pipeline_version)?,
+        pipeline_version: non_empty(
+            &core.pipeline_version,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
         normalization_versions,
-        chunking_version: non_empty(&core.chunking_version)?,
+        chunking_version: non_empty(
+            &core.chunking_version,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
         candidate_index_version,
-        candidate_index_parameters: project_parameters(&core.candidate_index_parameters)?,
-        encoder_artifact_id: non_empty(&core.encoder_artifact_id)?,
-        encoder_artifact_sha256: sha256(&core.encoder_artifact_sha256)?,
-        tokenizer_revision: non_empty(&core.tokenizer_revision)?,
+        candidate_index_parameters: project_parameters(
+            &core.candidate_index_parameters,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
+        encoder_artifact_id: non_empty(
+            &core.encoder_artifact_id,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
+        encoder_artifact_sha256: sha256(
+            &core.encoder_artifact_sha256,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
+        tokenizer_revision: non_empty(
+            &core.tokenizer_revision,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
         calibration_version,
-        threshold_policy_version: non_empty(&core.threshold_policy_version)?,
-        configuration_version: non_empty(&core.configuration_version)?,
+        threshold_policy_version: non_empty(
+            &core.threshold_policy_version,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
+        configuration_version: non_empty(
+            &core.configuration_version,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
         random_seed: core.random_seed,
-        runtime_version: non_empty(&core.runtime_version)?,
-        handoff_version: non_empty(&core.handoff_version)?,
+        runtime_version: non_empty(&core.runtime_version, DiagnosticInvariant::VersionIncomplete)?,
+        handoff_version: non_empty(&core.handoff_version, DiagnosticInvariant::VersionIncomplete)?,
         replay_provenance,
     })
 }
 
-fn project_replay_provenance(replay: &CoreReplayProvenance) -> Result<ReplayProvenance, Error> {
-    let context_version = non_empty(&replay.context.version)?;
-    let context_sha256 = sha256(&replay.context.sha256)?;
+fn project_replay_provenance(replay: &CoreReplayProvenance) -> Result<ReplayProvenance, MappingFailure> {
+    let context_version =
+        non_empty(&replay.context.version, DiagnosticInvariant::VersionIncomplete)?;
+    let context_sha256 =
+        sha256(&replay.context.sha256, DiagnosticInvariant::VersionIncomplete)?;
 
     let mut previous_rank: Option<u8> = None;
     let mut artifacts = Vec::with_capacity(replay.artifacts.len());
@@ -668,19 +796,22 @@ fn project_replay_provenance(replay: &CoreReplayProvenance) -> Result<ReplayProv
         let role = project_loaded_artifact_role(artifact.role);
         let rank = loaded_artifact_role_rank(&role);
         if previous_rank.is_some_and(|previous| rank <= previous) {
-            return invalid();
+            return invalid(DiagnosticInvariant::VersionIncomplete);
         }
         previous_rank = Some(rank);
         artifacts.push(LoadedArtifact {
             role,
-            artifact_id: non_empty(&artifact.artifact_id)?,
-            artifact_sha256: sha256(&artifact.artifact_sha256)?,
-            version: non_empty(&artifact.version)?,
+            artifact_id: non_empty(&artifact.artifact_id, DiagnosticInvariant::VersionIncomplete)?,
+            artifact_sha256: sha256(
+                &artifact.artifact_sha256,
+                DiagnosticInvariant::VersionIncomplete,
+            )?,
+            version: non_empty(&artifact.version, DiagnosticInvariant::VersionIncomplete)?,
         });
     }
 
     let runtime = match &replay.runtime {
-        Some(runtime) => Some(non_empty(runtime)?),
+        Some(runtime) => Some(non_empty(runtime, DiagnosticInvariant::VersionIncomplete)?),
         None => None,
     };
 
@@ -690,7 +821,10 @@ fn project_replay_provenance(replay: &CoreReplayProvenance) -> Result<ReplayProv
             sha256: context_sha256,
         },
         artifacts,
-        replay_provenance_sha256: sha256(&replay.replay_provenance_sha256)?,
+        replay_provenance_sha256: sha256(
+            &replay.replay_provenance_sha256,
+            DiagnosticInvariant::VersionIncomplete,
+        )?,
         runtime,
     })
 }
@@ -698,7 +832,7 @@ fn project_replay_provenance(replay: &CoreReplayProvenance) -> Result<ReplayProv
 fn project_coverage_breakdown(
     counts: &[homework_core::coverage::ReasonCount],
     not_evaluated_pairs: u64,
-) -> Result<CoverageBreakdown, Error> {
+) -> Result<CoverageBreakdown, MappingFailure> {
     let mut seen = [false; 6];
     let mut breakdown = CoverageBreakdown {
         blocking: 0,
@@ -711,7 +845,7 @@ fn project_coverage_breakdown(
     for entry in counts {
         let rank = entry.reason.rank();
         if rank >= seen.len() || seen[rank] {
-            return invalid();
+            return invalid(DiagnosticInvariant::CoverageMismatch);
         }
         seen[rank] = true;
         match entry.reason {
@@ -733,14 +867,14 @@ fn project_coverage_breakdown(
     ]
     .into_iter()
     .try_fold(0u64, |sum, count| sum.checked_add(count))
-    .ok_or(Error::CoreOutputInvalid)?;
+    .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::CoverageMismatch))?;
     if total != not_evaluated_pairs {
-        return invalid();
+        return invalid(DiagnosticInvariant::CoverageMismatch);
     }
     Ok(breakdown)
 }
 
-fn project_candidate_recall(recall: &CoreCandidateRecall) -> Result<CandidateRecall, Error> {
+fn project_candidate_recall(recall: &CoreCandidateRecall) -> Result<CandidateRecall, MappingFailure> {
     match recall {
         CoreCandidateRecall::Validated {
             estimate,
@@ -750,18 +884,18 @@ fn project_candidate_recall(recall: &CoreCandidateRecall) -> Result<CandidateRec
             reference,
         } => {
             if reference.is_empty() {
-                return invalid();
+                return invalid(DiagnosticInvariant::CoverageMismatch);
             }
-            let estimate = unit(*estimate)?;
-            let lower = unit(*lower)?;
-            let upper = unit(*upper)?;
+            let estimate = unit(*estimate, DiagnosticInvariant::CoverageMismatch)?;
+            let lower = unit(*lower, DiagnosticInvariant::CoverageMismatch)?;
+            let upper = unit(*upper, DiagnosticInvariant::CoverageMismatch)?;
             if !confidence_level.is_finite()
                 || *confidence_level <= 0.0
                 || *confidence_level > 1.0
                 || lower.0 > estimate.0
                 || estimate.0 > upper.0
             {
-                return invalid();
+                return invalid(DiagnosticInvariant::CoverageMismatch);
             }
             Ok(CandidateRecall {
                 status: CandidateRecallStatus::Estimated,
@@ -780,7 +914,7 @@ fn project_candidate_recall(recall: &CoreCandidateRecall) -> Result<CandidateRec
             blind_spots,
         } => Ok(CandidateRecall {
             status: CandidateRecallStatus::Unknown,
-            method_version: Some(non_empty(method_version)?),
+            method_version: Some(non_empty(method_version, DiagnosticInvariant::CoverageMismatch)?),
             estimate: None,
             uncertainty: None,
             blind_spots: Some(blind_spots.clone()),
@@ -796,26 +930,26 @@ fn project_pair(
     right_submission: &SnapshotSubmission,
     pair_handoffs: &BTreeMap<&str, &CorePairHandoff>,
     version_manifest: &VersionManifest,
-) -> Result<ProjectedPair, Error> {
-    let pair_id = non_empty(&pair.pair_id)?;
+) -> Result<ProjectedPair, MappingFailure> {
+    let pair_id = non_empty(&pair.pair_id, DiagnosticInvariant::PairIdentity)?;
     if &pair.scope != &handoff.scope
         || &pair.scope != prepared.scope()
         || pair.mode != handoff.mode
         || pair.mode != *prepared.mode()
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
     if pair.left_submission_id.is_empty()
         || pair.right_submission_id.is_empty()
         || pair.left_submission_id.as_bytes() >= pair.right_submission_id.as_bytes()
     {
-        return invalid();
+        return invalid(DiagnosticInvariant::PairOrientation);
     }
 
     let status = project_pair_status(pair.status);
     let reason_codes = project_reason_codes(&pair.reason_codes)?;
     if matches!(status, PairStatus::NotEvaluated | PairStatus::Partial) && reason_codes.is_empty() {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
     let fully_explained = match pair.explanation_status {
@@ -826,13 +960,13 @@ fn project_pair(
     let raw_similarity = match &pair.raw_similarity {
         Some(raw) => {
             if status == PairStatus::NotEvaluated {
-                return invalid();
+                return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
             }
             Some(project_raw_similarity(raw)?)
         }
         None => {
             if status != PairStatus::NotEvaluated {
-                return invalid();
+                return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
             }
             None
         }
@@ -841,13 +975,13 @@ fn project_pair(
     let cohort_relative = match &pair.cohort_relative {
         Some(relative) => {
             if status == PairStatus::NotEvaluated {
-                return invalid();
+                return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
             }
             Some(project_cohort_relative(relative)?)
         }
         None => {
             if status != PairStatus::NotEvaluated {
-                return invalid();
+                return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
             }
             None
         }
@@ -859,11 +993,11 @@ fn project_pair(
             || !pair.evidence.is_empty()
             || fully_explained
         {
-            return invalid();
+            return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
         }
     }
     if fully_explained && pair.risk.is_some() {
-        return invalid();
+        return invalid(DiagnosticInvariant::FullyExplainedInvalid);
     }
 
     let calibrated_risk = match &pair.risk {
@@ -884,12 +1018,16 @@ fn project_pair(
             right_submission,
             pair.evidence.clone(),
         );
+        if batch.validations.len() != pair.evidence.len() {
+            return invalid(DiagnosticInvariant::EvidenceMatchInvalid);
+        }
+        if let Some(rejection) = batch.rejected.first() {
+            return invalid(evidence_invariant_for_reason(&rejection.reason));
+        }
         if batch.accepted.len() != pair.evidence.len()
-            || batch.validations.len() != pair.evidence.len()
             || batch.validations.iter().any(|validation| !validation.valid)
-            || !batch.rejected.is_empty()
         {
-            return invalid();
+            return invalid(DiagnosticInvariant::EvidenceMatchInvalid);
         }
     }
 
@@ -897,16 +1035,23 @@ fn project_pair(
     let mut evidence = Vec::with_capacity(pair.evidence.len());
     for item in &pair.evidence {
         if item.evidence_id.is_empty() || !seen_evidence_ids.insert(item.evidence_id.as_str()) {
-            return invalid();
+            return invalid(DiagnosticInvariant::EvidenceUniqueness);
         }
         evidence.push(project_evidence_match(item)?);
     }
 
-    let evidence_count = u64::try_from(evidence.len()).map_err(|_| Error::CoreOutputInvalid)?;
+    let evidence_count = u64::try_from(evidence.len())
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::EvidenceMatchInvalid))?;
     let record = PairRecord {
         pair_id,
-        left_submission_id: non_empty(&pair.left_submission_id)?,
-        right_submission_id: non_empty(&pair.right_submission_id)?,
+        left_submission_id: non_empty(
+            &pair.left_submission_id,
+            DiagnosticInvariant::PairOrientation,
+        )?,
+        right_submission_id: non_empty(
+            &pair.right_submission_id,
+            DiagnosticInvariant::PairOrientation,
+        )?,
         mode: project_mode(pair.mode),
         status,
         reason_codes,
@@ -927,31 +1072,70 @@ fn project_pair(
     })
 }
 
+fn evidence_invariant_for_reason(reason: &str) -> DiagnosticInvariant {
+    match reason {
+        "evidence_span_bounds" => DiagnosticInvariant::EvidenceSpanBounds,
+        "evidence_excerpt_length_mismatch" => DiagnosticInvariant::EvidenceLengthMismatch,
+        "evidence_excerpt_hash_mismatch"
+        | "evidence_file_hash_mismatch"
+        | "evidence_full_file_hash_mismatch" => DiagnosticInvariant::EvidenceHashMismatch,
+        "evidence_scalar_boundary"
+        | "evidence_line_column_mismatch"
+        | "evidence_line_column_unavailable" => DiagnosticInvariant::EvidenceLocationInvalid,
+        "evidence_side_mismatch"
+        | "evidence_view_mismatch"
+        | "evidence_provenance_mismatch"
+        | "evidence_provenance_bounds"
+        | "evidence_file_not_found"
+        | "evidence_chunk_not_found"
+        | "evidence_id_mismatch" => DiagnosticInvariant::EvidenceSpanInvalid,
+        _ => DiagnosticInvariant::EvidenceMatchInvalid,
+    }
+}
+
 fn index_pair_handoffs<'a>(
     handoff: &'a PipelineHandoff,
-) -> Result<BTreeMap<&'a str, &'a CorePairHandoff>, Error> {
+    canonical_pair_ids: &BTreeSet<String>,
+) -> Result<BTreeMap<&'a str, &'a CorePairHandoff>, MappingFailure> {
     let mut index = BTreeMap::new();
     for entry in &handoff.pair_handoffs {
-        if entry.pair_id.is_empty() || index.insert(entry.pair_id.as_str(), entry).is_some() {
-            return invalid();
+        if entry.pair_id.is_empty() {
+            return invalid(DiagnosticInvariant::PairIdentity);
+        }
+        if index.insert(entry.pair_id.as_str(), entry).is_some() {
+            let known_pair_id = canonical_pair_ids
+                .contains(entry.pair_id.as_str())
+                .then_some(entry.pair_id.as_str());
+            return Err(
+                MappingFailure::new(DiagnosticInvariant::PairIdentity).with_pair(known_pair_id)
+            );
         }
     }
     Ok(index)
 }
 
-fn project_raw_similarity(raw: &CoreRawSimilarity) -> Result<RawSimilarity, Error> {
+fn project_raw_similarity(raw: &CoreRawSimilarity) -> Result<RawSimilarity, MappingFailure> {
     if !raw.spatial_distribution.is_finite() {
-        return invalid();
+        return invalid(DiagnosticInvariant::RawSimilarityInvalid);
     }
     Ok(RawSimilarity {
-        localized_strength: unit(raw.localized_match_strength)?,
-        matched_coverage_left: raw.left_matched_coverage.map(unit).transpose()?,
-        matched_coverage_right: raw.right_matched_coverage.map(unit).transpose()?,
+        localized_strength: unit(raw.localized_match_strength, DiagnosticInvariant::RawSimilarityInvalid)?,
+        matched_coverage_left: raw
+            .left_matched_coverage
+            .map(|value| unit(value, DiagnosticInvariant::RawSimilarityInvalid))
+            .transpose()?,
+        matched_coverage_right: raw
+            .right_matched_coverage
+            .map(|value| unit(value, DiagnosticInvariant::RawSimilarityInvalid))
+            .transpose()?,
     })
 }
 
-fn project_cohort_relative(relative: &CoreCohortRelative) -> Result<CohortRelative, Error> {
-    let baseline_id = non_empty(&relative.baseline.version)?;
+fn project_cohort_relative(relative: &CoreCohortRelative) -> Result<CohortRelative, MappingFailure> {
+    let baseline_id = non_empty(
+        &relative.baseline.version,
+        DiagnosticInvariant::CohortRelativeInvalid,
+    )?;
     let baseline_kind = match relative.baseline.kind {
         CoreBaselineKind::Empirical => BaselineKind::CohortEmpirical,
         CoreBaselineKind::PooledPrior => BaselineKind::PooledPrior,
@@ -960,16 +1144,16 @@ fn project_cohort_relative(relative: &CoreCohortRelative) -> Result<CohortRelati
 
     let robust_z = match relative.anomaly_score {
         Some(value) if value.is_finite() => Some(value),
-        Some(_) => return invalid(),
+        Some(_) => return invalid(DiagnosticInvariant::CohortRelativeInvalid),
         None => None,
     };
     let percentile = match relative.percentile {
         Some(value) if value.is_finite() && (0.0..=100.0).contains(&value) => Some(value),
-        Some(_) => return invalid(),
+        Some(_) => return invalid(DiagnosticInvariant::CohortRelativeInvalid),
         None => None,
     };
     if relative.baseline.small_cohort_caveat && percentile.is_some() {
-        return invalid();
+        return invalid(DiagnosticInvariant::CohortRelativeInvalid);
     }
 
     Ok(CohortRelative {
@@ -986,47 +1170,57 @@ fn project_cohort_relative(relative: &CoreCohortRelative) -> Result<CohortRelati
 fn project_risk_assessment(
     assessment: &CoreRiskAssessment,
     pair_handoff: Option<&CorePairHandoff>,
-) -> Result<RiskAssessment, Error> {
+) -> Result<RiskAssessment, MappingFailure> {
     let review_priority_band = match &assessment.band {
-        Some(band) => Some(non_empty(&band.label)?),
+        Some(band) => Some(non_empty(&band.label, DiagnosticInvariant::RiskVariantInvalid)?),
         None => None,
     };
-    let threshold_version = non_empty(&assessment.threshold_policy_version)?;
+    let threshold_version = non_empty(
+        &assessment.threshold_policy_version,
+        DiagnosticInvariant::VersionIncomplete,
+    )?;
 
     match &assessment.estimate {
         RiskEstimate::Calibrated(calibrated) => {
             let calibration_version = match &assessment.calibration_version {
-                Some(version) => non_empty(version)?,
-                None => return invalid(),
+                Some(version) => non_empty(version, DiagnosticInvariant::VersionIncomplete)?,
+                None => return invalid(DiagnosticInvariant::RiskVariantInvalid),
             };
-            let handoff = pair_handoff.ok_or(Error::CoreOutputInvalid)?;
-            let raw_score = handoff.raw_score.ok_or(Error::CoreOutputInvalid)?;
+            let handoff = pair_handoff
+                .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::RiskVariantInvalid))?;
+            let raw_score = handoff
+                .raw_score
+                .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::RiskVariantInvalid))?;
             if !raw_score.is_finite() {
-                return invalid();
+                return invalid(DiagnosticInvariant::RiskVariantInvalid);
             }
             if calibrated.target != "copying_positive" {
-                return invalid();
+                return invalid(DiagnosticInvariant::RiskVariantInvalid);
             }
             if calibrated.applicability != ApplicabilityDomain::InDomain {
-                return invalid();
+                return invalid(DiagnosticInvariant::RiskVariantInvalid);
             }
-            let reference_population = non_empty(&calibrated.reference_population)?;
-            let copying_positive_likelihood = unit(calibrated.value)?;
-            let base_rate = unit(calibrated.base_rate)?;
+            let reference_population = non_empty(
+                &calibrated.reference_population,
+                DiagnosticInvariant::RiskVariantInvalid,
+            )?;
+            let copying_positive_likelihood =
+                unit(calibrated.value, DiagnosticInvariant::RiskVariantInvalid)?;
+            let base_rate = unit(calibrated.base_rate, DiagnosticInvariant::RiskVariantInvalid)?;
             let uncertainty = match &calibrated.uncertainty {
                 Uncertainty::Interval {
                     lower,
                     upper,
                     confidence_level,
                 } => {
-                    let lower = unit(*lower)?;
-                    let upper = unit(*upper)?;
+                    let lower = unit(*lower, DiagnosticInvariant::RiskVariantInvalid)?;
+                    let upper = unit(*upper, DiagnosticInvariant::RiskVariantInvalid)?;
                     if lower.0 > upper.0
                         || !confidence_level.is_finite()
                         || *confidence_level <= 0.0
                         || *confidence_level > 1.0
                     {
-                        return invalid();
+                        return invalid(DiagnosticInvariant::RiskVariantInvalid);
                     }
                     RiskUncertainty::Interval(UncertaintyInterval {
                         lower,
@@ -1036,10 +1230,12 @@ fn project_risk_assessment(
                 }
                 Uncertainty::Band { label } => {
                     RiskUncertainty::Band(UncertaintyBand {
-                        label: non_empty(label)?,
+                        label: non_empty(label, DiagnosticInvariant::RiskVariantInvalid)?,
                     })
                 }
-                Uncertainty::Undefined { .. } => return invalid(),
+                Uncertainty::Undefined { .. } => {
+                    return invalid(DiagnosticInvariant::RiskVariantInvalid)
+                }
             };
             let support_scope = project_support_scope(&calibrated.support, true)?;
 
@@ -1059,10 +1255,10 @@ fn project_risk_assessment(
         }
         RiskEstimate::Uncalibrated(uncalibrated) => {
             if !uncalibrated.ordinal_score.is_finite() || uncalibrated.caveat.is_empty() {
-                return invalid();
+                return invalid(DiagnosticInvariant::RiskVariantInvalid);
             }
             let calibration_version = match &assessment.calibration_version {
-                Some(version) => Some(non_empty(version)?),
+                Some(version) => Some(non_empty(version, DiagnosticInvariant::VersionIncomplete)?),
                 None => None,
             };
             Ok(RiskAssessment::Uncalibrated(UncalibratedRiskAssessment {
@@ -1080,7 +1276,7 @@ fn project_risk_assessment(
 fn project_support_scope(
     support: &CoreSupportScope,
     in_domain: bool,
-) -> Result<SupportScope, Error> {
+) -> Result<SupportScope, MappingFailure> {
     let modality = support
         .modality
         .iter()
@@ -1091,21 +1287,21 @@ fn project_support_scope(
         .iter()
         .map(|language| {
             if language.is_empty() {
-                return invalid();
+                return invalid(DiagnosticInvariant::RiskVariantInvalid);
             }
             Ok(NonEmptyString(language.clone()))
         })
-        .collect::<Result<Vec<_>, Error>>()?;
+        .collect::<Result<Vec<_>, MappingFailure>>()?;
     let length_regime = match &support.length_regime {
-        Some(value) => Some(non_empty(value)?),
+        Some(value) => Some(non_empty(value, DiagnosticInvariant::RiskVariantInvalid)?),
         None => None,
     };
     let cohort_size_regime = match &support.cohort_size_regime {
-        Some(value) => Some(non_empty(value)?),
+        Some(value) => Some(non_empty(value, DiagnosticInvariant::RiskVariantInvalid)?),
         None => None,
     };
     let assignment_family = match &support.assignment_family {
-        Some(value) => Some(non_empty(value)?),
+        Some(value) => Some(non_empty(value, DiagnosticInvariant::RiskVariantInvalid)?),
         None => None,
     };
 
@@ -1123,9 +1319,9 @@ fn project_support_scope(
 fn project_alternative_explanations(
     explanations: &[CoreAlternativeExplanation],
     not_evaluated: bool,
-) -> Result<Vec<AlternativeExplanation>, Error> {
+) -> Result<Vec<AlternativeExplanation>, MappingFailure> {
     if not_evaluated && !explanations.is_empty() {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
     let mut projected = Vec::with_capacity(explanations.len());
@@ -1137,23 +1333,26 @@ fn project_alternative_explanations(
             ExplanationKind::RepeatedAcrossCohort => ExplanationFlag::RepeatedAcrossCohort,
         };
         if explanation.summary.is_empty() {
-            return invalid();
+            return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
         }
         let cited_registry_id = match flag {
             ExplanationFlag::SharedSource => match &explanation.registry_id {
-                Some(registry_id) => Some(non_empty(registry_id)?),
-                None => return invalid(),
+                Some(registry_id) => Some(non_empty(
+                    registry_id,
+                    DiagnosticInvariant::PayloadInvariantInvalid,
+                )?),
+                None => return invalid(DiagnosticInvariant::PayloadInvariantInvalid),
             },
             _ => {
                 if explanation.registry_id.is_some() {
-                    return invalid();
+                    return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
                 }
                 None
             }
         };
         projected.push(AlternativeExplanation {
             flag,
-            confidence: unit(explanation.confidence)?,
+            confidence: unit(explanation.confidence, DiagnosticInvariant::PayloadInvariantInvalid)?,
             cited_registry_id,
             summary: Id(explanation.summary.clone()),
         });
@@ -1169,14 +1368,14 @@ fn project_alternative_explanations(
         explanation_flag_rank(&window[0].flag) == explanation_flag_rank(&window[1].flag)
             && &window[0].cited_registry_id == &window[1].cited_registry_id
     }) {
-        return invalid();
+        return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
     }
 
     Ok(projected)
 }
 
-fn project_evidence_match(evidence: &CoreEvidenceSpanPair) -> Result<EvidenceMatch, Error> {
-    let evidence_id = non_empty(&evidence.evidence_id)?;
+fn project_evidence_match(evidence: &CoreEvidenceSpanPair) -> Result<EvidenceMatch, MappingFailure> {
+    let evidence_id = non_empty(&evidence.evidence_id, DiagnosticInvariant::EvidenceSpanInvalid)?;
     let left = project_evidence_span(&evidence.left, CoreSide::Left)?;
     let right = project_evidence_span(&evidence.right, CoreSide::Right)?;
     let annotations = project_evidence_annotations(&evidence.annotations)?;
@@ -1189,18 +1388,21 @@ fn project_evidence_match(evidence: &CoreEvidenceSpanPair) -> Result<EvidenceMat
     })
 }
 
-fn project_evidence_span(span: &CoreRawSpan, expected_side: CoreSide) -> Result<EvidenceSpan, Error> {
+fn project_evidence_span(
+    span: &CoreRawSpan,
+    expected_side: CoreSide,
+) -> Result<EvidenceSpan, MappingFailure> {
     if span.side != expected_side {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceSpanInvalid);
     }
     if span.view.view_id.is_empty() || span.view.view_version.is_empty() {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceSpanInvalid);
     }
 
     let (provenance, chunk_id) = match &span.provenance {
         CoreSpanProvenance::Chunk(chunk) => {
             if chunk.chunk_id.is_empty() || chunk.view_range.start >= chunk.view_range.end {
-                return invalid();
+                return invalid(DiagnosticInvariant::EvidenceSpanInvalid);
             }
             (
                 EvidenceProvenance::Chunk,
@@ -1209,7 +1411,7 @@ fn project_evidence_span(span: &CoreRawSpan, expected_side: CoreSide) -> Result<
         }
         CoreSpanProvenance::RawFile(raw) => {
             if raw.file_id != span.file_id || raw.content_sha256 != span.content_sha256 {
-                return invalid();
+                return invalid(DiagnosticInvariant::EvidenceSpanInvalid);
             }
             (EvidenceProvenance::ExactFile, None)
         }
@@ -1219,9 +1421,9 @@ fn project_evidence_span(span: &CoreRawSpan, expected_side: CoreSide) -> Result<
         .end_byte
         .checked_sub(span.start_byte)
         .filter(|length| *length > 0)
-        .ok_or(Error::CoreOutputInvalid)?;
+        .ok_or_else(|| MappingFailure::new(DiagnosticInvariant::EvidenceSpanBounds))?;
     if span.excerpt_byte_length != byte_length {
-        return invalid();
+        return invalid(DiagnosticInvariant::EvidenceLengthMismatch);
     }
 
     let (location_status, line_start, column_start, line_end, column_end) =
@@ -1233,7 +1435,7 @@ fn project_evidence_span(span: &CoreRawSpan, expected_side: CoreSide) -> Result<
                 end_column,
             } => {
                 if *start_line == 0 || *start_column == 0 || *end_line == 0 || *end_column == 0 {
-                    return invalid();
+                    return invalid(DiagnosticInvariant::EvidenceLocationInvalid);
                 }
                 (
                     LocationStatus::Available,
@@ -1254,26 +1456,32 @@ fn project_evidence_span(span: &CoreRawSpan, expected_side: CoreSide) -> Result<
             CoreSide::Right => EvidenceSide::Right,
         },
         provenance,
-        file_id: non_empty(&span.file_id)?,
-        content_sha256: sha256(&span.content_sha256)?,
+        file_id: non_empty(&span.file_id, DiagnosticInvariant::EvidenceSpanInvalid)?,
+        content_sha256: sha256(
+            &span.content_sha256,
+            DiagnosticInvariant::EvidenceSpanInvalid,
+        )?,
         start_byte: span.start_byte,
         end_byte: span.end_byte,
         byte_length,
-        excerpt_sha256: sha256(&span.excerpt_sha256)?,
+        excerpt_sha256: sha256(
+            &span.excerpt_sha256,
+            DiagnosticInvariant::EvidenceSpanInvalid,
+        )?,
         excerpt_length: span.excerpt_byte_length,
         location_status,
         line_start,
         column_start,
         line_end,
         column_end,
-        view_id: non_empty(&span.view.view_id)?,
+        view_id: non_empty(&span.view.view_id, DiagnosticInvariant::EvidenceSpanInvalid)?,
         chunk_id,
     })
 }
 
 fn project_evidence_annotations(
     annotations: &[CoreEvidenceAnnotation],
-) -> Result<Vec<EvidenceAnnotation>, Error> {
+) -> Result<Vec<EvidenceAnnotation>, MappingFailure> {
     annotations
         .iter()
         .map(|annotation| match annotation {
@@ -1284,14 +1492,20 @@ fn project_evidence_annotations(
             }),
             CoreEvidenceAnnotation::SharedSource { registry_id } => Ok(EvidenceAnnotation {
                 kind: EvidenceAnnotationKind::SharedSource,
-                registry_id: Some(non_empty(registry_id)?),
+                registry_id: Some(non_empty(
+                    registry_id,
+                    DiagnosticInvariant::EvidenceSpanInvalid,
+                )?),
                 collaboration_id: None,
             }),
             CoreEvidenceAnnotation::PermittedCollaboration { collaboration_id } => {
                 Ok(EvidenceAnnotation {
                     kind: EvidenceAnnotationKind::PermittedCollaboration,
                     registry_id: None,
-                    collaboration_id: Some(non_empty(collaboration_id)?),
+                    collaboration_id: Some(non_empty(
+                        collaboration_id,
+                        DiagnosticInvariant::EvidenceSpanInvalid,
+                    )?),
                 })
             }
             CoreEvidenceAnnotation::RepeatedAcrossCohort => Ok(EvidenceAnnotation {
@@ -1306,7 +1520,7 @@ fn project_evidence_annotations(
 fn project_exclusions(
     exclusions: &[CoreExclusion],
     request: Option<&RunCreateRequest>,
-) -> Result<ExclusionLedger, Error> {
+) -> Result<ExclusionLedger, MappingFailure> {
     let mut items = Vec::with_capacity(exclusions.len());
     for exclusion in exclusions {
         let (owner_kind, owner_id) = match &exclusion.owner {
@@ -1317,9 +1531,9 @@ fn project_exclusions(
                 (ExclusionOwnerKind::SharedSource, &**owner_id)
             }
         };
-        let owner_id = non_empty(owner_id)?;
+        let owner_id = non_empty(owner_id, DiagnosticInvariant::ExclusionInvalid)?;
         let file_id = match &exclusion.file_id {
-            Some(file_id) => Some(non_empty(file_id)?),
+            Some(file_id) => Some(non_empty(file_id, DiagnosticInvariant::ExclusionInvalid)?),
             None => None,
         };
         let path = declared_path(request, &owner_kind, &owner_id, file_id.as_ref());
@@ -1344,7 +1558,8 @@ fn project_exclusions(
             .then_with(|| left.code.0.cmp(&right.code.0))
     });
 
-    let total = u64::try_from(items.len()).map_err(|_| Error::CoreOutputInvalid)?;
+    let total = u64::try_from(items.len())
+        .map_err(|_| MappingFailure::new(DiagnosticInvariant::ExclusionInvalid))?;
     Ok(ExclusionLedger { items, total })
 }
 
@@ -1413,7 +1628,10 @@ fn is_safe_path(path: &SafePath) -> bool {
         && path.0.split('/').all(|segment| segment != "..")
 }
 
-fn project_parameters(parameters: &[NamedParameter]) -> Result<ScalarMap, Error> {
+fn project_parameters(
+    parameters: &[NamedParameter],
+    invariant: DiagnosticInvariant,
+) -> Result<ScalarMap, MappingFailure> {
     let mut map = BTreeMap::new();
     for parameter in parameters {
         if map
@@ -1423,7 +1641,7 @@ fn project_parameters(parameters: &[NamedParameter]) -> Result<ScalarMap, Error>
             )
             .is_some()
         {
-            return invalid();
+            return invalid(invariant);
         }
     }
     Ok(ScalarMap(map))
@@ -1446,13 +1664,13 @@ fn project_pair_status(status: CorePairStatus) -> PairStatus {
 
 fn project_reason_codes(
     reasons: &[CoverageReason],
-) -> Result<Vec<ReasonCode>, Error> {
+) -> Result<Vec<ReasonCode>, MappingFailure> {
     let mut seen = [false; 6];
     let mut projected = Vec::with_capacity(reasons.len());
     for reason in reasons {
         let rank = reason.rank();
         if rank >= seen.len() || seen[rank] {
-            return invalid();
+            return invalid(DiagnosticInvariant::PayloadInvariantInvalid);
         }
         seen[rank] = true;
         projected.push(match reason {
@@ -1692,13 +1910,13 @@ fn shared_source_provenance_literal(provenance: SharedSourceProvenance) -> &'sta
     }
 }
 
-fn invalid<T>() -> Result<T, Error> {
-    Err(Error::CoreOutputInvalid)
+fn invalid<T>(invariant: DiagnosticInvariant) -> Result<T, MappingFailure> {
+    Err(MappingFailure::new(invariant))
 }
 
-fn non_empty(value: &str) -> Result<Id, Error> {
+fn non_empty(value: &str, invariant: DiagnosticInvariant) -> Result<Id, MappingFailure> {
     if value.is_empty() {
-        invalid()
+        invalid(invariant)
     } else {
         Ok(Id(value.to_owned()))
     }
@@ -1708,19 +1926,19 @@ fn non_empty_value(value: &str) -> bool {
     !value.is_empty()
 }
 
-fn sha256(value: &str) -> Result<Sha256, Error> {
+fn sha256(value: &str, invariant: DiagnosticInvariant) -> Result<Sha256, MappingFailure> {
     if is_lowercase_sha256(value) {
         Ok(Sha256(value.to_owned()))
     } else {
-        invalid()
+        invalid(invariant)
     }
 }
 
-fn unit(value: f64) -> Result<Unit, Error> {
+fn unit(value: f64, invariant: DiagnosticInvariant) -> Result<Unit, MappingFailure> {
     if value.is_finite() && (0.0..=1.0).contains(&value) {
         Ok(Unit(value))
     } else {
-        invalid()
+        invalid(invariant)
     }
 }
 

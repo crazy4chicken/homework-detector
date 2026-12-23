@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -11,10 +11,11 @@ use sha2::{Digest, Sha256};
 const APPLICATION_ID: i32 = 0x4857_4453;
 /// Schema version stored in SQLite's user_version header field.
 ///
-/// Version 2 is the account/run/review schema. Version 1 databases from the
-/// superseded token scaffold are incompatible and are rejected without
-/// migration.
-const SCHEMA_VERSION: i32 = 2;
+/// Version 3 is the contract 0.3.0 diagnostic/failure-correlation schema.
+/// Earlier versions (including version 2 and the superseded version 1 token
+/// scaffold) are incompatible and are rejected without migration, truncation,
+/// or modification.
+pub(crate) const SCHEMA_VERSION: i32 = 3;
 
 /// Number of random bytes rendered into the first-startup bootstrap password.
 const BOOTSTRAP_SECRET_BYTES: usize = 32;
@@ -39,12 +40,54 @@ CREATE TABLE audit (
     error_code TEXT,
     stage TEXT,
     cause TEXT,
+    invariant TEXT,
     pair_id TEXT,
     review_id TEXT,
     disposition TEXT,
     rationale TEXT,
     supporting_evidence_ids TEXT,
-    definition_version TEXT
+    definition_version TEXT,
+    CHECK (
+        (error_code IS NULL AND stage IS NULL AND cause IS NULL AND invariant IS NULL)
+        OR
+        (error_code IS NOT NULL
+            AND stage IS NOT NULL
+            AND cause IS NOT NULL
+            AND error_code = 'core_output_invalid'
+            AND stage = 'core_output_validation'
+            AND cause = 'core_output_invariant_failed'
+            AND invariant IS NOT NULL
+            AND invariant IN (
+                'pair_identity', 'pair_orientation', 'duplicate_pair',
+                'raw_similarity_invalid', 'cohort_relative_invalid',
+                'risk_variant_invalid', 'fully_explained_invalid',
+                'evidence_span_bounds', 'evidence_span_invalid',
+                'evidence_hash_mismatch', 'evidence_length_mismatch',
+                'evidence_location_invalid', 'evidence_uniqueness',
+                'evidence_match_invalid', 'coverage_mismatch',
+                'manifest_summary_invalid', 'exclusion_invalid',
+                'version_incomplete', 'ordering_invalid', 'model_output_invalid',
+                'payload_invariant_invalid'
+            ))
+        OR
+        (error_code IS NOT NULL
+            AND stage IS NOT NULL
+            AND cause IS NOT NULL
+            AND error_code = 'internal_error'
+            AND invariant IS NULL
+            AND (
+                (stage = 'configuration' AND cause = 'invalid_configuration')
+                OR (stage = 'persistence' AND cause = 'storage_unavailable')
+                OR (stage = 'persistence' AND cause = 'storage_corrupt')
+                OR (stage = 'persistence' AND cause = 'transaction_failed')
+                OR (stage = 'queue' AND cause = 'queue_io_failed')
+                OR (stage = 'execution' AND cause = 'worker_interrupted')
+                OR (stage = 'core_execution' AND cause = 'core_execution_failed')
+                OR (stage = 'response_projection' AND cause = 'evidence_verification_failed')
+                OR (stage = 'response_projection' AND cause = 'serialization_failed')
+                OR (stage = 'server' AND cause = 'unexpected_failure')
+            ))
+    )
 );
 CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
 BEGIN
@@ -85,12 +128,94 @@ pub enum Error {
     InternalError,
     CoreOutputInvalid,
     Denied(crate::policy::Rejection),
+    Detection(crate::dto::ErrorDetail),
 }
 
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Self {
         Error::Storage
     }
+}
+
+/// Classify a raw SQLite failure for synchronous detection diagnostics.
+///
+/// Corruption is nonretryable; every other SQLite error is treated as transient
+/// storage unavailability unless the caller knows it occurred at a transaction
+/// boundary and maps it to `transaction_failed` explicitly.
+pub(crate) fn classify_storage_error(error: &rusqlite::Error) -> crate::dto::DiagnosticCause {
+    use crate::dto::DiagnosticCause;
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+            DiagnosticCause::StorageCorrupt
+        }
+        _ => DiagnosticCause::StorageUnavailable,
+    }
+}
+
+/// Content-free, single-line operational failure record used when the database
+/// audit row cannot be written. Values are allowlisted failure identifiers and
+/// server-assigned or stored correlation IDs only.
+pub(crate) fn operational_failure_line(
+    event: &str,
+    request_id: &str,
+    code: &str,
+    stage: &str,
+    cause: &str,
+    invariant: Option<&str>,
+    retryable: bool,
+    run_id: Option<&str>,
+    pair_id: Option<&str>,
+) -> String {
+    format!(
+        "operational_log event={} request_id={} code={} stage={} cause={} invariant={} retryable={} run_id={} pair_id={}",
+        sanitize_log_field(event),
+        sanitize_log_field(request_id),
+        sanitize_log_field(code),
+        sanitize_log_field(stage),
+        sanitize_log_field(cause),
+        invariant.map(sanitize_log_field).unwrap_or_else(|| "-".to_owned()),
+        retryable,
+        run_id.map(sanitize_log_field).unwrap_or_else(|| "-".to_owned()),
+        pair_id.map(sanitize_log_field).unwrap_or_else(|| "-".to_owned()),
+    )
+}
+
+fn sanitize_log_field(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '?'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPERATIONAL_LOG_CAPTURE: std::cell::RefCell<Vec<String>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+pub(crate) fn emit_operational_failure(line: &str) {
+    #[cfg(test)]
+    OPERATIONAL_LOG_CAPTURE.with(|capture| capture.borrow_mut().push(line.to_owned()));
+    eprintln!("{line}");
+}
+
+#[cfg(test)]
+pub(crate) fn take_operational_logs() -> Vec<String> {
+    OPERATIONAL_LOG_CAPTURE.with(|capture| std::mem::take(&mut *capture.borrow_mut()))
+}
+
+fn current_time_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// Local runtime paths adjacent to `db` that must never overlap a served web
@@ -231,6 +356,98 @@ impl Store {
             }
             BootstrapFileState::Mismatch | BootstrapFileState::IoError => Ok(()),
         }
+    }
+
+    /// Project a synchronous detection `500` failure as a typed
+    /// [`Error::Detection`], auditing it once in its own transaction after the
+    /// caller has rolled back any failed work. `actor` is the resolved
+    /// authenticated account `user_id` when known and is preserved as the
+    /// audit `principal_id`.
+    ///
+    /// If the audit row cannot be written, a content-free operational log entry
+    /// carrying only the error identifier, allowlisted diagnostic values, and
+    /// known correlation identifiers is emitted instead; the returned error is
+    /// still correlated through `error.request_id` and never claims an audit
+    /// row persisted.
+    pub(crate) fn detection_failure(
+        &self,
+        request_id: &str,
+        actor: Option<&str>,
+        diagnostic: crate::dto::ErrorDiagnostic,
+    ) -> Error {
+        use crate::dto::{Code, ErrorDetail, Id};
+        let code = diagnostic.code();
+        let message = if code == "core_output_invalid" {
+            crate::queue::FAILURE_CORE_OUTPUT_MESSAGE
+        } else {
+            crate::queue::FAILURE_INTERNAL_MESSAGE
+        };
+        let detail = ErrorDetail {
+            code: Code(code.to_owned()),
+            message: message.to_owned(),
+            request_id: Id(request_id.to_owned()),
+            field_errors: None,
+            diagnostic: Some(diagnostic.clone()),
+        };
+        let event = if diagnostic.cause == crate::dto::DiagnosticCause::EvidenceVerificationFailed {
+            "evidence_verification_failed"
+        } else {
+            "detection_failed"
+        };
+        if self
+            .audit_detection_failure(event, request_id, actor, &diagnostic)
+            .is_err()
+        {
+            let line = operational_failure_line(
+                event,
+                request_id,
+                code,
+                diagnostic.stage.as_str(),
+                diagnostic.cause.as_str(),
+                diagnostic.invariant.map(|invariant| invariant.as_str()),
+                diagnostic.retryable,
+                diagnostic.run_id.as_deref(),
+                diagnostic.pair_id.as_deref(),
+            );
+            emit_operational_failure(&line);
+        }
+        Error::Detection(detail)
+    }
+
+    /// Server-assigned opaque failure correlation identifier for synchronous
+    /// detection failures that have not persisted a run failure row.
+    pub(crate) fn new_failure_request_id(&self) -> Result<String, Error> {
+        Ok(crate::queue::new_request_id())
+    }
+
+    fn audit_detection_failure(
+        &self,
+        event: &'static str,
+        request_id: &str,
+        actor: Option<&str>,
+        diagnostic: &crate::dto::ErrorDiagnostic,
+    ) -> Result<(), Error> {
+        let principal = actor.filter(|value| !value.is_empty());
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO audit \
+             (event, request_id, principal_id, run_id, at, error_code, stage, cause, invariant, pair_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                event,
+                request_id,
+                principal,
+                diagnostic.run_id.as_deref(),
+                current_time_millis(),
+                diagnostic.code(),
+                diagnostic.stage.as_str(),
+                diagnostic.cause.as_str(),
+                diagnostic.invariant.map(|invariant| invariant.as_str()),
+                diagnostic.pair_id.as_deref(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -966,6 +1183,7 @@ fn open_existing_store(path: &Path) -> Result<Store, Error> {
 }
 
 fn open_existing(path: &Path) -> Result<Connection, Error> {
+    preflight_existing_file(path)?;
     // Deliberately excludes SQLITE_OPEN_CREATE and SQLITE_OPEN_URI so an
     // absent path fails and URI-looking filenames are ordinary paths.
     let conn = open_connection(
@@ -974,6 +1192,42 @@ fn open_existing(path: &Path) -> Result<Connection, Error> {
     )?;
     validate_existing(&conn)?;
     Ok(conn)
+}
+
+/// Non-mutating preflight before any writable SQLite open.
+///
+/// Reads the fixed SQLite file header directly so an old, foreign, truncated,
+/// or empty database is rejected before SQLite can acquire locks, recover a
+/// hot journal, or otherwise modify the database or its sidecars. Only a file
+/// whose header already carries this server's application ID and schema
+/// version proceeds to the writable open and full schema/ownership validation.
+fn preflight_existing_file(path: &Path) -> Result<(), Error> {
+    const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+    const HEADER_BYTES: usize = 100;
+    const USER_VERSION_OFFSET: usize = 60;
+    const APPLICATION_ID_OFFSET: usize = 68;
+    let mut file = std::fs::File::open(path).map_err(|_| Error::Storage)?;
+    let mut header = [0u8; HEADER_BYTES];
+    file.read_exact(&mut header).map_err(|_| Error::Storage)?;
+    if &header[..SQLITE_HEADER.len()] != SQLITE_HEADER {
+        return Err(Error::Storage);
+    }
+    let user_version = u32::from_be_bytes([
+        header[USER_VERSION_OFFSET],
+        header[USER_VERSION_OFFSET + 1],
+        header[USER_VERSION_OFFSET + 2],
+        header[USER_VERSION_OFFSET + 3],
+    ]);
+    let application_id = u32::from_be_bytes([
+        header[APPLICATION_ID_OFFSET],
+        header[APPLICATION_ID_OFFSET + 1],
+        header[APPLICATION_ID_OFFSET + 2],
+        header[APPLICATION_ID_OFFSET + 3],
+    ]);
+    if application_id != APPLICATION_ID as u32 || user_version != SCHEMA_VERSION as u32 {
+        return Err(Error::Storage);
+    }
+    Ok(())
 }
 
 fn load_bootstrap_ownership(conn: &Connection) -> Result<BootstrapOwnership, Error> {
@@ -1119,10 +1373,16 @@ pub(crate) fn audit_failure(
     at: i64,
     failure: &crate::queue::RunFailure,
 ) -> Result<(), Error> {
+    if failure.request_id != request_id {
+        return Err(Error::Storage);
+    }
+    if failure.pair_id.as_deref().is_some_and(str::is_empty) {
+        return Err(Error::Storage);
+    }
     tx.execute(
         "INSERT INTO audit \
-         (event, request_id, principal_id, run_id, at, error_code, stage, cause) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         (event, request_id, principal_id, run_id, at, error_code, stage, cause, invariant, pair_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
             event,
             request_id,
@@ -1132,28 +1392,11 @@ pub(crate) fn audit_failure(
             failure.code,
             failure.stage,
             failure.cause,
+            failure.invariant,
+            failure.pair_id,
         ],
     )?;
     Ok(())
-}
-
-/// Append the correlated audit record for a run interrupted on restart,
-/// including the persisted failure's request ID and redacted error tuple.
-pub(crate) fn audit_interrupted(
-    tx: &Transaction<'_>,
-    run_id: &str,
-    at: i64,
-    failure: &crate::queue::RunFailure,
-) -> Result<(), Error> {
-    audit_failure(
-        tx,
-        "run_interrupted",
-        failure.request_id.as_str(),
-        None,
-        Some(run_id),
-        at,
-        failure,
-    )
 }
 
 /// Append the audit record for a recorded review, retaining reviewer identity,
@@ -1518,6 +1761,7 @@ fn validate_required_schema(conn: &Connection) -> Result<(), Error> {
             nullable_col("failure_stage", "TEXT"),
             nullable_col("failure_cause", "TEXT"),
             nullable_col("failure_invariant", "TEXT"),
+            nullable_col("failure_pair_id", "TEXT"),
             nullable_col("failure_retryable", "INTEGER"),
             nullable_col("failure_request_id", "TEXT"),
             nullable_col("failure_at", "INTEGER"),
@@ -1533,7 +1777,18 @@ fn validate_required_schema(conn: &Connection) -> Result<(), Error> {
             "state = 'running'",
             "state = 'completed'",
             "state = 'failed'",
+            "failure_pair_id IS NULL",
+            "failure_pair_id IS NULL OR length(failure_pair_id) > 0",
+            "failure_code = 'core_output_invalid'",
+            "failure_code = 'internal_error'",
+            "failure_stage = 'core_output_validation'",
+            "failure_cause = 'core_output_invariant_failed'",
+            "failure_cause = 'storage_corrupt'",
+            "failure_cause = 'worker_interrupted'",
+            "failure_retryable IS NOT NULL",
+            "failure_invariant IS NOT NULL",
             "failure_retryable IN (0, 1)",
+            "failure_at IS NOT NULL",
             "failure_at = finished_at",
         ],
     )?;
@@ -1722,6 +1977,7 @@ fn validate_required_schema(conn: &Connection) -> Result<(), Error> {
             nullable_col("error_code", "TEXT"),
             nullable_col("stage", "TEXT"),
             nullable_col("cause", "TEXT"),
+            nullable_col("invariant", "TEXT"),
             nullable_col("pair_id", "TEXT"),
             nullable_col("review_id", "TEXT"),
             nullable_col("disposition", "TEXT"),
@@ -1734,6 +1990,13 @@ fn validate_required_schema(conn: &Connection) -> Result<(), Error> {
             "event TEXT NOT NULL",
             "request_id TEXT NOT NULL",
             "at INTEGER NOT NULL",
+            "error_code IS NULL AND stage IS NULL AND cause IS NULL AND invariant IS NULL",
+            "error_code = 'core_output_invalid'",
+            "stage = 'core_output_validation'",
+            "cause = 'core_output_invariant_failed'",
+            "invariant IS NOT NULL",
+            "error_code = 'internal_error'",
+            "invariant IS NULL",
             "pair_id TEXT",
             "review_id TEXT",
             "disposition TEXT",
@@ -1821,6 +2084,9 @@ fn validate_required_schema(conn: &Connection) -> Result<(), Error> {
         &[
             "BEFORE UPDATE OF",
             "OLD.started_at IS NOT NULL AND NEW.started_at IS NOT OLD.started_at",
+            "OLD.failure_pair_id IS NOT NULL AND NEW.failure_pair_id IS NOT OLD.failure_pair_id",
+            "OLD.state = 'failed'",
+            "NEW.failure_pair_id IS NOT OLD.failure_pair_id",
             "RAISE(ABORT, 'queue run lifecycle field')",
         ],
     )?;
@@ -2167,13 +2433,14 @@ mod tests {
     }
 
     #[test]
-    fn audit_interrupted_records_failure_tuple_and_rolls_back() {
+    fn run_interrupted_failure_audit_records_tuple_and_rolls_back() {
         let mut store = Store::create(Path::new(":memory:")).unwrap();
         let failure = crate::queue::RunFailure {
             code: "internal_error".to_owned(),
             stage: "execution".to_owned(),
             cause: "worker_interrupted".to_owned(),
             invariant: None,
+            pair_id: None,
             retryable: false,
             request_id: "req-interrupted".to_owned(),
             at: 777,
@@ -2183,7 +2450,16 @@ mod tests {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
-            audit_interrupted(&tx, "run-interrupted", 700, &failure).unwrap();
+            audit_failure(
+                &tx,
+                "run_interrupted",
+                &failure.request_id,
+                None,
+                Some("run-interrupted"),
+                700,
+                &failure,
+            )
+            .unwrap();
             assert_eq!(
                 tx.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get::<_, i64>(0))
                     .unwrap(),
@@ -2197,7 +2473,16 @@ mod tests {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        audit_interrupted(&tx, "run-interrupted", 700, &failure).unwrap();
+        audit_failure(
+            &tx,
+            "run_interrupted",
+            &failure.request_id,
+            None,
+            Some("run-interrupted"),
+            700,
+            &failure,
+        )
+        .unwrap();
         tx.commit().unwrap();
 
         let row: (
@@ -2252,6 +2537,7 @@ mod tests {
             stage: "core_output_validation".to_owned(),
             cause: "core_output_invariant_failed".to_owned(),
             invariant: Some("pair_identity".to_owned()),
+            pair_id: Some("pair-1".to_owned()),
             retryable: false,
             request_id: "req-failed".to_owned(),
             at: 900,
@@ -2277,14 +2563,18 @@ mod tests {
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
             i64,
+            Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
         ) = store
             .conn
             .query_row(
-                "SELECT event, request_id, principal_id, run_id, at, error_code, stage, cause \
+                "SELECT event, request_id, principal_id, run_id, pair_id, invariant, at, \
+                        error_code, stage, cause, invariant \
                  FROM audit",
                 [],
                 |row| {
@@ -2297,6 +2587,9 @@ mod tests {
                         row.get(5)?,
                         row.get(6)?,
                         row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
                     ))
                 },
             )
@@ -2308,10 +2601,13 @@ mod tests {
                 "req-failed".to_owned(),
                 Some("owner-1".to_owned()),
                 Some("run-1".to_owned()),
+                Some("pair-1".to_owned()),
+                Some("pair_identity".to_owned()),
                 900,
                 Some("core_output_invalid".to_owned()),
                 Some("core_output_validation".to_owned()),
                 Some("core_output_invariant_failed".to_owned()),
+                Some("pair_identity".to_owned()),
             )
         );
     }
@@ -3057,6 +3353,10 @@ mod tests {
                 conn.execute_batch("DROP TRIGGER queue_runs_preserve_immutable;")
                     .unwrap();
             }),
+            ("missing queue lifecycle trigger", |conn| {
+                conn.execute_batch("DROP TRIGGER queue_runs_lifecycle_preserve;")
+                    .unwrap();
+            }),
             ("missing ownership record", |conn| {
                 conn.execute_batch("DELETE FROM bootstrap_ownership;").unwrap();
             }),
@@ -3091,5 +3391,247 @@ mod tests {
             assert_eq!(Store::open(&db.path).err(), Some(Error::Storage));
             assert_eq!(Store::create(&db.path).err(), Some(Error::Storage));
         }
+    }
+
+    #[test]
+    fn version_three_rejects_version_two_database_without_modification() {
+        let dir = TempDir::new();
+        let target = dir.path.join("old-v2.sqlite3");
+        let bootstrap_file = adjacent_bootstrap_path(&target);
+        drop(Store::create(&target).unwrap());
+        {
+            let conn = Connection::open(&target).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute_batch(
+                "INSERT INTO audit (event, request_id, at) VALUES ('old_event', 'old-req', 1);",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&target).unwrap();
+        let bootstrap_before = std::fs::read(&bootstrap_file).unwrap();
+        let sidecar = append_suffix(&target, "-journal");
+        std::fs::write(&sidecar, b"hot journal must remain untouched").unwrap();
+
+        assert_eq!(Store::open(&target).err(), Some(Error::Storage));
+        assert_eq!(Store::create(&target).err(), Some(Error::Storage));
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        assert_eq!(std::fs::read(&bootstrap_file).unwrap(), bootstrap_before);
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"hot journal must remain untouched"
+        );
+        std::fs::remove_file(&sidecar).unwrap();
+        let check = Connection::open(&target).unwrap();
+        assert_eq!(pragma(&check, "user_version"), 2);
+        assert_eq!(pragma(&check, "application_id"), APPLICATION_ID);
+        let rows: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE event = 'old_event'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn detection_failure_audits_once_and_projects_exact_detail() {
+        use crate::dto::{
+            DiagnosticCause, DiagnosticInvariant, ErrorDiagnostic,
+        };
+        let store = Store::create(Path::new(":memory:")).unwrap();
+
+        let core = ErrorDiagnostic::new(
+            DiagnosticCause::CoreOutputInvariantFailed,
+            Some(DiagnosticInvariant::PairIdentity),
+            Some("run-1".to_owned()),
+            Some("pair-1".to_owned()),
+        );
+        let error = store.detection_failure("req-sync-core", Some("alice"), core.clone());
+        let Error::Detection(detail) = error else {
+            panic!("expected Error::Detection");
+        };
+        assert_eq!(detail.code.0, "core_output_invalid");
+        assert_eq!(detail.message, "core output invalid");
+        assert_eq!(detail.request_id.0, "req-sync-core");
+        assert_eq!(detail.field_errors, None);
+        assert_eq!(detail.diagnostic, Some(core));
+
+        let evidence = ErrorDiagnostic::new(
+            DiagnosticCause::EvidenceVerificationFailed,
+            None,
+            Some("run-2".to_owned()),
+            Some("pair-2".to_owned()),
+        );
+        let error = store.detection_failure("req-sync-evidence", None, evidence.clone());
+        let Error::Detection(detail) = error else {
+            panic!("expected Error::Detection");
+        };
+        assert_eq!(detail.code.0, "internal_error");
+        assert_eq!(detail.message, "internal error");
+        assert_eq!(detail.diagnostic, Some(evidence));
+
+        let transient = ErrorDiagnostic::new(
+            DiagnosticCause::StorageUnavailable,
+            None,
+            Some("run-3".to_owned()),
+            None,
+        );
+        let error = store.detection_failure("req-sync-transient", Some("bob"), transient.clone());
+        let Error::Detection(detail) = error else {
+            panic!("expected Error::Detection");
+        };
+        assert_eq!(detail.diagnostic, Some(transient));
+        assert!(detail.diagnostic.as_ref().unwrap().retryable);
+
+        let rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = store
+            .conn
+            .prepare(
+                "SELECT event, request_id, principal_id, run_id, pair_id, \
+                        error_code, stage, cause, invariant \
+                 FROM audit ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].0, "detection_failed");
+        assert_eq!(rows[0].1, "req-sync-core");
+        assert_eq!(rows[0].2.as_deref(), Some("alice"));
+        assert_eq!(rows[0].3.as_deref(), Some("run-1"));
+        assert_eq!(rows[0].4.as_deref(), Some("pair-1"));
+        assert_eq!(rows[0].5.as_deref(), Some("core_output_invalid"));
+        assert_eq!(rows[0].6.as_deref(), Some("core_output_validation"));
+        assert_eq!(rows[0].7.as_deref(), Some("core_output_invariant_failed"));
+        assert_eq!(rows[0].8.as_deref(), Some("pair_identity"));
+        assert_eq!(rows[1].0, "evidence_verification_failed");
+        assert_eq!(rows[1].1, "req-sync-evidence");
+        assert_eq!(rows[1].2, None);
+        assert_eq!(rows[1].3.as_deref(), Some("run-2"));
+        assert_eq!(rows[1].4.as_deref(), Some("pair-2"));
+        assert_eq!(rows[1].5.as_deref(), Some("internal_error"));
+        assert_eq!(rows[1].8, None);
+        assert_eq!(rows[2].0, "detection_failed");
+        assert_eq!(rows[2].2.as_deref(), Some("bob"));
+        assert_eq!(rows[2].4, None);
+        assert_eq!(rows[2].6.as_deref(), Some("persistence"));
+        assert_eq!(rows[2].7.as_deref(), Some("storage_unavailable"));
+    }
+
+    #[test]
+    fn detection_failure_logs_content_free_fallback_when_audit_unavailable() {
+        use crate::dto::{DiagnosticCause, ErrorDiagnostic};
+        let store = Store::create(Path::new(":memory:")).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER block_audit BEFORE INSERT ON audit
+                 BEGIN
+                     SELECT RAISE(ABORT, 'audit unavailable');
+                 END;",
+            )
+            .unwrap();
+        let diagnostic = ErrorDiagnostic::new(
+            DiagnosticCause::StorageUnavailable,
+            None,
+            Some("run-fallback".to_owned()),
+            Some("pair-fallback".to_owned()),
+        );
+        let _ = take_operational_logs();
+        let error = store.detection_failure("req-fallback", Some("actor-1"), diagnostic.clone());
+        let Error::Detection(detail) = error else {
+            panic!("expected Error::Detection");
+        };
+        assert_eq!(detail.request_id.0, "req-fallback");
+        assert_eq!(detail.diagnostic, Some(diagnostic));
+        assert_eq!(count(&store), 0);
+        let emitted = take_operational_logs();
+        assert_eq!(
+            emitted,
+            vec![
+                "operational_log event=detection_failed request_id=req-fallback code=internal_error \
+                 stage=persistence cause=storage_unavailable invariant=- retryable=true \
+                 run_id=run-fallback pair_id=pair-fallback"
+                    .to_owned()
+            ]
+        );
+
+        let line = operational_failure_line(
+            "detection_failed",
+            "req-fallback",
+            "internal_error",
+            "persistence",
+            "storage_unavailable",
+            None,
+            true,
+            Some("run-fallback"),
+            Some("pair-fallback"),
+        );
+        assert_eq!(line, emitted[0]);
+        let sanitized = operational_failure_line(
+            "detection_failed",
+            "req\ninject",
+            "internal_error",
+            "persistence",
+            "storage_unavailable",
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(sanitized.contains("request_id=req?inject"));
+        assert!(!sanitized.contains("req\ninject"));
+
+        let first = store.new_failure_request_id().unwrap();
+        let second = store.new_failure_request_id().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|value| value.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn audit_constraints_reject_invalid_failure_tuples() {
+        let store = Store::create(Path::new(":memory:")).unwrap();
+        for sql in [
+            "INSERT INTO audit (event, request_id, at, error_code, stage, cause) \
+             VALUES ('e', 'r', 1, 'internal_error', 'persistence', 'serialization_failed')",
+            "INSERT INTO audit (event, request_id, at, error_code, stage, cause, invariant) \
+             VALUES ('e', 'r', 1, 'internal_error', 'persistence', 'storage_corrupt', 'pair_identity')",
+            "INSERT INTO audit (event, request_id, at, error_code, stage, cause) \
+             VALUES ('e', 'r', 1, 'core_output_invalid', 'core_output_validation', 'core_output_invariant_failed')",
+            "INSERT INTO audit (event, request_id, at, error_code, stage, cause, invariant) \
+             VALUES ('e', 'r', 1, 'core_output_invalid', 'core_output_validation', 'core_output_invariant_failed', 'not_allowlisted')",
+            "INSERT INTO audit (event, request_id, at, error_code, stage, cause, invariant) \
+             VALUES ('e', 'r', 1, 'internal_error', 'queue', 'queue_io_failed', 'pair_identity')",
+            "INSERT INTO audit (event, request_id, at, error_code, stage, cause) \
+             VALUES ('e', 'r', 1, 'internal_error', 'execution', 'core_execution_failed')",
+        ] {
+            assert!(store.conn.execute(sql, []).is_err(), "{sql}");
+        }
+        assert_eq!(count(&store), 0);
     }
 }

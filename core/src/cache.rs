@@ -3,9 +3,10 @@
 //!
 //! Cache keys are typed records over the resolved scope, effective analysis
 //! context, content hash, and preprocessing versions; embedding keys extend
-//! preprocessing keys with the actual loaded encoder identity and tokenizer
-//! revision. Caches are per-run in-memory maps with no global or persisted
-//! state. Shared entries are returned as reference-counted handles so a cache
+//! preprocessing keys with the actual loaded encoder identity, tokenizer
+//! revision, and resolved pretrained runtime device. Caches are per-run
+//! in-memory maps with no global or persisted state. Shared entries are
+//! returned as reference-counted handles so a cache
 //! hit does not copy chunk text or embedding vectors.
 
 use std::collections::HashMap;
@@ -111,7 +112,8 @@ impl CacheIdentity {
 }
 
 /// Version-keyed embedding cache identity extending a preprocessing key with
-/// the actual loaded encoder identity and tokenizer revision.
+/// the actual loaded encoder identity, tokenizer revision, and resolved
+/// pretrained runtime device.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EmbeddingCacheKey {
     pub preprocessing: PreprocessingCacheKey,
@@ -120,6 +122,10 @@ pub struct EmbeddingCacheKey {
     pub encoder_version: String,
     pub encoder_runtime: String,
     pub tokenizer_revision: String,
+    /// Resolved pretrained runtime device carried as runtime provenance; a
+    /// change invalidates affected embedding entries without changing
+    /// preprocessing, content snapshot, or analysis-context identity.
+    pub resolved_device: Option<String>,
 }
 
 impl EmbeddingCacheKey {
@@ -137,6 +143,7 @@ impl EmbeddingCacheKey {
             encoder_version: model.encoder_version.clone(),
             encoder_runtime: model.runtime.clone(),
             tokenizer_revision: tokenizer_revision.to_owned(),
+            resolved_device: model.device.clone(),
         }
     }
 }

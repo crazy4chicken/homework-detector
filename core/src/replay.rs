@@ -909,6 +909,16 @@ pub struct LoadedArtifact {
     pub artifact_id: Id,
     pub artifact_sha256: Sha256,
     pub version: Id,
+    /// Explicit verified encoder preprocessing metadata when declared by a
+    /// pretrained snapshot encoder; absent for other encoders and roles.
+    pub preprocessing: Option<String>,
+    /// Explicit verified encoder pooling metadata when declared by a
+    /// pretrained snapshot encoder; absent for other encoders and roles.
+    pub pooling: Option<String>,
+    /// Resolved pretrained runtime device (`cpu`, `cuda`, or `mps`) carried as
+    /// runtime provenance; absent for non-pretrained encoders and other roles.
+    /// This is not part of the encoder artifact identity or hash.
+    pub device: Option<String>,
 }
 
 fn validate_loaded_artifact_fields(artifact: &LoadedArtifact) -> Result<(), DetectionError> {
@@ -920,6 +930,36 @@ fn validate_loaded_artifact_fields(artifact: &LoadedArtifact) -> Result<(), Dete
             "replay_artifact_invalid",
             "loaded artifact identity, version, or hash is invalid",
         ));
+    }
+    let has_encoder_metadata = match (&artifact.preprocessing, &artifact.pooling) {
+        (Some(preprocessing), Some(pooling))
+            if !preprocessing.is_empty() && !pooling.is_empty() =>
+        {
+            true
+        }
+        (None, None) => false,
+        _ => {
+            return Err(replay_error(
+                "replay_artifact_invalid",
+                "loaded artifact preprocessing/pooling metadata is invalid",
+            ));
+        }
+    };
+    if has_encoder_metadata && artifact.role != LoadedArtifactRole::Encoder {
+        return Err(replay_error(
+            "replay_artifact_invalid",
+            "only the encoder artifact may carry preprocessing/pooling metadata",
+        ));
+    }
+    if let Some(device) = &artifact.device {
+        if artifact.role != LoadedArtifactRole::Encoder
+            || !crate::model::is_resolved_runtime_device(device)
+        {
+            return Err(replay_error(
+                "replay_artifact_invalid",
+                "resolved pretrained runtime device is invalid for this artifact role",
+            ));
+        }
     }
     Ok(())
 }
@@ -1030,6 +1070,18 @@ fn compute_replay_provenance_sha256(
         update_framed(&mut hash, artifact.artifact_id.as_bytes());
         update_framed(&mut hash, artifact.artifact_sha256.as_bytes());
         update_framed(&mut hash, artifact.version.as_bytes());
+        if let Some(preprocessing) = &artifact.preprocessing {
+            update_framed(&mut hash, b"encoder_preprocessing");
+            update_framed(&mut hash, preprocessing.as_bytes());
+        }
+        if let Some(pooling) = &artifact.pooling {
+            update_framed(&mut hash, b"encoder_pooling");
+            update_framed(&mut hash, pooling.as_bytes());
+        }
+        if let Some(device) = &artifact.device {
+            update_framed(&mut hash, b"encoder_device");
+            update_framed(&mut hash, device.as_bytes());
+        }
     }
     lowercase_hex(hash.finalize().as_slice())
 }

@@ -415,6 +415,45 @@ describe('real server contract', () => {
     assert.ok((riskAssessment.schema.variants?.length ?? 0) >= 2)
   })
 
+  test('exposes the optional closed ErrorDiagnostic schema', () => {
+    const model = buildReferenceModel(baseJson)
+    const errorDiagnostic = model.schemas.find(
+      (definition) => definition.name === 'ErrorDiagnostic',
+    )
+    assert.ok(errorDiagnostic, 'missing schema definition ErrorDiagnostic')
+    assert.equal(errorDiagnostic.schema.additionalProperties, false)
+    const diagnosticProperties = new Map(
+      (errorDiagnostic.schema.properties ?? []).map((property) => [property.name, property]),
+    )
+    assert.deepEqual(
+      [...diagnosticProperties.keys()].sort(),
+      ['cause', 'invariant', 'pair_id', 'retryable', 'run_id', 'stage'],
+    )
+    assert.deepEqual(
+      [...diagnosticProperties.values()]
+        .filter((property) => property.required)
+        .map((property) => property.name)
+        .sort(),
+      ['cause', 'retryable', 'stage'],
+    )
+    assert.equal(diagnosticProperties.get('retryable').schema.type, 'boolean')
+
+    const errorResponse = model.schemas.find(
+      (definition) => definition.name === 'ErrorResponse',
+    )
+    assert.ok(errorResponse, 'missing schema definition ErrorResponse')
+    const errorProperty = errorResponse.schema.properties?.find(
+      (property) => property.name === 'error',
+    )
+    assert.ok(errorProperty, 'missing ErrorResponse.error property')
+    const diagnosticProperty = errorProperty.schema.properties?.find(
+      (property) => property.name === 'diagnostic',
+    )
+    assert.ok(diagnosticProperty, 'missing ErrorResponse.error.diagnostic property')
+    assert.equal(diagnosticProperty.required, false)
+    assert.equal(diagnosticProperty.schema.ref, 'ErrorDiagnostic')
+  })
+
   test('rejects invalid OpenAPI 3.1 structure', () => {
     assert.throws(() => buildReferenceModel('[]'), /root must be an object/)
     assert.throws(() => buildReferenceModel('{}'), /openapi version must be a non-empty string/)
