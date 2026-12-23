@@ -53,9 +53,7 @@ use crate::risk::{AlternativeExplanation, CohortRelative, ExplanationStatus, Raw
 use crate::{ComparisonMode, Id, MediaType, Sha256, VersionRef, VersionedComponent};
 
 #[cfg(feature = "python")]
-use crate::embedding::{ArtifactSpec, EmbeddedModel};
-#[cfg(feature = "python")]
-use std::path::PathBuf;
+use crate::embedding::{EmbeddedModel, EncoderSpec};
 
 /// Deterministic actor recorded on pipeline audit entries (no user identity).
 pub const PIPELINE_AUDIT_ACTOR: &str = "core-pipeline";
@@ -1230,25 +1228,19 @@ pub fn run_pipeline(
     })
 }
 
-/// Load the concrete embedded encoder only (never a v1 scorer) through the
-/// in-process CPython adapter and run the offline pipeline with its real
-/// embedding cosines. No model score or model risk is produced.
+/// Load the explicitly selected embedded encoder only (never a v1 scorer)
+/// through the in-process CPython adapter and run the offline pipeline with its
+/// real embedding cosines. No model score or model risk is produced.
 #[cfg(feature = "python")]
 pub fn run_pipeline_with_embedded_encoder(
     prepared: &PreparedRun,
     manifest: &RunManifest,
-    encoder_path: impl Into<PathBuf>,
+    encoder: EncoderSpec,
     calibration: CalibrationInput<'_>,
     threshold_policy: ThresholdPolicyInput<'_>,
     recall_reference: Option<&ExhaustiveRecallReference>,
 ) -> Result<PipelineOutput, DetectionError> {
-    let spec = ArtifactSpec::new(
-        encoder_path.into(),
-        manifest.versions.encoder_artifact_id.clone(),
-        manifest.versions.encoder_artifact_sha256.clone(),
-    )
-    .map_err(map_model_error)?;
-    let model = EmbeddedModel::load_encoder(spec).map_err(map_model_error)?;
+    let model = EmbeddedModel::load_encoder(encoder).map_err(map_model_error)?;
     let options = PipelineOptions {
         manifest,
         model: Some(&model),
@@ -1447,6 +1439,8 @@ fn verified_model_artifacts(
         artifact_id: identity.encoder_id.clone(),
         artifact_sha256: identity.encoder_sha256.clone(),
         version: identity.encoder_version.clone(),
+        preprocessing: identity.preprocessing.clone(),
+        pooling: identity.pooling.clone(),
     };
     let scorer = identity
         .scorer
@@ -1456,6 +1450,8 @@ fn verified_model_artifacts(
             artifact_id: id.clone(),
             artifact_sha256: sha.clone(),
             version: version.clone(),
+            preprocessing: None,
+            pooling: None,
         });
     Ok(Some(VerifiedModel {
         identity,
@@ -1485,6 +1481,43 @@ fn validate_model_identity(
             "encoder_artifact_mismatch",
             "loaded encoder artifact does not match the version manifest",
         ));
+    }
+    match (&identity.preprocessing, &identity.pooling) {
+        (Some(preprocessing), Some(pooling)) => {
+            if preprocessing.is_empty() || pooling.is_empty() {
+                return Err(pipeline_error(
+                    "model_identity_invalid",
+                    "loaded encoder preprocessing or pooling metadata is empty",
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(pipeline_error(
+                "model_identity_invalid",
+                "loaded encoder preprocessing and pooling metadata must be declared together",
+            ));
+        }
+    }
+    if let Some(model_revision) = &identity.model_revision {
+        if model_revision.is_empty() {
+            return Err(pipeline_error(
+                "model_identity_invalid",
+                "loaded encoder model revision is empty",
+            ));
+        }
+        if model_revision != &manifest.versions.tokenizer_revision {
+            return Err(pipeline_error(
+                "tokenizer_revision_mismatch",
+                "loaded pretrained encoder revision does not match the manifest tokenizer revision",
+            ));
+        }
+        if identity.preprocessing.is_none() || identity.pooling.is_none() {
+            return Err(pipeline_error(
+                "model_identity_invalid",
+                "pretrained encoder identity is missing preprocessing or pooling metadata",
+            ));
+        }
     }
     match &identity.scorer {
         Some((id, sha, version)) => {
@@ -1559,6 +1592,8 @@ fn artifact_from_provenance(
         artifact_id: provenance.artifact_id.clone(),
         artifact_sha256: provenance.artifact_sha256.clone(),
         version: provenance.version.clone(),
+        preprocessing: None,
+        pooling: None,
     }
 }
 
